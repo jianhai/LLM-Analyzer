@@ -1,0 +1,610 @@
+# LLM Roofline Analyzer 实施计划
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** 纯 Rust 实现 GenZ-LLM-Analyzer 风格的 LLM 推理性能分析器:Leptos WASM 单页应用 + 零依赖建模核心库。
+
+**Architecture:** Cargo workspace 两 crate:`analyzer`(纯函数建模库,移植 GenZ 公式,主机端可测)与 `web`(Leptos CSR + ECharts 嵌入)。UI 全部参数为 Signal,`Memo` 派生重算。
+
+**Tech Stack:** Rust stable(wasm32-unknown-unknown)、Leptos 0.8 CSR、trunk、wasm-bindgen、ECharts 5(vendored)。
+
+**设计文档:** `docs/plans/2026-12-03-llm-roofline-analyzer-design.md`(已确认)
+
+---
+
+## 移植自 GenZ 的关键事实(实现时唯一权威参考)
+
+以下是从 GenZ 源码逐行核对过的公式/口径。**不要凭记忆改**,有疑问查 GenZ 源(文件路径已注明):
+
+1. **单位制**(`GenZ/unit.py`):计算用 SI(FLOPS: T=1e12);**带宽/容量用二进制前缀**(BW: GB/s=2^30 B/s;内存 GB→×1024 MB→×2^20 B)。`Flops` 字段是 bf16 峰值 FLOP/s;`op_rate = Flops/2`(MAC/s,1 MAC=1 乘+1 加)。
+2. **精度乘数**(`GenZ/npu.py` 顶部):compute_multiplier{fp32:2, bf16:1, fp8:0.5, int8:0.5, int4:0.25, fp4:0.25, int2:0.125};mem_multiplier{fp32:4, bf16:2, fp8:1, int8:1, int4:0.5, fp4:0.5, int2:0.25}(字节/元素)。
+3. **算子代数**(`GenZ/operators.py`):
+   - GEMM dims [B,M,N,K]:tensors a=(B,N,K), w=(M,K), o=(B,N,M);MACs=B·M·N·K
+   - Logit dims [B,H,M,N,D,Hkv]:a=(B,H,M,D), w=(B,Hkv,N,D), o=(B,H,M,N);MACs=B·H·M·N·D
+   - Attend dims 同上:a=(B,H,M,N), w=(B,Hkv,N,D), o=(B,H,M,D);MACs=B·H·M·N·D
+   - Sync:通信量(元素)= B·M·N(dims 前三个)
+4. **代价**(`GenZ/operator_base.py::get_roofline`):
+   - `t_compute = MACs × C_mult / op_rate`,再 `/ceff`
+   - `t_mem = Σ tensor_bytes(loc) / BW(loc)`,再 `/meff`(on-chip 用 `onchip_bw`,默认 18000 GiB/s;off-chip 用 `mem_bw`)
+   - `t_comm`(仅 Sync)再 `/comm_eff`
+   - `t_exec = max(t_compute, t_mem, t_comm)`;**特例:MACs==0 时 t_mem 置 0**
+5. **集合通信**(`GenZ/collective_times.py`,环形算法,lat 单位秒,data 字节):
+   - AllReduce:`t = 5e-6 + 2(N−1)·lat + 2(N−1)·(data/N)/BW`
+   - AllGather:`t = 5e-6 + (N−1)·lat + (N−1)·(data/N)/BW`
+6. **驻留(内存 pin)规则**(`Models/attention.py`+`analyse_model.py`,MVP 取 `intermediate_on_chip=True` 分支):
+   - prefill:GEMM 全 off-chip;Logit:输出 on-chip;Attend:输入 A on-chip(K/V 权重始终 off-chip)
+   - decode:GEMM 与 Logit/Attend 都是 A、C on-chip,W off-chip
+7. **算子序列**(每层,TP=T,sp=1;`Models/{attention,ffn,embedding}.py`):
+   - prefill 层:QKV GEMM[M=(⌈H/T⌉+2⌈Hkv/T⌉)·Dq, N=S, K=D] → Logit[H′,S,S,Dq] → Attend[H′,S,S,Dq] → OutProj GEMM[M=D,N=S,K=H′·Dq] → AR[elems=S·D];FFN:up+gate GEMM[M=⌈Df/T⌉·fi, N=S, K=D]、down GEMM[M=D, N=S, K=⌈Df/T⌉] → AR[S·D]
+   - decode 层:QKV[N=1];Logit Pre[H′,1,S_in,Dq]、Attend Pre;Logit Suf[H′,1,S_out,Dq]、Attend Suf;OutProj[N=1];AR[1·D];FFN 同上 N=1。**KV 读取 = in+out 上下文**
+   - embedding:GEMM[M=D, N=S, K=⌈V/T⌉] + AR[S·D];输出头:GEMM[M=⌈V/T⌉, N=S, K=D] + **AllGather**[elems=S·V]
+   - `fi`(num_ffi):Llama 系=2(up+gate 合并投影,Df=intermediate_size),Qwen1 系=1
+8. **聚合**(`GenZ/analyse_model.py::get_summary_table`):Latency=Σ exec×层数;Weights=Σ GEMM 的 w 张量(不含 batch);KV Cache=Σ Logit/Attend 的 w 张量(**含 batch**;Logit.w=K,Attend.w=V,恰好合成 2·B·⌈Hkv/T⌉·ctx·Dq);吞吐=1000·bs/latency_ms。
+9. **效率系数**:预定义系统默认 `ceff=meff=1`(`system_eff=1`);可选传入 <1 复现 GenZ 校准。
+10. **Bb/beam**:MVP 固定 Bb=1(无 beam merge;GenZ 默认 Bb=4 仅用于 beam search 场景,MVP 不做)。
+
+**内置数据**(来自 `Systems/system_configs.py` 与 `Models/Model_sets/*.py`,已核对):
+
+| System | Flops(TFLOPS) | Mem(GB) | BW(GB/s) | ICN(GB/s) | ICN_LL(µs) |
+|---|---|---|---|---|---|
+| A100_40GB_GPU | 312 | 40 | 1600 | 150 | 1 |
+| A100_80GB_GPU | 312 | 80 | 2039 | 150 | 1 |
+| H100_GPU | 989 | 80 | 3400 | 450 | 1 |
+| GH200_GPU | 1979 | 144 | 4900 | 450 | 1 |
+| B100 | 3500 | 192 | 8000 | 900 | 0.25 |
+| GB200 | 4500 | 192 | 8000 | 900 | 0.25 |
+| TPUv4 | 275 | 32 | 1228 | 24 | 1 |
+| TPUv5e | 197 | 16 | 820 | 50 | 1 |
+| TPUv5p | 459 | 95 | 2765 | 450 | 1 |
+| TPUv6 | 926 | 32 | 1640 | 100 | 1 |
+| MI300X | 1307 | 192 | 5300 | 400 | 1 |
+| MI325X | 1307 | 256 | 6000 | 400 | 1 |
+| Gaudi3 | 1835 | 128 | 3675 | 300 | 1 |
+
+模型(name, V, D, Df, fi, L, H, Hkv, Dq):
+- meta-llama/Llama-3.1-8B: 128256, 4096, 14336, 2, 32, 32, 8, 128
+- meta-llama/Llama-3.1-70B: 128256, 8192, 28672, 2, 80, 64, 8, 128
+- meta-llama/Llama-3.1-405B: 128256, 16384, 53248(=3.25·D), 2, 126, 128, 8, 128
+- meta-llama/Llama-3.2-1B: 128256, 2048, 8192, 2, 16, 32, 8, 64
+- meta-llama/Llama-3.2-3B: 128256, 3072, 8192, 2, 28, 24, 8, 128
+- meta-llama/Llama-2-7B: 32000, 4096, 11008, 2, 32, 32, 32, 128
+- mistralai/Mistral-7B: 32000, 4096, 14336, 2, 32, 32, 8, 128
+- Qwen/Qwen2.5-7B: 152064, 3584, 18944, 2, 28, 28, 4, 128
+- Qwen/Qwen2.5-14B: 152064, 5120, 13824, 2, 48, 40, 8, 128
+- Qwen/Qwen2.5-32B: 152064, 5120, 27648, 2, 64, 64, 8, 128
+- mistralai/Mixtral-8x7B(MoE,MVP 标记 unsupported 不入表,留迭代)
+
+**手算金标准(写进测试)**:
+- Llama-3.1-8B 参数量 = 525,336,576(emb)+ 32×218,103,808(层)+ 525,336,576(head)= **8,029,995,008**;bf16 = 16,059,990,016 B = 14.9537 GiB
+- KV/token(单序列)= 2·L·Hkv·Dq = 2·32·8·128 = 65,536 elem = 131,072 B(bf16)
+- H100 prefill QKV(B=1,S=2048):MACs=6144·2048·4096=51,539,607,508;t_c=51,539,607,508/4.945e14=**104.23 µs**;bytes=92,274,688 B;t_m=92,274,688/3.650742e12=25.27 µs → exec=104.23 µs(compute-bound)
+- H100 TP=8 AR(bf16,S=2048,D=4096,B=1):data=16,777,216 B;t=5e-6+14e-6+14·2,097,152/4.8318e11=**79.77 µs**
+
+---
+
+### Task 0: 环境与 workspace 脚手架
+
+**Files:** Create `Cargo.toml`, `crates/analyzer/Cargo.toml`, `crates/analyzer/src/lib.rs`, `.gitignore`, `rustfmt.toml`
+
+**Step 1:** 确认工具链:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked 2>/dev/null | tail -1 || echo "trunk already installed"
+trunk --version
+```
+Expected: trunk 版本号输出。
+
+**Step 2:** 根 `Cargo.toml`:
+
+```toml
+[workspace]
+resolver = "2"
+members = ["crates/analyzer", "crates/web"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+```
+
+`crates/analyzer/Cargo.toml`:
+
+```toml
+[package]
+name = "analyzer"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+```
+
+`crates/analyzer/src/lib.rs` 暂时:`pub fn placeholder() {}`
+
+`.gitignore`:`/target`,`/dist`。`rustfmt.toml`:`max_width = 100`
+
+**Step 3:** 验证 `cargo build` 通过(web crate 在 Task 9 才创建,先从 members 移除)。
+
+**Step 4:** Commit:`chore: workspace scaffold`
+
+---
+
+### Task 1: units.rs — 精度乘数与单位换算(TDD)
+
+**Files:** Create `crates/analyzer/src/units.rs`; Modify `crates/analyzer/src/lib.rs`; Test `crates/analyzer/src/units.rs`(inline #[cfg(test)])
+
+**Step 1: 写失败测试**
+
+```rust
+use crate::units::*;
+
+#[test]
+fn bit_multipliers_match_genz() {
+    assert_eq!(compute_multiplier(Bits::Fp32), 2.0);
+    assert_eq!(compute_multiplier(Bits::Bf16), 1.0);
+    assert_eq!(compute_multiplier(Bits::Fp8), 0.5);
+    assert_eq!(compute_multiplier(Bits::Int4), 0.25);
+    assert_eq!(mem_multiplier(Bits::Bf16), 2.0);
+    assert_eq!(mem_multiplier(Bits::Fp8), 1.0);
+    assert_eq!(mem_multiplier(Bits::Int4), 0.5);
+    assert_eq!(mem_multiplier(Bits::Fp32), 4.0);
+}
+
+#[test]
+fn bw_uses_binary_prefix() {
+    // GenZ: 3400 "GB/s" 实为 GiB/s
+    assert_eq!(bw_gib_to_bytes(3400.0), 3400.0 * 1_073_741_824.0);
+    assert_eq!(mem_gb_to_bytes(80.0), 80.0 * 1024.0 * 1_048_576.0);
+}
+```
+
+**Step 2:** `cargo test -p analyzer` → Expected FAIL(未定义)。
+
+**Step 3: 实现**
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bits { Fp32, Bf16, Fp8, Int8, Int4, Fp4, Int2 }
+
+impl Bits {
+    pub fn label(self) -> &'static str {
+        match self { Self::Fp32=>"fp32", Self::Bf16=>"bf16", Self::Fp8=>"fp8",
+            Self::Int8=>"int8", Self::Int4=>"int4", Self::Fp4=>"fp4", Self::Int2=>"int2" }
+    }
+}
+
+/// GenZ compute_multiplier: 相对 bf16 峰值算力的时间折算
+pub fn compute_multiplier(b: Bits) -> f64 {
+    match b { Bits::Fp32=>2.0, Bits::Bf16=>1.0, Bits::Fp8=>0.5, Bits::Int8=>0.5,
+        Bits::Int4=>0.25, Bits::Fp4=>0.25, Bits::Int2=>0.125 }
+}
+/// 字节/元素
+pub fn mem_multiplier(b: Bits) -> f64 {
+    match b { Bits::Fp32=>4.0, Bits::Bf16=>2.0, Bits::Fp8=>1.0, Bits::Int8=>1.0,
+        Bits::Int4=>0.5, Bits::Fp4=>0.5, Bits::Int2=>0.25 }
+}
+
+pub const TERA: f64 = 1e12;           // FLOP/s 的 SI 前缀
+pub const GIB: f64 = 1_073_741_824.0; // 2^30,GenZ 带宽前缀
+pub fn bw_gib_to_bytes(g: f64) -> f64 { g * GIB }
+pub fn mem_gb_to_bytes(gb: f64) -> f64 { gb * 1024.0 * 1_048_576.0 } // GenZ: GB→MB→B 均为二进制
+pub fn tflops_to_ops_per_sec(t: f64) -> f64 { t * TERA / 2.0 } // MAC/s
+```
+
+lib.rs 加 `pub mod units;`
+
+**Step 4:** `cargo test -p analyzer` → PASS。**Step 5:** Commit `feat(analyzer): units and precision multipliers ported from GenZ`
+
+---
+
+### Task 2: 数据表 — systems.rs 与 models.rs(TDD)
+
+**Files:** Create `crates/analyzer/src/npu.rs`(NpuSpec+系统表), `crates/analyzer/src/model.rs`(ModelConfig+模型表,先只放类型与表); Test inline
+
+**Step 1: 失败测试**
+
+```rust
+#[test]
+fn llama31_8b_param_count() {
+    let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+    assert_eq!(m.total_params(), 8_029_995_008);
+    assert_eq!(m.kv_bytes_per_token(Bits::Bf16), 131_072.0);
+}
+
+#[test]
+fn h100_spec() {
+    let s = systems::get("H100_GPU").unwrap();
+    assert_eq!(s.flops_tflops, 989.0);
+    assert_eq!(s.mem_bw_gib, 3400.0);
+    assert_eq!(s.mem_size_gb, 80.0);
+    assert_eq!(s.icn_latency_us, 1.0);
+}
+```
+
+**Step 2:** FAIL 确认。**Step 3: 实现**(数值照抄上方表格;`total_params` = emb V·D + L·[(H+2Hkv)·Dq·D + D·H·Dq + fi·Df·D + D·Df] + head V·D,全 u64;`kv_bytes_per_token` = 2·L·Hkv·Dq·mem_mult)
+
+```rust
+pub struct NpuSpec {
+    pub name: &'static str,
+    pub flops_tflops: f64,   // bf16 峰值 FLOP/s
+    pub mem_size_gb: f64,    // GenZ 二进制 GB
+    pub mem_bw_gib: f64,
+    pub icn_bw_gib: f64,
+    pub icn_latency_us: f64,
+    pub onchip_bw_gib: f64,  // 默认 18000
+    pub eff_compute: f64, pub eff_mem: f64, pub eff_comm: f64, // 默认 1.0
+}
+pub struct ModelConfig {
+    pub name: &'static str,
+    pub vocab_size: u64, pub hidden_size: u64, pub intermediate_size: u64,
+    pub num_ffi: u64, pub num_decoder_layers: u64,
+    pub num_attention_heads: u64, pub num_key_value_heads: u64, pub head_dim: u64,
+}
+```
+
+`systems::get(name) -> Option<NpuSpec>`(表含上方 13 个系统);`models::get(name) -> Option<&ModelConfig>`(表含上方 10 个 dense 模型)。
+
+**Step 4:** PASS。**Step 5:** Commit `feat(analyzer): built-in model and system tables`
+
+---
+
+### Task 3: Op 类型与算术(TDD)
+
+**Files:** Create `crates/analyzer/src/ops.rs`; Test inline
+
+**Step 1: 失败测试**(用手算金标准)
+
+```rust
+#[test]
+fn gemm_tensor_algebra() {
+    // QKV prefill, Llama-3.1-8B, S=2048, B=1: m=6144,n=2048,k=4096
+    let op = Op::Gemm { name: "QKV", m: 6144, n: 2048, k: 4096, res: Residency::ALL_OFF };
+    let t = op.tensors(1);
+    assert_eq!(op.macs(1), 51_539_607_508);
+    assert_eq!(t.w_bytes(Bits::Bf16), 6144 * 4096 * 2);
+    assert_eq!(t.total_bytes(Bits::Bf16), 92_274_688);
+}
+
+#[test]
+fn attn_tensor_algebra() {
+    // Logit prefill: H'=32, M=N=8, D=64, Hkv=8, B=2
+    let op = Op::Attn { name: "Logit", is_logit: true, h: 32, m: 8, n: 8, d: 64, hkv: 8, res: Residency { a_on: false, w_on: false, o_on: true } };
+    assert_eq!(op.macs(2), 2 * 32 * 8 * 8 * 64);
+    // K 张量 (B, Hkv, N, D)
+    assert_eq!(op.tensors(2).w_bytes(Bits::Bf16), 2 * 8 * 8 * 64 * 2);
+}
+```
+
+**Step 2:** FAIL。**Step 3: 实现**
+
+```rust
+#[derive(Clone, Copy)]
+pub struct Residency { pub a_on: bool, pub w_on: bool, pub o_on: bool }
+impl Residency { pub const ALL_OFF: Self = Self { a_on: false, w_on: false, o_on: false }; }
+
+pub enum Op {
+    Gemm { name: &'static str, m: u64, n: u64, k: u64, res: Residency },
+    Attn { name: &'static str, is_logit: bool, h: u64, m: u64, n: u64, d: u64, hkv: u64, res: Residency },
+    Sync { name: &'static str, coll: Collective, elems: u64, nodes: u32 }, // elems 不含 batch
+}
+pub enum Collective { AllReduce, AllGather }
+
+pub struct Tensors { pub a: u64, pub w: u64, pub o: u64 } // 元素数
+impl Tensors { pub fn total_bytes(self, b: Bits) -> u64 { /* (a+w+o)*mem_multiplier, u64 饱和转 f64 前算 */ } ... }
+
+impl Op {
+    pub fn macs(&self, batch: u64) -> u64 { ... }      // Gemm: B·m·n·k; Attn: B·h·m·n·d; Sync: 0
+    pub fn tensors(&self, batch: u64) -> Tensors { ... } // 按"关键事实 3"
+    pub fn weight_elems(&self) -> u64 { ... }            // 不含 batch 的 w 元素(Weights 统计)
+}
+```
+
+**Step 4:** PASS。**Step 5:** Commit `feat(analyzer): operator algebra`
+
+---
+
+### Task 4: roofline 计时代价(TDD)
+
+**Files:** Create `crates/analyzer/src/roofline.rs`; Modify `lib.rs`; Test inline
+
+**Step 1: 失败测试**(金标准:104.23 µs / 25.27 µs)
+
+```rust
+#[test]
+fn h100_qkv_prefill_roofline() {
+    let s = systems::get("H100_GPU").unwrap();
+    let op = Op::Gemm { name: "QKV", m: 6144, n: 2048, k: 4096, res: Residency::ALL_OFF };
+    let c = cost(&op, &s, Bits::Bf16, 1);
+    assert!((c.compute_s * 1e6 - 104.23).abs() < 0.02);
+    assert!((c.memory_s * 1e6 - 25.27).abs() < 0.02);
+    assert!((c.exec_s * 1e6 - 104.23).abs() < 0.02);
+    assert_eq!(c.bound, Bound::Compute);
+}
+```
+
+**Step 2:** FAIL。**Step 3: 实现**(严格按"关键事实 4",含 MACs==0→mem=0 特例)
+
+```rust
+pub enum Bound { Compute, Memory, Comm }
+pub struct OpCost { pub compute_s: f64, pub memory_s: f64, pub comm_s: f64,
+                    pub exec_s: f64, pub bound: Bound }
+pub fn cost(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> OpCost
+```
+
+**Step 4:** PASS。**Step 5:** Commit `feat(analyzer): roofline op costing`
+
+---
+
+### Task 5: comm.rs — 集合通信公式(TDD)
+
+**Files:** Create `crates/analyzer/src/comm.rs`; Test inline
+
+**Step 1: 失败测试**(金标准 79.77 µs)
+
+```rust
+#[test]
+fn h100_tp8_allreduce() {
+    let s = systems::get("H100_GPU").unwrap();
+    let data = 2048.0 * 4096.0 * 2.0; // bf16 bytes
+    let t = all_reduce_s(data, 8, s);
+    assert!((t * 1e6 - 79.77).abs() < 0.02);
+}
+#[test]
+fn degenerate() {
+    let s = systems::get("H100_GPU").unwrap();
+    assert_eq!(all_reduce_s(0.0, 8, s), 0.0);
+    assert_eq!(all_reduce_s(1024.0, 1, s), 0.0);
+}
+```
+
+**Step 2:** FAIL。**Step 3: 实现**("关键事实 5"两式;`all_gather_s` 同理)。**Step 4:** PASS。**Step 5:** Commit `feat(analyzer): ring collective formulas`
+
+---
+
+### Task 6: 算子序列生成(TDD)
+
+**Files:** Modify `crates/analyzer/src/model.rs`(加 `prefill_ops`/`decode_ops`); Test inline
+
+**Step 1: 失败测试**
+
+```rust
+#[test]
+fn llama8b_prefill_op_shapes() {
+    let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+    let ops = prefill_ops(m, 2048, 1);
+    // 每层 7 算子 + emb(2) + head(2);首层切片验证:
+    let qkv = &ops[2]; // emb GEMM, emb AR 之后第一个
+    match qkv { Op::Gemm { m, .. } => assert_eq!(*m, 6144), _ => panic!() }
+    assert_eq!(ops.len(), 2 + 32 * 7 + 2);
+    // 权重元素合计 == total_params
+    assert_eq!(ops.iter().map(|o| o.weight_elems().unwrap_or(0)).sum::<u64>()
+               + /* attn 无权重 */, m.total_params());
+}
+
+#[test]
+fn tp8_shards_qkv() {
+    let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+    let ops = prefill_ops(m, 2048, 8);
+    // QKV m = (⌈32/8⌉+2·⌈8/8⌉)·128 = (4+2)·128 = 768
+    match &ops[2] { Op::Gemm { m, .. } => assert_eq!(*m, 768), _ => panic!() }
+}
+
+#[test]
+fn decode_reads_in_plus_out_kv() {
+    let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+    let ops = decode_ops(m, 2048, 256, 1);
+    // Logit Pre n = 2048, Logit Suf n = 256;N=1 的 GEMV
+}
+```
+
+**Step 2:** FAIL。**Step 3: 实现**(严格按"关键事实 6/7";驻留规则写死为 prefill/decode 两套;`⌈⌉` 用整型 ceil-div helper)
+
+**Step 4:** PASS。**Step 5:** Commit `feat(analyzer): prefill/decode operator graphs with TP sharding`
+
+---
+
+### Task 7: analyze.rs — 聚合与 Report(TDD)
+
+**Files:** Create `crates/analyzer/src/analyze.rs`; Modify `lib.rs`(导出公共 API); Test inline
+
+**Step 1: 失败测试**
+
+```rust
+#[test]
+fn llama8b_memory_report() {
+    let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+    let s = systems::get("H100_GPU").unwrap();
+    let a = Analysis { batch_size: 1, input_tokens: 2048, output_tokens: 256, tp: 1, bits: Bits::Bf16 };
+    let r = analyze(m, s, &a).unwrap();
+    assert!((r.weight_bytes / GIB - 14.9537).abs() < 0.001);
+    // KV @ ctx 2304, 单序列 = 2304 * 131072 B = 288 MiB
+    assert!((r.kv_bytes_per_seq / GIB - 0.28125).abs() < 1e-3);
+    assert!(r.fits_in_memory);
+    // decode TPOT 与 prefill TTFT 同量级合理区间(粗检,防回归):
+    assert!(r.ttft_ms > 1.0 && r.ttft_ms < 200.0);
+    assert!(r.tpot_ms > 0.5 && r.tpot_ms < 100.0);
+}
+
+#[test]
+fn rejects_invalid() {
+    // kv_heads > heads → Err
+}
+```
+
+**Step 2:** FAIL。**Step 3: 实现**
+
+```rust
+pub struct Analysis { pub batch_size: u64, pub input_tokens: u64,
+                      pub output_tokens: u64, pub tp: u32, pub bits: Bits }
+pub struct Report {
+    pub ttft_ms: f64, pub tpot_ms: f64,
+    pub prefill_throughput_tps: f64, pub decode_throughput_tps: f64,
+    pub weight_bytes: f64, pub kv_bytes: f64, pub kv_bytes_per_seq: f64,
+    pub total_bytes: f64, pub fits_in_memory: bool, pub mem_size_bytes: f64,
+    pub per_op: Vec<OpStat>,   // 聚合到唯一算子名(×层数)
+}
+pub struct OpStat { pub name: String, pub macs: u64, pub bytes: u64,
+                    pub ms: f64, pub bound: Bound,
+                    pub intensity: f64 /* FLOP/B */, pub attained_flops: f64 }
+pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, AnalysisError>
+```
+
+实现:prefill_report = Σ cost(prefill_ops(S=in));decode_report = Σ cost(decode_ops(S=in, out));KV 用 decode 上下文(in+out)且含 batch("关键事实 8");OOM 判断 `weight+kv > mem_size×tp 分片后每卡容量`——按 GenZ:每卡容量 vs (weights+kv)/tp。`AnalysisError` 枚举:InvalidConfig(String)。**Step 4:** PASS。**Step 5:** Commit `feat(analyzer): end-to-end analysis report`
+
+---
+
+### Task 8: GenZ parity 基准(尽力而为)
+
+**Files:** Create `tools/gen_parity.py`, `crates/analyzer/tests/parity.rs`, `crates/analyzer/tests/fixtures/parity.json`
+
+**Step 1:** 写 `tools/gen_parity.py`:在 venv 中 `pip install git+https://github.com/astra-sim/GenZ-LLM-Analyzer.git`,对 ~20 组配置(模型×系统×tp×bits×batch×in/out)调用 `prefill_modeling`/`decode_modeling`(Bb=1 参数不存在则用默认并除回),把 `{config, ttft_ms, tpot_ms, weights_mb, kv_mb}` 写入 fixtures JSON。
+
+**Step 2:** 运行 `python tools/gen_parity.py`。**若网络/安装失败**:在 PR/提交信息中记录,parity 测试标记 `#[ignore = "fixtures not generated"]`,Task 7 的手算金标准仍是正确性锚点;此任务可在网络恢复后重跑。
+
+**Step 3:** `crates/analyzer/tests/parity.rs`:读 fixtures,逐条 `assert!((got-exp)/exp < 0.01)`(1% 容差)。
+
+**Step 4:** `cargo test -p analyzer` 全绿。**Step 5:** Commit `test(analyzer): GenZ parity fixtures`
+
+---
+
+### Task 9: web crate 脚手架 + 冒烟
+
+**Files:** Create `crates/web/Cargo.toml`, `crates/web/src/main.rs`, `crates/web/index.html`, `crates/web/Trunk.toml`; Modify 根 `Cargo.toml`(members 加回 web)
+
+**Step 1:** `crates/web/Cargo.toml`:
+
+```toml
+[package]
+name = "web"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+analyzer = { path = "../analyzer" }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+```
+
+`index.html`:
+
+```html
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"/><title>LLM Roofline Analyzer</title>
+<link data-trunk rel="css" href="style.css"/></head>
+<body><div id="app"></div>
+<script type="module">import init from './pkg/web.js'; init();</script></body></html>
+```
+
+`src/main.rs`:最小 App(标题 + 一个绑定 Signal 的数字显示)。
+
+**Step 2:** `cargo build -p web --target wasm32-unknown-unknown` 通过;`trunk build --dry-run` 不报错。
+
+**Step 3:** 冒烟测试 `crates/web/src/lib_smoke.rs` 或 main 内 `#[cfg(test)]`:`analyze()` 在 wasm 下跑 Llama-8B/H100 返回 Ok(`wasm-bindgen-test`;用 `cargo test -p web --target wasm32-unknown-unknown`,需 `wasm-bindgen-test-runner`)。若 runner 安装受阻,记录并以 `trunk serve` 手动冒烟替代(打开页面看到指标即通过)。
+
+**Step 4:** Commit `feat(web): leptos scaffold + wasm smoke`
+
+---
+
+### Task 10: EChart 组件(vendored)
+
+**Files:** Create `crates/web/assets/js/echarts.min.js`(下载), `crates/web/assets/js/glue.js`, `crates/web/src/echart.rs`; Modify `index.html`(加两个 `<script data-trunk>` 或 copy-to-dist)
+
+**Step 1:** `curl -L --retry 5 -o crates/web/assets/js/echarts.min.js https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js`(校验大小 ≈ 1MB)。Trunk.toml 配 copy-dir。
+
+`glue.js`:
+
+```js
+window.rfInitChart = (el, option) => { const c = echarts.init(el); c.setOption(option); return c; };
+window.rfUpdateChart = (c, option) => c.setOption(option, true);
+window.rfResizeChart = (c) => c.resize();
+```
+
+**Step 2:** `echart.rs`:组件 `<EChart option: Memo<Option<JsValue>>>`,`on_mount` 调 `rfInitChart` 存 `RwSignal<JsValue>`,`Effect` 里 option 变化时 `rfUpdateChart`;`on_cleanup` dispose。serde-wasm-bindgen 把 `analyzer` 输出转 JsValue。
+
+**Step 3:** 手动验证:`trunk serve`,放一个写死 option 的柱状图能渲染、resize 正常。**Step 4:** Commit `feat(web): echarts wrapper component`
+
+---
+
+### Task 11: 应用状态 + 参数面板 + 指标卡
+
+**Files:** Create `crates/web/src/app.rs`, `crates/web/src/state.rs`, `crates/web/src/panels.rs`; Modify `main.rs`
+
+**Step 1: state.rs**:`AppCtx` 全局信号集(model_key/system_key: RwSignal<&'static str>、custom_model/custom_system: RwSignal<Option<…>>、batch/in/out: RwSignal<u64>、tp: RwSignal<u32>、bits: RwSignal<Bits>)+ `Memo<Result<Report, String>>`(调 `analyzer::analyze`,Err→中文就地提示)。
+
+**Step 2: panels.rs**:顶栏下拉(模型/系统/精度/TP 1-8)、左侧滑块+数字输入(batch 1-256、in 256-32768 步长 256、out 64-4096 步长 64)。全部 `on:input` 直写 Signal。
+
+**Step 3: app.rs**:布局骨架(顶栏/左栏/右侧内容),指标卡 4 张:TTFT(ms)、TPOT(ms)、吞吐(tok/s=1000·bs/tpot)、显存(GB + 权重/KV 拆分);`fits_in_memory==false` 时卡片红边 + "OOM:需要 X GB / 可用 Y GB"。
+
+**Step 4:** `trunk serve` 手动验证:改 batch → 指标即时变化;选 405B + A100_40GB → 出现 OOM 红标。**Step 5:** Commit `feat(web): state, parameter panels, metric cards`
+
+---
+
+### Task 12: Roofline 图
+
+**Files:** Create `crates/web/src/charts/roofline.rs`
+
+**Step 1:** 由 `Report.per_op` 构造 ECharts option:x=FLOP/Byte(log 轴),y=attained FLOP/s(log 轴);两个 line series 画 roofline(ridge 点 = peak_flops/(BW·eff));scatter series = 各算子(气泡大小∝ms,颜色按 bound)。峰值线数据直接由 NpuSpec 算,无需 analyzer 改动。
+
+**Step 2:** 手动验证:H100 + Llama-8B,decode 模式下 GEMV 算子应落在 memory-bound 区(斜线段),prefill GEMM 在平台段。**Step 3:** Commit `feat(web): roofline chart`
+
+---
+
+### Task 13: 逐算子分解图 + KV 增长曲线
+
+**Files:** Create `crates/web/src/charts/breakdown.rs`, `crates/web/src/charts/kv_growth.rs`
+
+**Step 1:** breakdown:堆叠柱(prefill/decode 两柱 × 类别:QKV/Attn/OutProj/FFN/Embedding/Head/Comm),数据来自 per_op 按类聚合;下方明细表(名称/MACs/GB/ms/bound)用 Leptos `<For>` 渲染,可折叠(`<details>`)。
+
+**Step 2:** kv_growth:x=上下文 0→in+out(64 点),y=权重+KV(GB)与每卡容量水平线;公式 `weight + kv_per_seq·bs·ctx`,UI 本地循环(微秒级)。
+
+**Step 3:** 手动验证三条曲线与指标卡数字一致(同 ctx 点)。**Step 4:** Commit `feat(web): breakdown and kv growth charts`
+
+---
+
+### Task 14: 自定义模型/系统编辑器
+
+**Files:** Create `crates/web/src/editors.rs`; Modify `panels.rs`
+
+**Step 1:** 模型下拉加 "自定义…",选中展开表单(V/D/Df/fi/L/H/Hkv/Dq 数字输入);系统同理(Flops/Mem/BW/ICN/lat + 三效率)。编辑写 `custom_*` 信号;`Memo` 里 custom 优先。表单校验(kv≤H 等)错误就地红字。
+
+**Step 2:** 手动验证:自定义 H=32/Hkv=16 与内置等价配置输出一致;非法值(Hkv=33)显示错误不 panic。**Step 3:** Commit `feat(web): custom model and system editors`
+
+---
+
+### Task 15: 样式、README、CI
+
+**Files:** Create `crates/web/assets/style.css`, `.github/workflows/ci.yml`, `README.md`; Modify 各组件 class
+
+**Step 1:** CSS:深色主题、三区 grid(240px | 1fr)、指标卡 flex、表格样式;不引第三方 CSS 框架(YAGNI)。
+
+**Step 2:** README:项目简介、公式说明(引用 GenZ 移植事实表)、`cargo test -p analyzer`、`trunk serve`、部署 Pages 说明、与 GenZ 的差异(MVP 范围)。
+
+**Step 3:** CI:ubuntu-latest,`cargo test -p analyzer --workspace`、`cargo build -p web --target wasm32-unknown-unknown`、`trunk build`(缓存 ~/.cargo 与 trunk)。
+
+**Step 4:** 本地全量验证:`cargo test && cargo clippy --workspace && cargo fmt --check && trunk build`。**Step 5:** Commit `chore: styling, readme, ci`
+
+---
+
+### Task 16: GitHub Pages 发布
+
+**Step 1:** 仓库建 GitHub 远端(用户操作);CI 加 pages deploy job(上传 `dist/` artifact → actions/deploy-pages)。
+**Step 2:** 验证线上 URL 打开、指标与本地一致。**Step 3:** Commit `ci: pages deploy`
+
+---
+
+## 执行注意
+
+- 全程 @superpowers:test-driven-development:Task 1-7 每个先写失败测试再实现;Task 9-14 无法单测的 UI 以"手动验证步骤"代替,验证结果写进提交信息。
+- 公式疑问一律回查本文件"关键事实"节与 GenZ 源文件(路径已注明),不要凭感觉改。
+- 每个 Task 结束 commit;发现设计文档冲突时,以实现事实回改设计文档并单独 commit。
