@@ -44,7 +44,9 @@ fn rel_err(a: f64, b: f64) -> f64 {
 }
 
 /// cases 为空(降级路径:网络不通,fixtures 未生成)时跳过而非失败。
+/// CASES 由生成器产出恒非空,此分支仅为降级保护。
 #[test]
+#[allow(clippy::const_is_empty)]
 fn genz_parity() {
     if CASES.is_empty() {
         eprintln!("parity fixtures 未生成(cases 为空),运行 tools/gen_parity.py 生成");
@@ -99,12 +101,14 @@ fn genz_parity() {
         assert!(
             e_w < TOL,
             "{label}: weights rust={} genz={}MiB rel_err={e_w:.4}",
-            r.weight_bytes, c.weights_mb
+            r.weight_bytes,
+            c.weights_mb
         );
         assert!(
             e_kv < TOL,
             "{label}: kv rust={} genz={}MiB rel_err={e_kv:.4}",
-            r.kv_bytes, c.kv_mb
+            r.kv_bytes,
+            c.kv_mb
         );
     }
     eprintln!(
