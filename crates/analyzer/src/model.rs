@@ -1,4 +1,4 @@
-use crate::ops::Op;
+use crate::ops::{AttnKind, Collective, Op, Residency};
 use crate::units::{mem_multiplier, Bits};
 
 pub struct ModelConfig {
@@ -153,25 +153,23 @@ impl ModelConfig {
     }
 }
 
-/// 整型 ceil-div:⌈a/b⌉
-fn ceil_div(a: u64, b: u64) -> u64 {
-    a.div_ceil(b)
-}
-
 /// prefill 算子序列(GenZ attention/ffn/embedding.py,TP=tp、sp=1)。
 /// 顺序:emb GEMM, [emb AR], ×L{QKV, Logit, Attend, OutProj, [AR], up+gate, down, [AR]},
 /// head GEMM, [head AG]
 pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
-    use crate::ops::{Collective, Op, Residency};
+    debug_assert!(
+        m.num_key_value_heads >= 1 && m.intermediate_size >= 1,
+        "num_key_value_heads and intermediate_size must be >= 1"
+    );
 
     let (tp, s, d, dq, fi) = (tp as u64, seq_len, m.hidden_size, m.head_dim, m.num_ffi);
     let (h, hkv) = (
-        ceil_div(m.num_attention_heads, tp),
-        ceil_div(m.num_key_value_heads, tp).max(1),
+        m.num_attention_heads.div_ceil(tp),
+        m.num_key_value_heads.div_ceil(tp).max(1),
     );
     let (df, v) = (
-        ceil_div(m.intermediate_size, tp).max(1),
-        ceil_div(m.vocab_size, tp),
+        m.intermediate_size.div_ceil(tp).max(1),
+        m.vocab_size.div_ceil(tp),
     );
 
     let mut ops = Vec::new();
@@ -200,7 +198,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         });
         ops.push(Op::Attn {
             name: "Logit",
-            kind: crate::ops::AttnKind::Logit,
+            kind: AttnKind::Logit,
             h,
             m: s,
             n: s,
@@ -210,7 +208,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         });
         ops.push(Op::Attn {
             name: "Attend",
-            kind: crate::ops::AttnKind::Attend,
+            kind: AttnKind::Attend,
             h,
             m: s,
             n: s,
@@ -277,16 +275,19 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
 /// decode 算子序列(每 token)。顺序:×L{QKV, Logit Pre(n=in), Logit Suf(n=out),
 /// Attend Pre, Attend Suf, OutProj, [AR], up+gate, down, [AR]}, head GEMM, [head AG]
 pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> Vec<Op> {
-    use crate::ops::{AttnKind, Collective, Op, Residency};
+    debug_assert!(
+        m.num_key_value_heads >= 1 && m.intermediate_size >= 1,
+        "num_key_value_heads and intermediate_size must be >= 1"
+    );
 
     let (tp, d, dq, fi) = (tp as u64, m.hidden_size, m.head_dim, m.num_ffi);
     let (h, hkv) = (
-        ceil_div(m.num_attention_heads, tp),
-        ceil_div(m.num_key_value_heads, tp).max(1),
+        m.num_attention_heads.div_ceil(tp),
+        m.num_key_value_heads.div_ceil(tp).max(1),
     );
     let (df, v) = (
-        ceil_div(m.intermediate_size, tp).max(1),
-        ceil_div(m.vocab_size, tp),
+        m.intermediate_size.div_ceil(tp).max(1),
+        m.vocab_size.div_ceil(tp),
     );
 
     let attn = |name: &'static str, kind: AttnKind, n: u64, res: Residency| -> Op {
@@ -424,12 +425,15 @@ mod tests {
     fn prefill_qkv_shape() {
         let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
         // tp=1: m=(H+2·Hkv)·Dq=(32+16)·128=6144
-        let Op::Gemm { m: mm, k, .. } = &prefill_ops(m, 8, 1)[1] else {
+        let ops1 = prefill_ops(m, 8, 1);
+        let Op::Gemm { m: mm, k, .. } = ops1.iter().find(|o| o.name() == "QKV").unwrap() else {
             panic!("expected QKV Gemm");
         };
         assert_eq!((*mm, *k), (6144, 4096));
         // tp=8: H'=4, Hkv'=1 → m=(4+2)·128=768
-        let Op::Gemm { m: mm8, k: k8, .. } = &prefill_ops(m, 8, 8)[2] else {
+        let ops8 = prefill_ops(m, 8, 8);
+        let Op::Gemm { m: mm8, k: k8, .. } = ops8.iter().find(|o| o.name() == "QKV").unwrap()
+        else {
             panic!("expected QKV Gemm");
         };
         assert_eq!((*mm8, *k8), (768, 4096));
@@ -438,21 +442,21 @@ mod tests {
     #[test]
     fn prefill_ffn_shape() {
         let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
-        // tp=1: up m=Df·fi=28672, down k=14336(层内第 5、6 个算子)
+        // tp=1: up m=Df·fi=28672, down k=14336
         let ops1 = prefill_ops(m, 8, 1);
-        let Op::Gemm { m: up1, .. } = &ops1[5] else {
+        let Op::Gemm { m: up1, .. } = ops1.iter().find(|o| o.name() == "up+gate").unwrap() else {
             panic!("expected up Gemm");
         };
-        let Op::Gemm { k: down_k1, .. } = &ops1[6] else {
+        let Op::Gemm { k: down_k1, .. } = ops1.iter().find(|o| o.name() == "down").unwrap() else {
             panic!("expected down Gemm");
         };
         assert_eq!((*up1, *down_k1), (28_672, 14_336));
         // tp=8: Df'=⌈14336/8⌉=1792, up m=2·1792=3584, down k=1792
         let ops8 = prefill_ops(m, 8, 8);
-        let Op::Gemm { m: up8, .. } = &ops8[7] else {
+        let Op::Gemm { m: up8, .. } = ops8.iter().find(|o| o.name() == "up+gate").unwrap() else {
             panic!("expected up Gemm");
         };
-        let Op::Gemm { k: down_k8, .. } = &ops8[8] else {
+        let Op::Gemm { k: down_k8, .. } = ops8.iter().find(|o| o.name() == "down").unwrap() else {
             panic!("expected down Gemm");
         };
         assert_eq!((*up8, *down_k8), (3_584, 1_792));
@@ -488,8 +492,8 @@ mod tests {
     fn decode_kv_windows() {
         let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
         let ops = decode_ops(m, 2048, 256, 1);
-        // 层首 QKV n=1;Logit Pre n=in,Logit Suf n=out;全部 DECODE
-        let Op::Gemm { n, res, .. } = &ops[0] else {
+        // 层首 QKV n=1;全部 DECODE
+        let Op::Gemm { n, res, .. } = ops.iter().find(|o| o.name() == "QKV").unwrap() else {
             panic!("expected QKV Gemm");
         };
         assert_eq!(*n, 1);
@@ -501,20 +505,32 @@ mod tests {
                 o_on: true
             }
         ));
-        let Op::Attn { n, .. } = &ops[1] else {
+        // Logit Pre n=in 在 Logit Suf n=out 之前
+        let (i_pre, _) = ops
+            .iter()
+            .enumerate()
+            .find(|(_, o)| o.name() == "Logit Pre")
+            .unwrap();
+        let (i_suf, _) = ops
+            .iter()
+            .enumerate()
+            .find(|(_, o)| o.name() == "Logit Suf")
+            .unwrap();
+        assert!(i_pre < i_suf);
+        let Op::Attn { n, .. } = &ops[i_pre] else {
             panic!("expected Logit Pre");
         };
         assert_eq!(*n, 2048);
-        let Op::Attn { n, .. } = &ops[2] else {
+        let Op::Attn { n, .. } = &ops[i_suf] else {
             panic!("expected Logit Suf");
         };
         assert_eq!(*n, 256);
         // OutProj 与 FFN 的 n=1
-        for idx in [5usize, 6, 7] {
-            let Op::Gemm { n, res, .. } = &ops[idx] else {
-                panic!("expected Gemm at {idx}");
+        for name in ["OutProj", "up+gate", "down"] {
+            let Op::Gemm { n, res, .. } = ops.iter().find(|o| o.name() == name).unwrap() else {
+                panic!("expected Gemm {name}");
             };
-            assert_eq!(*n, 1, "op {idx}");
+            assert_eq!(*n, 1, "op {name}");
             assert!(matches!(
                 res,
                 crate::ops::Residency {
