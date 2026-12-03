@@ -1,6 +1,7 @@
 use crate::ops::{AttnKind, Collective, Op, Residency};
 use crate::units::{mem_multiplier, Bits};
 
+#[derive(Clone, Copy)]
 pub struct ModelConfig {
     pub name: &'static str,
     pub vocab_size: u64,
