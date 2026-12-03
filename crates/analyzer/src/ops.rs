@@ -14,6 +14,33 @@ impl Residency {
         w_on: false,
         o_on: false,
     };
+    /// decode 阶段驻留(GEMM 与 Logit/Attend):激活、输出在片上
+    pub const DECODE: Self = Self {
+        a_on: true,
+        w_on: false,
+        o_on: true,
+    };
+    /// prefill Logit:仅输出(score 矩阵)在片上
+    pub const PREFILL_LOGIT: Self = Self {
+        a_on: false,
+        w_on: false,
+        o_on: true,
+    };
+    /// prefill Attend:仅激活(score 矩阵)在片上
+    pub const PREFILL_ATTEND: Self = Self {
+        a_on: true,
+        w_on: false,
+        o_on: false,
+    };
+}
+
+/// Attn 的两种代数形态
+#[derive(Clone, Copy)]
+pub enum AttnKind {
+    /// Q·Kᵀ:a=(B,h,m,d) o=(B,h,m,n)
+    Logit,
+    /// P·V:a=(B,h,m,n) o=(B,h,m,d)
+    Attend,
 }
 
 pub enum Op {
@@ -26,7 +53,7 @@ pub enum Op {
     },
     Attn {
         name: &'static str,
-        is_logit: bool,
+        kind: AttnKind,
         h: u64,
         m: u64,
         n: u64,
@@ -67,12 +94,20 @@ impl Tensors {
         mul_elem(self.o, b)
     }
     pub fn total_bytes(self, b: Bits) -> u64 {
-        mul_elem(self.a + self.w + self.o, b)
+        let elems = self
+            .a
+            .checked_add(self.w)
+            .and_then(|s| s.checked_add(self.o))
+            .expect("element count overflow");
+        mul_elem(elems, b)
     }
 }
 
+/// 字节换算(mem_multiplier 均为 2 的幂,走精确整数乘)
 fn mul_elem(elems: u64, b: Bits) -> u64 {
-    (elems as f64 * mem_multiplier(b)) as u64
+    elems
+        .checked_mul(mem_multiplier(b) as u64)
+        .expect("byte count overflow")
 }
 
 impl Op {
@@ -98,7 +133,7 @@ impl Op {
                 o: batch * n * m,
             },
             Op::Attn {
-                is_logit,
+                kind,
                 h,
                 m,
                 n,
@@ -106,7 +141,7 @@ impl Op {
                 hkv,
                 ..
             } => {
-                if *is_logit {
+                if matches!(kind, AttnKind::Logit) {
                     Tensors {
                         a: batch * h * m * d,
                         w: batch * hkv * n * d,
@@ -164,55 +199,46 @@ mod tests {
         };
         let t = op.tensors(1);
         assert_eq!(op.macs(1), 51_539_607_552);
-        assert_eq!(t.w_bytes(Bits::Bf16), (6144 * 4096 * 2) as u64); // 50,331,648
+        assert_eq!(op.macs(8), 8 * 51_539_607_552); // macs 随 batch 线性缩放
+        assert_eq!(op.weight_elems(), 25_165_824); // 6144*4096,不含 batch
+        assert_eq!(t.w_bytes(Bits::Bf16), 50_331_648);
         assert_eq!(t.total_bytes(Bits::Bf16), 92_274_688);
     }
 
     #[test]
     fn attn_tensor_algebra() {
+        // h=32, m=8, n=8, d=64, hkv=8, batch=2, bf16=2B
         let op = Op::Attn {
             name: "Logit",
-            is_logit: true,
+            kind: AttnKind::Logit,
             h: 32,
             m: 8,
             n: 8,
             d: 64,
             hkv: 8,
-            res: Residency {
-                a_on: false,
-                w_on: false,
-                o_on: true,
-            },
+            res: Residency::PREFILL_LOGIT,
         };
-        assert_eq!(op.macs(2), 2 * 32 * 8 * 8 * 64);
-        // K 张量 (B, Hkv, N, D)
-        assert_eq!(
-            op.tensors(2).w_bytes(Bits::Bf16),
-            (2 * 8 * 8 * 64 * 2) as u64
-        );
-        // Attend: w = V 张量 (B, Hkv, N, D), o = (B,H,M,D)
+        assert_eq!(op.macs(2), 262_144); // 2*32*8*8*64
+                                         // K 张量 (B, Hkv, N, D) = 2*8*8*64 元素 × 2B
+        assert_eq!(op.tensors(2).w_bytes(Bits::Bf16), 16_384);
+        // o = score 矩阵 (B, H, M, N) = 2*32*8*8 × 2B
+        assert_eq!(op.tensors(2).o_bytes(Bits::Bf16), 8_192);
+        // Attend: a = score 矩阵 (B, H, M, N); o = (B, H, M, D)
         let at = Op::Attn {
             name: "Attend",
-            is_logit: false,
+            kind: AttnKind::Attend,
             h: 32,
             m: 8,
             n: 8,
             d: 64,
             hkv: 8,
-            res: Residency {
-                a_on: true,
-                w_on: false,
-                o_on: false,
-            },
+            res: Residency::PREFILL_ATTEND,
         };
-        assert_eq!(
-            at.tensors(2).a_bytes(Bits::Bf16),
-            (2 * 32 * 8 * 8 * 2) as u64
-        );
-        assert_eq!(
-            at.tensors(2).o_bytes(Bits::Bf16),
-            (2 * 32 * 8 * 64 * 2) as u64
-        );
+        assert_eq!(at.tensors(2).a_bytes(Bits::Bf16), 8_192);
+        assert_eq!(at.tensors(2).o_bytes(Bits::Bf16), 65_536);
+        // KV 元素数随 batch 缩放:2*8*8*64 与 8*8*64(元素数,×2B 后即 16_384/8_192 字节)
+        assert_eq!(op.kv_elems(2), 8_192);
+        assert_eq!(op.kv_elems(1), 4_096);
     }
 
     #[test]
