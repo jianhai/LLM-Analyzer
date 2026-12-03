@@ -1,5 +1,8 @@
 use leptos::prelude::*;
+use wasm_bindgen::JsValue;
 
+use crate::charts::roofline;
+use crate::echart::EChart;
 use crate::fmt;
 use crate::panels::{SideBar, TopBar};
 use crate::state::AppCtx;
@@ -13,6 +16,27 @@ pub fn App() -> impl IntoView {
     let ctx = AppCtx::new();
     provide_context(ctx.clone());
     let report = ctx.report();
+
+    // roofline option:report(含 system/bits 依赖)+ 当前生效系统/精度 → JsValue
+    let ctx_opt = ctx.clone();
+    let report_opt = report;
+    let roof_opt: Memo<Option<JsValue>> = Memo::new(move |_| {
+        match report_opt.get() {
+            Ok(r) => {
+                let sys = ctx_opt.system();
+                let bits = ctx_opt.bits.get();
+                // 注意:serde_wasm_bindgen::to_value 会把 map(serde_json::Value)序列化成
+                // JS Map,ECharts 拿到后视为空对象;必须用 serialize_maps_as_objects
+                use serde::Serialize;
+                roofline::option(&r, &sys, bits)
+                    .serialize(
+                        &serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true),
+                    )
+                    .ok()
+            }
+            Err(_) => None,
+        }
+    });
 
     view! {
         <div class="app">
@@ -48,7 +72,13 @@ pub fn App() -> impl IntoView {
                                     fits=r.fits_in_memory
                                 />
                             </div>
-                            // TODO(Task 12/13):Roofline 图表区
+                            <div class="chart-row">
+                                <div class="chart-main">
+                                    <EChart id="roofline".to_string() option=roof_opt/>
+                                </div>
+                                // TODO(Task 13):右侧 1/3 放逐算子分解图 / KV 增长曲线
+                                <div class="chart-side"></div>
+                            </div>
                         }
                         .into_any(),
                     }}

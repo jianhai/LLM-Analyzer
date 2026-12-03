@@ -37,3 +37,8 @@ input[type="range"] {
 .card-oom { border: 2px solid #d32f2f; background: #fdecea; }
 .oom-badge { margin-top: 0.5rem; color: #d32f2f; font-weight: 600; font-size: 0.85rem; }
 .banner.error { background: #fdecea; color: #b71c1c; border: 1px solid #d32f2f; border-radius: 6px; padding: 0.75rem 1rem; }
+
+/* Task 12:图表区布局(roofline 2/3 + 右侧 1/3 留给 Task 13) */
+.chart-row { display: flex; gap: 1rem; align-items: stretch; }
+.chart-main { flex: 2 1 0; min-width: 0; }
+.chart-side { flex: 1 1 0; min-width: 0; }

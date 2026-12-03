@@ -1,4 +1,5 @@
 pub mod app;
+pub mod charts;
 pub mod echart;
 pub mod fmt;
 pub mod panels;
