@@ -1,6 +1,6 @@
-use analyzer::{Bits, NpuSpec};
 use analyzer::model::models;
 use analyzer::npu::systems;
+use analyzer::{Bits, NpuSpec};
 use leptos::prelude::*;
 
 use crate::state::AppCtx;
@@ -30,33 +30,31 @@ pub fn TopBar() -> impl IntoView {
             </label>
             <label class="field">
                 <span>"精度"</span>
-                <select on:input=move |ev| {
-                    let v = event_target_value(&ev);
-                    let b = match v.as_str() {
-                        "fp8" => Some(Bits::Fp8),
-                        "int4" => Some(Bits::Int4),
-                        "bf16" => Some(Bits::Bf16),
-                        _ => None,
-                    };
-                    if let Some(b) = b { ctx.bits.set(b); }
-                }>
-                    <option value="bf16" selected=true>"bf16"</option>
-                    <option value="fp8">"fp8"</option>
-                    <option value="int4">"int4"</option>
+                <select
+                    prop:value=move || bits_label(ctx.bits.get()).to_string()
+                    on:input=move |ev| {
+                        if let Some(b) = bits_from_label(&event_target_value(&ev)) {
+                            ctx.bits.set(b);
+                        }
+                    }
+                >
+                    {BITS_OPTIONS.iter().map(|(_, l)| {
+                        view! { <option value=*l>{*l}</option> }
+                    }).collect_view()}
                 </select>
             </label>
             <label class="field">
                 <span>"TP"</span>
-                <select on:input=move |ev| {
-                    if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                        ctx.tp.set(v);
-                    }
-                }>
-                    {[1u32, 2, 4, 8].map(|t| {
-                        let sel = t == 1;
-                        view! {
-                            <option value=t.to_string() selected=sel>{t.to_string()}</option>
+                <select
+                    prop:value=move || ctx.tp.get().to_string()
+                    on:input=move |ev| {
+                        if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                            ctx.tp.set(v);
                         }
+                    }
+                >
+                    {[1u32, 2, 4, 8].map(|t| {
+                        view! { <option value=t.to_string()>{t.to_string()}</option> }
                     }).collect_view()}
                 </select>
             </label>
@@ -64,22 +62,47 @@ pub fn TopBar() -> impl IntoView {
     }
 }
 
-/// 通用下拉:绑定 `RwSignal<&'static str>`,选中项高亮,禁用态占位。
+/// 精度选项(Bits ↔ 标签)。
+const BITS_OPTIONS: &[(Bits, &str)] = &[
+    (Bits::Bf16, "bf16"),
+    (Bits::Fp8, "fp8"),
+    (Bits::Int4, "int4"),
+];
+
+fn bits_label(b: Bits) -> &'static str {
+    BITS_OPTIONS
+        .iter()
+        .find(|(b2, _)| *b2 == b)
+        .map(|(_, l)| *l)
+        .unwrap_or("bf16")
+}
+
+fn bits_from_label(label: &str) -> Option<Bits> {
+    BITS_OPTIONS
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(b, _)| *b)
+}
+
+/// 通用下拉:绑定 `RwSignal<&'static str>`;prop:value 双向跟随信号,
+/// 程序化 set 后下拉自动选中对应项。禁用态占位。
 #[component]
 fn SelectSignal(value: RwSignal<&'static str>, options: Vec<&'static str>) -> impl IntoView {
     view! {
-        <select on:input=move |ev| {
-            let v = event_target_value(&ev);
-            if let Some(opt) = options.iter().find(|o| o.to_string() == v) {
-                value.set(opt);
+        <select
+            prop:value=move || value.get().to_string()
+            on:input=move |ev| {
+                let v = event_target_value(&ev);
+                if let Some(opt) = options.iter().find(|o| o.to_string() == v) {
+                    value.set(opt);
+                }
             }
-        }>
+        >
             {options
                 .iter()
                 .filter(|o| !o.contains("自定义"))
                 .map(|o| {
-                    let sel = *o == value.get();
-                    view! { <option value=*o selected=sel>{*o}</option> }
+                    view! { <option value=*o>{*o}</option> }
                 })
                 .collect_view()}
             {options
@@ -128,19 +151,29 @@ fn NumField(
     step: u64,
 ) -> impl IntoView {
     let set = move |v: u64| value.set(v.clamp(min, max));
+    // 数字输入框解析失败时红框提示(仅 UI 态,不写信号)。
+    let invalid: RwSignal<bool> = RwSignal::new(false);
     view! {
         <div class="numfield">
             <label>
                 <span class="numlabel">{label}</span>
                 <input type="number"
+                    class=move || if invalid.get() { "invalid" } else { "" }
                     min=min.to_string() max=max.to_string() step=step.to_string()
                     prop:value=move || value.get().to_string()
-                    on:input=move |ev| {
-                        if let Ok(v) = event_target_value(&ev).parse::<u64>() { set(v); }
+                    on:change=move |ev| {
+                        match event_target_value(&ev).parse::<u64>() {
+                            Ok(v) => {
+                                invalid.set(false);
+                                set(v);
+                            }
+                            Err(_) => invalid.set(true),
+                        }
                     }
                 />
             </label>
             <input type="range"
+                aria-label=label
                 min=min.to_string() max=max.to_string() step=step.to_string()
                 prop:value=move || value.get().to_string()
                 on:input=move |ev| {

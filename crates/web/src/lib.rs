@@ -1,5 +1,3 @@
-use leptos::prelude::*;
-
 pub mod app;
 pub mod echart;
 pub mod fmt;
@@ -16,9 +14,9 @@ pub fn mount() {
 
 #[cfg(test)]
 mod tests {
-    use analyzer::{analyze, Analysis, Bits};
     use analyzer::model::models;
     use analyzer::npu::systems;
+    use analyzer::{analyze, Analysis, Bits};
 
     #[test]
     fn analyzer_runs_on_host() {
@@ -41,7 +39,7 @@ mod tests {
     #[test]
     fn fmt_helpers() {
         assert_eq!(crate::fmt::ms(0.25), "250 µs");
-        assert_eq!(crate::fmt::gb(2 * 1024 * 1024 * 1024), "2.00 GiB");
+        assert_eq!(crate::fmt::gb(2.0 * 1024.0 * 1024.0 * 1024.0), "2.00 GiB");
         assert_eq!(crate::fmt::tps(9876.0), "9,876");
     }
 }

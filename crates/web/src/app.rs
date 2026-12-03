@@ -4,6 +4,9 @@ use crate::fmt;
 use crate::panels::{SideBar, TopBar};
 use crate::state::AppCtx;
 
+/// Err 时占位卡片的标题(与 Ok 分支的卡片一一对应)。
+const EMPTY_CARD_TITLES: &[&str] = &["TTFT", "TPOT", "吞吐", "显存"];
+
 /// 主应用:顶栏 + 左栏(参数)+ 右侧内容区(指标卡)。
 #[component]
 pub fn App() -> impl IntoView {
@@ -26,10 +29,9 @@ pub fn App() -> impl IntoView {
                         Err(msg) => view! {
                             <div class="banner error">{msg}</div>
                             <div class="cards">
-                                <MetricCard title="TTFT" value="—".to_string()/>
-                                <MetricCard title="TPOT" value="—".to_string()/>
-                                <MetricCard title="吞吐" value="—".to_string()/>
-                                <MetricCard title="显存" value="—".to_string()/>
+                                {EMPTY_CARD_TITLES.iter().map(|t| {
+                                    view! { <MetricCard title=t value="—".to_string()/> }
+                                }).collect_view()}
                             </div>
                         }
                         .into_any(),
@@ -79,11 +81,11 @@ fn MemCard(
     view! {
         <div class=if fits { "card card-ok" } else { "card card-oom" }>
             <div class="card-title">"显存"</div>
-            <div class="card-value">{fmt::gb(total_bytes)}</div>
+            <div class="card-value">{fmt::gb(total_bytes as f64)}</div>
             <div class="card-sub">
-                {format!("权重 {} / KV {}", fmt::gb(weight_bytes), fmt::gb(kv_bytes))}
+                {format!("权重 {} / KV {}", fmt::gb(weight_bytes as f64), fmt::gb(kv_bytes as f64))}
                 <br/>
-                {format!("每卡可用 {}", fmt::gb(mem_size_bytes))}
+                {format!("每卡可用 {}", fmt::gb(mem_size_bytes as f64))}
             </div>
             {if fits {
                 None
@@ -93,8 +95,8 @@ fn MemCard(
                         <div class="oom-badge">
                             {format!(
                                 "OOM:需要 {} / 可用 {}",
-                                fmt::gb(total_bytes),
-                                fmt::gb(mem_size_bytes),
+                                fmt::gb(total_bytes as f64),
+                                fmt::gb(mem_size_bytes as f64),
                             )}
                         </div>
                     },
