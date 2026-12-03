@@ -1,6 +1,9 @@
 //! 端到端分析:prefill/decode roofline 计时聚合与内存报告。
 //! 对齐 GenZ llm_prefill.py / llm_decode.py + analyse_model.py 的聚合口径。
 
+use std::collections::HashMap;
+use std::fmt;
+
 use crate::comm;
 use crate::model::{decode_ops, prefill_ops, ModelConfig};
 use crate::npu::NpuSpec;
@@ -9,6 +12,7 @@ use crate::roofline::{self, Bound};
 use crate::units::{mem_gb_to_bytes, mem_multiplier, Bits};
 
 /// 分析请求:并行度与 batch/token 配置
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Analysis {
     pub batch_size: u64,
     pub input_tokens: u64,
@@ -17,14 +21,39 @@ pub struct Analysis {
     pub bits: Bits,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum AnalysisError {
-    InvalidConfig(String),
+/// 相位:同名算子在 prefill 与 decode 下分别聚合
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Phase {
+    Prefill,
+    Decode,
 }
 
-/// 同名算子(prefill+decode 合并)的聚合统计
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum AnalysisError {
+    InvalidConfig { field: &'static str, reason: String },
+    Overflow { field: &'static str },
+}
+
+impl fmt::Display for AnalysisError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnalysisError::InvalidConfig { field, reason } => {
+                write!(f, "配置无效:字段 {field}:{reason}")
+            }
+            AnalysisError::Overflow { field } => {
+                write!(f, "算术溢出:字段 {field} 超出 u64 范围")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnalysisError {}
+
+/// 同名同相位算子的聚合统计
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpStat {
     pub name: String,
+    pub phase: Phase,
     pub count: u64,
     pub macs: u64,
     pub bytes: u64,
@@ -35,6 +64,7 @@ pub struct OpStat {
 }
 
 /// 端到端报告
+#[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub ttft_ms: f64,
     pub tpot_ms: f64,
@@ -52,29 +82,74 @@ pub struct Report {
 impl Analysis {
     fn validate(&self, m: &ModelConfig) -> Result<(), AnalysisError> {
         if self.batch_size < 1 {
-            return Err(AnalysisError::InvalidConfig(
-                "batch_size must be >= 1".into(),
-            ));
+            return Err(AnalysisError::InvalidConfig {
+                field: "batch_size",
+                reason: "must be >= 1".into(),
+            });
         }
         if self.input_tokens < 1 {
-            return Err(AnalysisError::InvalidConfig(
-                "input_tokens must be >= 1".into(),
-            ));
+            return Err(AnalysisError::InvalidConfig {
+                field: "input_tokens",
+                reason: "must be >= 1".into(),
+            });
         }
         if self.tp < 1 {
-            return Err(AnalysisError::InvalidConfig("tp must be >= 1".into()));
+            return Err(AnalysisError::InvalidConfig {
+                field: "tp",
+                reason: "must be >= 1".into(),
+            });
         }
         if m.num_key_value_heads > m.num_attention_heads {
-            return Err(AnalysisError::InvalidConfig(
-                "num_key_value_heads must be <= num_attention_heads".into(),
-            ));
+            return Err(AnalysisError::InvalidConfig {
+                field: "num_key_value_heads",
+                reason: "must be <= num_attention_heads".into(),
+            });
         }
         Ok(())
     }
 }
 
-/// 逐算子计时(含 Sync 集合通信),并把结果累加进聚合表与总时延
-fn accumulate(ops: &[Op], sys: &NpuSpec, a: &Analysis, total_s: &mut f64, acc: &mut Vec<Acc>) {
+/// (name, phase) 聚合累加器:分别累计 compute/memory/comm 时间,
+/// 聚合 bound 由累计值按 GenZ 比值规则重导出
+struct Acc {
+    name: &'static str,
+    phase: Phase,
+    count: u64,
+    macs: u64,
+    bytes: u64,
+    ms: f64,
+    compute_s: f64,
+    memory_s: f64,
+    comm_s: f64,
+}
+
+/// 与 OpCost::finalize 相同的 GenZ 规则,用于从累计值重导出聚合 bound
+fn derive_bound(compute_s: f64, memory_s: f64, comm_s: f64) -> Bound {
+    if memory_s == 0.0 && compute_s == 0.0 && comm_s > 0.0 {
+        Bound::Comm
+    } else {
+        let ratio = if memory_s > 0.0 {
+            compute_s / memory_s
+        } else {
+            0.0
+        };
+        if ratio > 1.0 {
+            Bound::Compute
+        } else {
+            Bound::Memory
+        }
+    }
+}
+
+/// 逐算子计时(含 Sync 集合通信),单次扫描累加进 (name, phase) 聚合表与总时延
+fn accumulate(
+    ops: &[Op],
+    phase: Phase,
+    sys: &NpuSpec,
+    a: &Analysis,
+    total_s: &mut f64,
+    acc: &mut HashMap<(&'static str, Phase), Acc>,
+) -> Result<(), AnalysisError> {
     for op in ops {
         let mut c = roofline::cost(op, sys, a.bits, a.batch_size);
         if matches!(op, Op::Sync { .. }) {
@@ -82,32 +157,32 @@ fn accumulate(ops: &[Op], sys: &NpuSpec, a: &Analysis, total_s: &mut f64, acc: &
         }
         *total_s += c.exec_s;
         let t = op.tensors(a.batch_size);
-        if !acc.iter().any(|e| e.name == op.name()) {
-            acc.push(Acc {
-                name: op.name().to_string(),
-                count: 0,
-                macs: 0,
-                bytes: 0,
-                ms: 0.0,
-                bound: c.bound,
-            });
-        }
-        let entry = acc.iter_mut().find(|e| e.name == op.name()).unwrap();
+        let entry = acc.entry((op.name(), phase)).or_insert_with(|| Acc {
+            name: op.name(),
+            phase,
+            count: 0,
+            macs: 0,
+            bytes: 0,
+            ms: 0.0,
+            compute_s: 0.0,
+            memory_s: 0.0,
+            comm_s: 0.0,
+        });
         entry.count += 1;
-        entry.macs += op.macs(a.batch_size);
-        entry.bytes += t.total_bytes(a.bits);
+        entry.macs = entry
+            .macs
+            .checked_add(op.macs(a.batch_size))
+            .ok_or(AnalysisError::Overflow { field: "macs" })?;
+        entry.bytes = entry
+            .bytes
+            .checked_add(t.total_bytes(a.bits))
+            .ok_or(AnalysisError::Overflow { field: "bytes" })?;
         entry.ms += c.exec_s * 1000.0;
-        entry.bound = c.bound;
+        entry.compute_s += c.compute_s;
+        entry.memory_s += c.memory_s;
+        entry.comm_s += c.comm_s;
     }
-}
-
-struct Acc {
-    name: String,
-    count: u64,
-    macs: u64,
-    bytes: u64,
-    ms: f64,
-    bound: Bound,
+    Ok(())
 }
 
 pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, AnalysisError> {
@@ -120,36 +195,46 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
 
     let mut ttft_s = 0.0;
     let mut tpot_s = 0.0;
-    let mut acc: Vec<Acc> = Vec::new();
-    accumulate(&prefill, s, a, &mut ttft_s, &mut acc);
-    accumulate(&decode, s, a, &mut tpot_s, &mut acc);
+    let mut acc: HashMap<(&'static str, Phase), Acc> = HashMap::new();
+    accumulate(&prefill, Phase::Prefill, s, a, &mut ttft_s, &mut acc)?;
+    accumulate(&decode, Phase::Decode, s, a, &mut tpot_s, &mut acc)?;
 
     // 权重只在 prefill 统计一遍(decode 的 GEMM 权重与 prefill 相同)
     let weight_elems: u64 = prefill.iter().map(|op| op.weight_elems()).sum();
     let weight_bytes = weight_elems
         .checked_mul(mem_multiplier(a.bits) as u64)
-        .expect("weight byte overflow");
+        .ok_or(AnalysisError::Overflow {
+            field: "weight_bytes",
+        })?;
 
     let kv_elems: u64 = decode.iter().map(|op| op.kv_elems(a.batch_size)).sum();
     let kv_bytes = kv_elems
         .checked_mul(mem_multiplier(a.bits) as u64)
-        .expect("kv byte overflow");
-    let kv_bytes_per_seq = (2
+        .ok_or(AnalysisError::Overflow { field: "kv_bytes" })?;
+    // 闭式公式(每序列):须与 Op::kv_elems 的逐算子求和保持同步,
+    // 见 llama8b_memory_report 测试的交叉验证
+    let kv_bytes_per_seq = (2u64
         * m.num_decoder_layers
         * m.num_key_value_heads
         * m.head_dim
         * (a.input_tokens + a.output_tokens))
         .checked_mul(mem_multiplier(a.bits) as u64)
-        .expect("kv per-seq byte overflow");
+        .ok_or(AnalysisError::Overflow {
+            field: "kv_bytes_per_seq",
+        })?;
 
-    let total_bytes = weight_bytes + kv_bytes;
-    let mem_size_bytes = mem_gb_to_bytes(s.mem_size_gb);
+    let total_bytes = weight_bytes
+        .checked_add(kv_bytes)
+        .ok_or(AnalysisError::Overflow {
+            field: "total_bytes",
+        })?;
+    let mem_size_bytes = mem_gb_to_bytes(s.mem_size_gb) as u64;
     // GenZ 口径:prefill_ops/decode_ops 已按 tp 分片生成算子,weight/kv 字节即每卡需求,
     // 直接与单卡容量比较
-    let fits_in_memory = total_bytes as f64 <= mem_size_bytes;
+    let fits_in_memory = total_bytes <= mem_size_bytes;
 
-    let per_op = acc
-        .into_iter()
+    let mut per_op: Vec<OpStat> = acc
+        .into_values()
         .map(|e| {
             let intensity = if e.bytes > 0 {
                 (e.macs as f64 * 2.0) / e.bytes as f64
@@ -162,29 +247,34 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
                 0.0
             };
             OpStat {
-                name: e.name,
+                name: e.name.to_string(),
+                phase: e.phase,
                 count: e.count,
                 macs: e.macs,
                 bytes: e.bytes,
                 ms: e.ms,
-                bound: e.bound,
+                bound: derive_bound(e.compute_s, e.memory_s, e.comm_s),
                 intensity,
                 attained_flops,
             }
         })
         .collect();
+    // ms 降序:对 UI 消费者更友好(最耗时算子排最前)
+    per_op.sort_by(|x, y| y.ms.total_cmp(&x.ms));
 
+    // 吞吐(GenZ 口径):每秒处理的 token 数 = batch / 相位时长(秒)。
+    // 与 ttft_ms/tpot_ms 的换算因子 ×1000 相互抵消,直接用 bs/秒 即可。
     let bs = a.batch_size as f64;
     Ok(Report {
         ttft_ms: ttft_s * 1000.0,
         tpot_ms: tpot_s * 1000.0,
-        prefill_throughput_tps: 1000.0 * bs / (ttft_s * 1000.0),
-        decode_throughput_tps: 1000.0 * bs / (tpot_s * 1000.0),
+        prefill_throughput_tps: bs / ttft_s,
+        decode_throughput_tps: bs / tpot_s,
         weight_bytes,
         kv_bytes,
         kv_bytes_per_seq,
         total_bytes,
-        mem_size_bytes: mem_size_bytes as u64,
+        mem_size_bytes,
         fits_in_memory,
         per_op,
     })
@@ -299,19 +389,37 @@ mod tests {
             num_key_value_heads: 8, // > heads
             head_dim: 8,
         };
-        assert!(analyze(&bad_kv, &h100(), &base()).is_err());
+        assert!(matches!(
+            analyze(&bad_kv, &h100(), &base()),
+            Err(AnalysisError::InvalidConfig {
+                field: "num_key_value_heads",
+                ..
+            })
+        ));
         let mut t0 = base();
         t0.tp = 0;
         assert!(matches!(
             analyze(llama8b(), &h100(), &t0),
-            Err(AnalysisError::InvalidConfig(_))
+            Err(AnalysisError::InvalidConfig { field: "tp", .. })
         ));
         let mut b0 = base();
         b0.batch_size = 0;
-        assert!(analyze(llama8b(), &h100(), &b0).is_err());
+        assert!(matches!(
+            analyze(llama8b(), &h100(), &b0),
+            Err(AnalysisError::InvalidConfig {
+                field: "batch_size",
+                ..
+            })
+        ));
         let mut i0 = base();
         i0.input_tokens = 0;
-        assert!(analyze(llama8b(), &h100(), &i0).is_err());
+        assert!(matches!(
+            analyze(llama8b(), &h100(), &i0),
+            Err(AnalysisError::InvalidConfig {
+                field: "input_tokens",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -328,11 +436,33 @@ mod tests {
             },
         )
         .unwrap();
-        let qkv = r.per_op.iter().find(|o| o.name == "QKV").unwrap();
-        assert_eq!(qkv.count, 64); // prefill 32 + decode 32
-        let up = r.per_op.iter().find(|o| o.name == "up+gate").unwrap();
-        assert_eq!(up.count, 64);
-        // tp=1 不应有任何 Sync 聚合项
+        // Fix 8:同名算子按相位拆分,不合并
+        let qkv_pre = r
+            .per_op
+            .iter()
+            .find(|o| o.name == "QKV" && o.phase == Phase::Prefill)
+            .unwrap();
+        let qkv_dec = r
+            .per_op
+            .iter()
+            .find(|o| o.name == "QKV" && o.phase == Phase::Decode)
+            .unwrap();
+        assert_eq!(qkv_pre.count, 32);
+        assert_eq!(qkv_dec.count, 32);
+        let up_pre = r
+            .per_op
+            .iter()
+            .find(|o| o.name == "up+gate" && o.phase == Phase::Prefill)
+            .unwrap();
+        let up_dec = r
+            .per_op
+            .iter()
+            .find(|o| o.name == "up+gate" && o.phase == Phase::Decode)
+            .unwrap();
+        assert_eq!(up_pre.count, 32);
+        assert_eq!(up_dec.count, 32);
+        let qkv = qkv_pre; // 下方自洽检查针对单相位条目
+                           // tp=1 不应有任何 Sync 聚合项
         assert!(!r.per_op.iter().any(|o| o.name == "MHA AR"));
         // intensity 与 attained 自洽
         assert!((qkv.intensity - qkv.macs as f64 * 2.0 / qkv.bytes as f64).abs() < 1e-9);
@@ -382,9 +512,13 @@ mod tests {
         // python3: kv_per_seq = 2·16·8·64·(128+16)·2 = 4,718,592
         assert_eq!(r.kv_bytes_per_seq, 4_718_592);
         // python3 聚合抽查:QKV count=32, macs=12,985,565,184, bytes=423,788,544
-        let qkv = r.per_op.iter().find(|o| o.name == "QKV").unwrap();
-        assert_eq!(qkv.count, 32);
-        assert_eq!(qkv.macs, 12_985_565_184);
-        assert_eq!(qkv.bytes, 423_788_544);
+        // 逐相位拆分后,金标准总量 = prefill + decode 两相位之和
+        let qkv_total: (u64, u64, u64) = r
+            .per_op
+            .iter()
+            .filter(|o| o.name == "QKV")
+            .map(|o| (o.count, o.macs, o.bytes))
+            .fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        assert_eq!(qkv_total, (32, 12_985_565_184, 423_788_544));
     }
 }
