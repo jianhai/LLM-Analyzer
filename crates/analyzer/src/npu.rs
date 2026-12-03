@@ -1,0 +1,101 @@
+#[derive(Clone, Copy)]
+pub struct NpuSpec {
+    pub name: &'static str,
+    pub flops_tflops: f64,
+    pub mem_size_gb: f64,
+    pub mem_bw_gib: f64,
+    pub icn_bw_gib: f64,
+    pub icn_latency_us: f64,
+    pub onchip_bw_gib: f64,
+    pub eff_compute: f64,
+    pub eff_mem: f64,
+    pub eff_comm: f64,
+}
+
+pub mod systems {
+    use super::NpuSpec;
+
+    /// 静态系统表(name, Flops, Mem GB, BW GB/s, ICN GB/s, ICN_LL µs)
+    static SYSTEMS: &[NpuSpec] = &[
+        spec("A100_40GB_GPU", 312.0, 40.0, 1600.0, 150.0, 1.0),
+        spec("A100_80GB_GPU", 312.0, 80.0, 2039.0, 150.0, 1.0),
+        spec("H100_GPU", 989.0, 80.0, 3400.0, 450.0, 1.0),
+        spec("GH200_GPU", 1979.0, 144.0, 4900.0, 450.0, 1.0),
+        spec("B100", 3500.0, 192.0, 8000.0, 900.0, 0.25),
+        spec("GB200", 4500.0, 192.0, 8000.0, 900.0, 0.25),
+        spec("TPUv4", 275.0, 32.0, 1228.0, 24.0, 1.0),
+        spec("TPUv5e", 197.0, 16.0, 820.0, 50.0, 1.0),
+        spec("TPUv5p", 459.0, 95.0, 2765.0, 450.0, 1.0),
+        spec("TPUv6", 926.0, 32.0, 1640.0, 100.0, 1.0),
+        spec("MI300X", 1307.0, 192.0, 5300.0, 400.0, 1.0),
+        spec("MI325X", 1307.0, 256.0, 6000.0, 400.0, 1.0),
+        spec("Gaudi3", 1835.0, 128.0, 3675.0, 300.0, 1.0),
+    ];
+
+    const fn spec(
+        name: &'static str,
+        flops_tflops: f64,
+        mem_size_gb: f64,
+        mem_bw_gib: f64,
+        icn_bw_gib: f64,
+        icn_latency_us: f64,
+    ) -> NpuSpec {
+        NpuSpec {
+            name,
+            flops_tflops,
+            mem_size_gb,
+            mem_bw_gib,
+            icn_bw_gib,
+            icn_latency_us,
+            onchip_bw_gib: 18000.0,
+            eff_compute: 1.0,
+            eff_mem: 1.0,
+            eff_comm: 1.0,
+        }
+    }
+
+    pub fn get(name: &str) -> Option<NpuSpec> {
+        SYSTEMS.iter().find(|s| s.name == name).copied()
+    }
+
+    pub fn all() -> impl Iterator<Item = NpuSpec> {
+        SYSTEMS.iter().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h100_spec() {
+        let s = systems::get("H100_GPU").unwrap();
+        assert_eq!(s.flops_tflops, 989.0);
+        assert_eq!(s.mem_bw_gib, 3400.0);
+        assert_eq!(s.mem_size_gb, 80.0);
+        assert_eq!(s.icn_latency_us, 1.0);
+    }
+
+    #[test]
+    fn table_has_all_entries() {
+        let names = [
+            "A100_40GB_GPU",
+            "A100_80GB_GPU",
+            "H100_GPU",
+            "GH200_GPU",
+            "B100",
+            "GB200",
+            "TPUv4",
+            "TPUv5e",
+            "TPUv5p",
+            "TPUv6",
+            "MI300X",
+            "MI325X",
+            "Gaudi3",
+        ];
+        for n in names {
+            assert!(systems::get(n).is_some(), "missing {}", n);
+        }
+        assert!(systems::get("nope").is_none());
+    }
+}
