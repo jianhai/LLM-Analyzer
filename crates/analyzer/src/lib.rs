@@ -1,3 +1,4 @@
+pub mod comm;
 pub mod model;
 pub mod npu;
 pub mod ops;
