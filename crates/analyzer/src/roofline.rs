@@ -9,13 +9,61 @@ pub enum Bound {
     Comm,
 }
 
+impl Bound {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Bound::Compute => "Compute",
+            Bound::Memory => "Memory",
+            Bound::Comm => "Comm",
+        }
+    }
+}
+
 pub struct OpCost {
     pub compute_s: f64,
     pub memory_s: f64,
-    /// 本任务恒 0;Sync 的集合通信在 Task 5 由 analyze 计入
+    /// comm_s 由 Task 7 的 analyze 经 with_comm 注入,公式在 comm.rs
     pub comm_s: f64,
     pub exec_s: f64,
     pub bound: Bound,
+}
+
+impl OpCost {
+    /// 统一推导 exec_s 与 bound(GenZ 语义:compute/memory 比值,严格 >1 为 Compute;
+    /// compute==memory==0 且 comm>0 → Comm)
+    fn finalize(compute_s: f64, memory_s: f64, comm_s: f64) -> Self {
+        let exec_s = compute_s.max(memory_s).max(comm_s);
+
+        // GenZ:com_to_mem_ratio = compute/memory;>1 → Compute,否则 Memory;
+        // memory==0 时 ratio=0 → Collective(Comm)
+        let bound = if memory_s == 0.0 && compute_s == 0.0 && comm_s > 0.0 {
+            Bound::Comm
+        } else {
+            let ratio = if memory_s > 0.0 {
+                compute_s / memory_s
+            } else {
+                0.0
+            };
+            if ratio > 1.0 {
+                Bound::Compute
+            } else {
+                Bound::Memory
+            }
+        };
+
+        OpCost {
+            compute_s,
+            memory_s,
+            comm_s,
+            exec_s,
+            bound,
+        }
+    }
+
+    /// Task 7 为 Sync 算子附加集合通信时间,重导出 exec_s/bound
+    pub fn with_comm(self, comm_s: f64) -> Self {
+        Self::finalize(self.compute_s, self.memory_s, comm_s)
+    }
 }
 
 /// GenZ operator_base.py::get_roofline 语义的逐算子计时代价
@@ -33,40 +81,15 @@ pub fn cost(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> OpCost {
         tensor_time(op, sys, bits, batch) / sys.eff_mem
     };
 
-    let comm_s = 0.0; // Task 5 接入
-
-    let exec_s = compute_s.max(memory_s).max(comm_s);
-
-    // GenZ:com_to_mem_ratio = compute/memory;>1 → Compute,否则 Memory;
-    // memory==0 时 ratio=0 → Collective(Comm)
-    let bound = if memory_s == 0.0 && compute_s == 0.0 && comm_s > 0.0 {
-        Bound::Comm
-    } else {
-        let ratio = if memory_s > 0.0 {
-            compute_s / memory_s
-        } else {
-            0.0
-        };
-        if ratio > 1.0 {
-            Bound::Compute
-        } else {
-            Bound::Memory
-        }
-    };
-
-    OpCost {
-        compute_s,
-        memory_s,
-        comm_s,
-        exec_s,
-        bound,
-    }
+    // comm_s 由 Task 7 的 analyze 经 with_comm 注入,公式在 comm.rs
+    OpCost::finalize(compute_s, memory_s, 0.0)
 }
 
 /// 逐张量(a/w/o)按驻留选带宽的访存时间
 fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
     let res = match op {
         Op::Gemm { res, .. } | Op::Attn { res, .. } => *res,
+        // 仅防御;cost() 的 MACs==0 守卫先返回
         Op::Sync { .. } => Residency::ALL_OFF,
     };
     let t = op.tensors(batch);
@@ -151,5 +174,27 @@ mod tests {
         let base = cost(&qkv_prefill(), &h100(), Bits::Bf16, 1);
         let half = cost(&qkv_prefill(), &sys, Bits::Bf16, 1);
         assert!((half.compute_s - 2.0 * base.compute_s).abs() < 2.0 * base.compute_s * 1e-9);
+    }
+
+    #[test]
+    fn eff_mem_derates_memory() {
+        let mut sys = h100();
+        sys.eff_mem = 0.5;
+        let base = cost(&qkv_prefill(), &h100(), Bits::Bf16, 1);
+        let half = cost(&qkv_prefill(), &sys, Bits::Bf16, 1);
+        assert!((half.memory_s - 2.0 * base.memory_s).abs() < 2.0 * base.memory_s * 1e-9);
+        assert!((half.compute_s - base.compute_s).abs() < base.compute_s * 1e-9);
+    }
+
+    #[test]
+    fn comm_bound_via_with_comm() {
+        let c = OpCost::finalize(0.0, 0.0, 1e-3).with_comm(1e-3);
+        assert_eq!(c.bound, Bound::Comm);
+        assert_eq!(c.bound.label(), "Comm");
+        assert_eq!(c.exec_s, 1e-3);
+        assert_eq!(c.comm_s, 1e-3);
+
+        assert_eq!(Bound::Compute.label(), "Compute");
+        assert_eq!(Bound::Memory.label(), "Memory");
     }
 }
