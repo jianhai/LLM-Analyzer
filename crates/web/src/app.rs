@@ -60,15 +60,9 @@ pub fn App() -> impl IntoView {
                     <p class="tagline">"解析式 LLM 推理建模 · 移植自 GenZ/ECHELON"</p>
                 </div>
                 <TopBar/>
-                // TODO(pages): 仓库地址待定(Task 16 发布时替换)
-                <a
-                    class="gh-link"
-                    href="https://github.com/placeholder/llm-roofline-analyzer"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                >
-                    "GitHub"
-                </a>
+                // TODO(remote): 建远端后恢复链接
+                // <a class="gh-link" href="https://github.com/<org>/llm-roofline-analyzer"
+                //    target="_blank" rel="noopener noreferrer">"GitHub"</a>
             </header>
             <div class="main">
                 <aside class="sidebar-wrap">

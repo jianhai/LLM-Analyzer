@@ -133,3 +133,20 @@ roofline/
 ## 8. 迭代路线(MVP 之后)
 
 MoE 算子与 EP → PP 与并行策略自动搜索 → chunked prefill / 投机解码 → Pareto 前沿可视化 → HF config 在线拉取。
+
+## 实现增补(2026-12-04)
+
+原设计之后的实现偏差记录(均为实现优于或等价于原设计的部分):
+
+- **模块划分**:算子代数与计时代价落在 `ops.rs`(Op 类型与算术)与
+  `roofline.rs`(屋顶线计时),而非原设计的单一大模块;数据表在
+  `model.rs` / `npu.rs`(模型与硬件内置表)。
+- **错误展示**:UI 顶部横幅(替代原设计的「就地显示在对应控件旁」),
+  对 OOM 等全局性错误更直观,实现也更简单。
+- **JS 胶水约 150 行**(而非设计稿估计的 ~30 行):ECharts option 主体在
+  Rust 侧序列化为 JSON 传入,但 tooltip / 坐标轴 formatter 必须是驻留
+  JS 侧的函数回调,无法跨 wasm 边界序列化,故胶水行数高于估计;
+  除 vendored ECharts 外全部逻辑仍在 Rust。
+- **WASM 冒烟**:未引入 `wasm-bindgen-test`,由主机侧测试
+  (`cargo test --workspace`)覆盖 `analyze()` 全流程与渲染 option 的
+  构建,等价且免 wasm 工具链依赖。

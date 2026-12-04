@@ -5,7 +5,8 @@
 纯 Rust(WASM + Leptos)实现的网页版 LLM 推理性能分析器:给定模型架构、硬件规格、
 并行策略与 serving 参数,解析估算 **TTFT / TPOT / 吞吐 / 显存占用**,并给出
 Roofline 可视化、KV 增长曲线与逐算子耗时分解。无后端、无第三方 CSS/JS 框架,
-静态部署即可运行。
+静态部署即可运行。除 vendored 的 ECharts 外,全部逻辑在 Rust;JS 胶水约 150 行
+(ECharts option 在 Rust 侧序列化为 JSON,tooltip / 坐标轴 formatter 必须驻留 JS 侧)。
 
 <!-- 截图占位(Task 16 发布时补充) -->
 <!-- ![screenshot](docs/screenshot.png) -->
@@ -26,7 +27,7 @@ Roofline 可视化、KV 增长曲线与逐算子耗时分解。无后端、无�
 ## 快速开始
 
 ```bash
-# 建模核心测试(纯 Rust,不需要 wasm 工具链)
+# 最快速验证:建模核心测试(纯 Rust,不需要 wasm 工具链)
 cargo test --workspace
 
 # 本地跑 Web UI(需 wasm32 target 与 trunk)
@@ -56,7 +57,7 @@ cd crates/web && trunk serve
 ## 与 GenZ 的关系
 
 建模公式、效率系数与精度乘数表移植自 GenZ-LLM-Analyzer(Georgia Tech,
-ICCAD'26,现名 ECHELON)。**Parity 验证**:从 GenZ notebook 提取 21+ 组
+ICCAD'26,现名 ECHELON)。**Parity 验证**:从 GenZ notebook 提取 22 组
 输入→输出对固化为 fixture,`cargo test -p analyzer --test parity` 断言
 TTFT / TPOT / 权重 / KV 与 GenZ 的最大相对偏差 ≤ 1%(实测最大约 0.01%)。
 
@@ -79,6 +80,9 @@ kernel 融合、CUDA graph、真实 attention kernel 的非线性等效应,目�
 - [ ] Chunked prefill / 投机解码建模
 - [ ] Pareto 前沿可视化(延迟 vs 吞吐,扫 batch/TP)
 
-## License
+## 许可与致谢
 
-TBD
+本项目以 [MIT License](LICENSE) 发布。建模公式、效率系数与精度乘数表移植自
+[GenZ-LLM-Analyzer](https://github.com/astra-sim/GenZ-LLM-Analyzer)(MIT,
+ICCAD'26 论文工具,现名 ECHELON)。`crates/web/assets/js/echarts.min.js` 为
+vendored 的 [ECharts](https://echarts.apache.org/)(Apache-2.0,未修改)。
