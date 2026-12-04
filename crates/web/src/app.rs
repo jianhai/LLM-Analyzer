@@ -55,8 +55,20 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="app">
             <header class="topbar-wrap">
-                <h1>"LLM Roofline Analyzer"</h1>
+                <div class="brand">
+                    <h1>"LLM Roofline Analyzer"</h1>
+                    <p class="tagline">"解析式 LLM 推理建模 · 移植自 GenZ/ECHELON"</p>
+                </div>
                 <TopBar/>
+                // TODO(pages): 仓库地址待定(Task 16 发布时替换)
+                <a
+                    class="gh-link"
+                    href="https://github.com/placeholder/llm-roofline-analyzer"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                >
+                    "GitHub"
+                </a>
             </header>
             <div class="main">
                 <aside class="sidebar-wrap">
@@ -124,10 +136,10 @@ fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
         view! {
             <tr>
                 <td>{op_stat.name.clone()}</td>
-                <td>{phase_zh(op_stat.phase)}</td>
+                <td>{phase_label(op_stat.phase)}</td>
                 <td>{op_stat.count.to_string()}</td>
-                <td>{fmt_macs(op_stat.macs as f64)}</td>
-                <td>{fmt_bytes(op_stat.bytes)}</td>
+                <td>{fmt::macs(op_stat.macs as f64)}</td>
+                <td>{fmt::bytes_short(op_stat.bytes)}</td>
                 <td>{fmt::ms(op_stat.ms)}</td>
                 <td>{bound_zh(op_stat.bound)}</td>
             </tr>
@@ -158,7 +170,7 @@ fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
     }
 }
 
-fn phase_zh(p: Phase) -> &'static str {
+fn phase_label(p: Phase) -> &'static str {
     match p {
         Phase::Prefill => "Prefill",
         Phase::Decode => "Decode",
@@ -171,27 +183,6 @@ fn bound_zh(b: analyzer::Bound) -> &'static str {
         Bound::Compute => "计算受限",
         Bound::Memory => "访存受限",
         Bound::Comm => "通信",
-    }
-}
-
-/// MACs 自适应:≥1e12 → T,否则 G。
-fn fmt_macs(v: f64) -> String {
-    if v >= 1e12 {
-        format!("{:.2} T", v / 1e12)
-    } else {
-        format!("{:.2} G", v / 1e9)
-    }
-}
-
-/// 字节自适应:≥1 GiB → GiB,否则 MiB。
-fn fmt_bytes(bytes: u64) -> String {
-    const GIB: f64 = 1_073_741_824.0;
-    const MIB: f64 = 1_048_576.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else {
-        format!("{:.1} MiB", b / MIB)
     }
 }
 

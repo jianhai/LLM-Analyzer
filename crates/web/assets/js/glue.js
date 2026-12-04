@@ -45,6 +45,40 @@ const FNS = {
     " GiB",
 };
 
+// 深色主题默认值:Rust 侧 option 只写系列色,文字/轴线基色在这里统一注入。
+// applyDefaults(base, o):叶子以 o 为准,o 未指定的键由 base 补齐。
+const C_TEXT = "#e6e8ee";
+const C_MUTE = "#9aa3b2";
+const C_LINE = "#3a3f4b";
+const DARK_BASE = {
+  backgroundColor: "transparent",
+  textStyle: { color: C_MUTE },
+  title: { textStyle: { color: C_TEXT }, subtextStyle: { color: C_MUTE } },
+  legend: { textStyle: { color: C_MUTE } },
+  xAxis: {
+    axisLabel: { color: C_MUTE },
+    axisLine: { lineStyle: { color: C_LINE } },
+    axisTick: { lineStyle: { color: C_LINE } },
+    nameTextStyle: { color: C_MUTE },
+    splitLine: { lineStyle: { color: "#2a2e38" } },
+  },
+  yAxis: {
+    axisLabel: { color: C_MUTE },
+    axisLine: { lineStyle: { color: C_LINE } },
+    axisTick: { lineStyle: { color: C_LINE } },
+    nameTextStyle: { color: C_MUTE },
+    splitLine: { lineStyle: { color: "#2a2e38" } },
+  },
+};
+
+function applyDefaults(base, o) {
+  if (Array.isArray(o) || o === null || typeof o !== "object") return o;
+  const r = {};
+  for (const k in o) r[k] = k in base ? applyDefaults(base[k], o[k]) : o[k];
+  for (const k in base) if (!(k in r)) r[k] = base[k];
+  return r;
+}
+
 function hydrate(o) {
   if (typeof o === "string" && o.startsWith("fn:")) {
     return FNS[o.slice(3)] || o;
@@ -70,7 +104,7 @@ function hydrate(o) {
   }
 
   window.rfChartInit = (id, option) => {
-    option = hydrate(option);
+    option = applyDefaults(DARK_BASE, hydrate(option));
     if (typeof echarts === "undefined") {
       console.error("rfChart: echarts 未加载,跳过 init(" + id + ")");
       return false;
@@ -86,7 +120,7 @@ function hydrate(o) {
   };
 
   window.rfChartUpdate = (id, option) => {
-    option = hydrate(option);
+    option = applyDefaults(DARK_BASE, hydrate(option));
     const chart = getChart(id);
     if (chart) { chart.setOption(option, true); return true; }
     return false;

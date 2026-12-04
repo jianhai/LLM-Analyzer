@@ -186,13 +186,13 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
                 "data": roof_data,
                 "symbol": "none",
                 "smooth": false,
-                "lineStyle": { "color": "#616161", "width": 2 },
-                "itemStyle": { "color": "#616161" },
+                "lineStyle": { "color": "#7a8291", "width": 2 },
+                "itemStyle": { "color": "#7a8291" },
                 "tooltip": { "formatter": "{c}" },
                 "z": 1,
             },
-            scatter(Phase::Prefill, "#1976d2"),
-            scatter(Phase::Decode, "#f57c00"),
+            scatter(Phase::Prefill, "#4f8ef7"),
+            scatter(Phase::Decode, "#f0954f"),
         ],
     })
 }

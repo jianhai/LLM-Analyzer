@@ -1,8 +1,8 @@
 //! 逐算子耗时分解(堆叠柱状图)option 构造。
 //!
 //! - 两根柱:Prefill 总 ms / Decode 总 ms,每根按类别分色堆叠
-//! - 类别按算子名前缀归类(通信优先判定:"AR"/"AG"/"Message"),
-//!   未知名字兜底 "其他"(归类完备性有单测覆盖)
+//! - 类别按算子名归类(通信按精确名集合判定),未知名字兜底
+//!   "其他"(归类完备性有单测覆盖)
 //! - y 轴线性 + 千分位刻度(glue.js `fn:commaTick`);tooltip 为
 //!   `fn:brkTip`(各类 ms 与占柱内百分比)
 
@@ -10,24 +10,30 @@ use analyzer::Report;
 use serde_json::{json, Value};
 
 /// 类别顺序即堆叠顺序与图例顺序。
+/// 色板与 style.css 变量保持同一视觉体系(深色主题)。
 pub const CATEGORIES: &[(&str, &str)] = &[
-    ("Embedding", "#7b1fa2"),
-    ("QKVO", "#1976d2"),
-    ("Attention", "#00897b"),
-    ("FFN", "#fbc02d"),
-    ("通信", "#e64a19"),
-    ("其他", "#9e9e9e"),
+    ("Embedding", "#b07ce8"),
+    ("QKVO", "#4f8ef7"),
+    ("Attention", "#39c6b5"),
+    ("FFN", "#f0c04f"),
+    ("通信", "#ef5350"),
+    ("其他", "#9aa3b2"),
 ];
 
-/// 算子名 → 类别。通信判定优先(Emb AR / MHA AR / FFN AR / Head AG 等
-/// 名字同时含类别前缀与 "AR"/"AG")。未知 → "其他"。
+/// TODO(structured-category): category 本质是算子的静态属性,应放进
+/// analyzer::OpStat(生成侧归类一次),而非在展示侧按名字猜。迁移后
+/// `categorize` 可整体删除。
+///
+/// 通信算子精确名单(与 model.rs 中 Op::Sync 的 name 一一对应)。
+/// 不用子串匹配:避免未来新增含 "ar"/"ag" 的算子名被误归类。
+const COMM_OPS: &[&str] = &["MHA AR", "FFN AR", "Emb AR", "Head AG"];
+
+/// 算子名 → 类别。通信按精确名集合判定,其余按前缀归类;未知 → "其他"。
 pub fn categorize(name: &str) -> &'static str {
-    let n = name.to_ascii_lowercase();
-    if n.contains("ar") || n.contains("ag") || n.contains("message") {
-        // 注意 "ar"/"ag" 是子串判定:与静态表中的 "MHA AR"/"FFN AR"/"Emb AR"/"Head AG"
-        // 一致;"attend" 不含这两者(verify: a-t-t-e-n-d,无 "ar"/"ag" 子串)
+    if COMM_OPS.contains(&name) {
         return "通信";
     }
+    let n = name.to_ascii_lowercase();
     if n.starts_with("embed") || n.starts_with("classifier") || n.starts_with("head") {
         return "Embedding";
     }
@@ -48,7 +54,7 @@ fn category_color(cat: &str) -> &'static str {
         .iter()
         .find(|(c, _)| *c == cat)
         .map(|(_, col)| *col)
-        .unwrap_or("#9e9e9e")
+        .unwrap_or("#9aa3b2")
 }
 
 /// Prefill=0、Decode=1 两根柱;返回每类别 [prefill_ms, decode_ms]。
@@ -166,6 +172,9 @@ mod tests {
         assert_eq!(categorize("FFN AR"), "通信");
         assert_eq!(categorize("Emb AR"), "通信");
         assert_eq!(categorize("Head AG"), "通信");
+        // 精确名集合:含 "ar"/"ag" 子串但不在名单内的名字不归类为通信
+        assert_eq!(categorize("Garbage"), "其他");
+        assert_eq!(categorize("aggregate"), "其他");
     }
 
     #[test]

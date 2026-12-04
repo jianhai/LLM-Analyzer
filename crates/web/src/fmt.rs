@@ -52,6 +52,30 @@ pub fn bytes(v: f64) -> String {
     }
 }
 
+/// MACs 自适应(明细表用):≥1e12 → T,否则 G,2 位小数。
+pub fn macs(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    if v >= 1e12 {
+        format!("{:.2} T", v / 1e12)
+    } else {
+        format!("{:.2} G", v / 1e9)
+    }
+}
+
+/// 字节自适应(明细表用):≥1 GiB → GiB(2 位),否则 MiB(1 位)。
+pub fn bytes_short(bytes: u64) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else {
+        format!("{:.1} MiB", b / MIB)
+    }
+}
+
 /// tok/s,千分位分隔。非有限值 → "—"。
 pub fn tps(v: f64) -> String {
     if !v.is_finite() {
@@ -146,6 +170,20 @@ mod tests {
     #[test]
     fn params_non_finite_is_dash() {
         assert_eq!(params(f64::NAN), "—");
+    }
+
+    #[test]
+    fn macs_formats() {
+        assert_eq!(macs(2.5e12), "2.50 T");
+        assert_eq!(macs(123.4e9), "123.40 G");
+        assert_eq!(macs(f64::NAN), "—");
+    }
+
+    #[test]
+    fn bytes_short_formats() {
+        assert_eq!(bytes_short(3 * 1_073_741_824), "3.00 GiB");
+        assert_eq!(bytes_short(2_621_440), "2.5 MiB");
+        assert_eq!(bytes_short(0), "0.0 MiB");
     }
 
     #[test]
