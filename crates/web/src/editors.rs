@@ -2,9 +2,7 @@
 //! 顶栏选中「自定义…」后,左栏下方展开对应表单;
 //! 数字输入 blur(change)提交,非法值红框不写入,语义错误就地红字。
 
-use analyzer::model::models;
-use analyzer::npu::systems;
-use analyzer::{Bits, ModelConfig, NpuSpec};
+use analyzer::{ModelConfig, NpuSpec};
 use leptos::prelude::*;
 
 use crate::fmt;
@@ -281,6 +279,9 @@ pub fn SystemEditor() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use analyzer::model::models;
+    use analyzer::Bits;
+
     use super::*;
     use crate::state::AppCtx;
     use analyzer::{analyze, Analysis};
