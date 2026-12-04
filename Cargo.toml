@@ -1,0 +1,26 @@
+[package]
+name = "rust_genz"
+version = "0.1.0"
+edition = "2024"
+include = ["src/**", "tests/*.rs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "VALIDATION.md", "data/*.json", "adapters/sdk.py", "python/GenZ/Astra_sim/fix_chakra_traces.py"]
+license = "MIT"
+description = "ECHELON / GenZ analytical model of distributed LLM inference"
+
+[[bin]]
+name = "genz"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+csv = "1"
+prost = "0.14"
+tempfile = "3"
+
+[profile.release]
+overflow-checks = true
+
+[workspace]
+members = ["bindings"]
+default-members = [".", "bindings"]
+resolver = "3"

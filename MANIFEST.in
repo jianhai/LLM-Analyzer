@@ -1,0 +1,11 @@
+include Cargo.toml Cargo.lock LICENSE README.md VALIDATION.md
+recursive-include src *.rs
+recursive-include data *.json
+recursive-include adapters *.py
+
+recursive-include python *.py
+recursive-include tests *.rs *.py
+recursive-include scripts *.py
+recursive-include notebook *.ipynb *.py
+recursive-include Website *.py *.jpg *.txt
+recursive-include bindings *.toml *.rs
