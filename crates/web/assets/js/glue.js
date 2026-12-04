@@ -68,6 +68,12 @@ function hydrate(o) {
     return true;
   };
 
+  window.rfChartClear = (id) => {
+    const chart = getChart(id);
+    if (chart) chart.clear();
+    return true;
+  };
+
   window.rfChartDispose = (id) => {
     const chart = getChart(id);
     if (chart) chart.dispose();

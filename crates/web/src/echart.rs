@@ -8,6 +8,8 @@ extern "C" {
     #[wasm_bindgen(js_namespace = window)]
     fn rfChartUpdate(id: &str, option: &JsValue) -> bool;
     #[wasm_bindgen(js_namespace = window)]
+    fn rfChartClear(id: &str) -> bool;
+    #[wasm_bindgen(js_namespace = window)]
     fn rfChartResize(id: &str) -> bool;
     #[wasm_bindgen(js_namespace = window)]
     fn rfChartDispose(id: &str) -> bool;
@@ -29,7 +31,11 @@ pub fn EChart(
     // 首次运行先尝试 update,失败(尚未 init)则 init;后续变化增量更新。
     // Effect 在视图挂载到 DOM 后首拍运行,保证 init 时元素已存在。
     Effect::new(move |_| {
-        let Some(opt) = option.get() else { return };
+        // option 为 None(如分析出错)时清空图表,避免旧图残留
+        let Some(opt) = option.get() else {
+            let _ = rfChartClear(&effect_id);
+            return;
+        };
         if !rfChartUpdate(&effect_id, &opt) {
             let _ = rfChartInit(&effect_id, &opt);
         }
