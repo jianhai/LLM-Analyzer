@@ -109,6 +109,14 @@ pub fn App() -> impl IntoView {
                     }}
                 </section>
             </div>
+            <footer class="foot">
+                <span>"灵感来自于 "</span>
+                <a
+                    href="https://github.com/astra-sim/GenZ-LLM-Analyzer"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                >"GenZ/ECHELON"</a>
+            </footer>
         </div>
     }
 }

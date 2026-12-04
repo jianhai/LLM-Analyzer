@@ -554,3 +554,25 @@ a:hover { text-decoration: underline; }
   .chart-row { flex-direction: column; }
   .card-value { font-size: 1.4rem; }
 }
+
+/* 页脚:致谢来源 ----------------------------------------------------------- */
+
+.foot {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 0 1.6rem 1.6rem;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  text-align: center;
+}
+.foot a {
+  color: var(--text-dim);
+  border-bottom: 1px dotted var(--border-strong);
+}
+.foot a:hover {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  text-decoration: none;
+}
