@@ -59,9 +59,12 @@ pub fn App() -> impl IntoView {
                     <h1>"LLM Roofline Analyzer"</h1>
                 </div>
                 <TopBar/>
-                // TODO(remote): 建远端后恢复链接
-                // <a class="gh-link" href="https://github.com/<org>/llm-roofline-analyzer"
-                //    target="_blank" rel="noopener noreferrer">"GitHub"</a>
+                <a
+                    class="gh-link"
+                    href="https://atomgit.com/luanjianhai/Analyzer"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                >"AtomGit"</a>
             </header>
             <div class="main">
                 <aside class="sidebar-wrap">
