@@ -57,7 +57,6 @@ pub fn App() -> impl IntoView {
             <header class="topbar-wrap">
                 <div class="brand">
                     <h1>"LLM Roofline Analyzer"</h1>
-                    <p class="tagline">"解析式 LLM 推理建模 · 移植自 GenZ/ECHELON"</p>
                 </div>
                 <TopBar/>
                 // TODO(remote): 建远端后恢复链接

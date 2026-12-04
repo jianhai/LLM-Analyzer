@@ -87,12 +87,6 @@ a:hover { text-decoration: underline; }
   letter-spacing: 0.02em;
 }
 
-.brand .tagline {
-  margin: 0.1rem 0 0;
-  font-size: 0.78rem;
-  color: var(--text-dim);
-}
-
 .topbar {
   display: flex;
   gap: 1rem;
