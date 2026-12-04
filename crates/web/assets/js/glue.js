@@ -13,6 +13,36 @@ const FNS = {
     const m = v / Math.pow(10, 3 * e);
     return (Number.isInteger(m) ? m : m.toPrecision(3)) + units[e];
   },
+  // 千分位整数(Task 13:y 轴 ms / x 轴 token 数)
+  commaTick: (v) => Number(v).toLocaleString("en-US"),
+  // 千分位 + 2 位小数(GiB 数值)
+  comma2: (v) =>
+    Number(v).toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }),
+  // 堆叠柱 tooltip(axis trigger):各类 ms 与占柱内百分比
+  brkTip: (params) => {
+    if (!Array.isArray(params) || params.length === 0) return "";
+    const total = params.reduce((s, p) => s + (p.value || 0), 0);
+    const head = params[0].axisValueLabel || params[0].name;
+    const lines = params
+      .filter((p) => p.value > 0)
+      .map((p) => {
+        const pct = total > 0 ? ((p.value / total) * 100).toFixed(1) : "0";
+        const ms = p.value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+        return p.marker + " " + p.seriesName + ": " + ms + " ms (" + pct + "%)";
+      });
+    const tot = total.toLocaleString("en-US", { maximumFractionDigits: 2 });
+    return "<b>" + head + "</b><br>" + lines.join("<br>") + "<br>合计: " + tot + " ms";
+  },
+  // KV 增长当前工作点 tooltip(params 为单点 [ctx, GiB])
+  kvCurTip: (p) =>
+    "<b>当前工作点</b><br>ctx = " +
+    Number(p.value[0]).toLocaleString("en-US") +
+    " token<br>每卡需求 " +
+    Number(p.value[1]).toLocaleString("en-US", { maximumFractionDigits: 2 }) +
+    " GiB",
 };
 
 function hydrate(o) {

@@ -1,7 +1,9 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
 
-use crate::charts::roofline;
+use analyzer::analyze::Phase;
+
+use crate::charts::{breakdown, kv_growth, roofline};
 use crate::echart::EChart;
 use crate::fmt;
 use crate::panels::{SideBar, TopBar};
@@ -20,22 +22,33 @@ pub fn App() -> impl IntoView {
     // roofline option:report(含 system/bits 依赖)+ 当前生效系统/精度 → JsValue
     let ctx_opt = ctx.clone();
     let report_opt = report;
-    let roof_opt: Memo<Option<JsValue>> = Memo::new(move |_| {
-        match report_opt.get() {
-            Ok(r) => {
-                let sys = ctx_opt.system();
-                let bits = ctx_opt.bits.get();
-                // 注意:serde_wasm_bindgen::to_value 会把 map(serde_json::Value)序列化成
-                // JS Map,ECharts 拿到后视为空对象;必须用 serialize_maps_as_objects
-                use serde::Serialize;
-                roofline::option(&r, &sys, bits)
-                    .serialize(
-                        &serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true),
-                    )
-                    .ok()
-            }
-            Err(_) => None,
+    let roof_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
+        Ok(r) => {
+            let sys = ctx_opt.system();
+            let bits = ctx_opt.bits.get();
+            to_js(roofline::option(&r, &sys, bits))
         }
+        Err(_) => None,
+    });
+
+    // KV 增长 option:依赖 report + in/out/batch/tp
+    let ctx_opt = ctx.clone();
+    let report_opt = report;
+    let kv_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
+        Ok(r) => to_js(kv_growth::option(
+            &r,
+            ctx_opt.in_len.get() + ctx_opt.out_len.get(),
+            ctx_opt.batch.get(),
+            ctx_opt.tp.get(),
+        )),
+        Err(_) => None,
+    });
+
+    // 逐算子分解 option:依赖 report
+    let report_opt = report;
+    let brk_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
+        Ok(r) => to_js(breakdown::option(&r)),
+        Err(_) => None,
     });
 
     view! {
@@ -76,15 +89,107 @@ pub fn App() -> impl IntoView {
                                 <div class="chart-main">
                                     <EChart id="roofline".to_string() option=roof_opt/>
                                 </div>
-                                // TODO(Task 13):右侧 1/3 放逐算子分解图 / KV 增长曲线
-                                <div class="chart-side"></div>
+                                <div class="chart-side">
+                                    <EChart id="kvgrowth".to_string() option=kv_opt/>
+                                </div>
                             </div>
+                            <div class="chart-full">
+                                <EChart id="breakdown".to_string() option=brk_opt/>
+                            </div>
+                            <OpTable per_op=r.per_op.clone()/>
                         }
                         .into_any(),
                     }}
                 </section>
             </div>
         </div>
+    }
+}
+
+/// serde_json::Value → JsValue。
+/// 注意:serde_wasm_bindgen::to_value 会把 map(serde_json::Value)序列化成
+/// JS Map,ECharts 拿到后视为空对象;必须用 serialize_maps_as_objects。
+fn to_js(v: serde_json::Value) -> Option<JsValue> {
+    use serde::Serialize;
+    v.serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true))
+        .ok()
+}
+
+/// 逐算子明细表(<details> 可折叠)。per_op 已按 ms 降序。
+#[component]
+fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
+    fn row(op_stat: analyzer::OpStat) -> impl IntoView {
+        view! {
+            <tr>
+                <td>{op_stat.name.clone()}</td>
+                <td>{phase_zh(op_stat.phase)}</td>
+                <td>{op_stat.count.to_string()}</td>
+                <td>{fmt_macs(op_stat.macs as f64)}</td>
+                <td>{fmt_bytes(op_stat.bytes)}</td>
+                <td>{fmt::ms(op_stat.ms)}</td>
+                <td>{bound_zh(op_stat.bound)}</td>
+            </tr>
+        }
+    }
+    view! {
+        <details class="op-table">
+            <summary>"逐算子明细"</summary>
+            <table>
+                <thead>
+                    <tr>
+                        <th>"名称"</th>
+                        <th>"相位"</th>
+                        <th>"次数"</th>
+                        <th>"MACs"</th>
+                        <th>"字节"</th>
+                        <th>"耗时"</th>
+                        <th>"受限"</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <For each=move || per_op.clone() key=|o| (o.name.clone(), o.phase) let(op_stat)>
+                        {row(op_stat)}
+                    </For>
+                </tbody>
+            </table>
+        </details>
+    }
+}
+
+fn phase_zh(p: Phase) -> &'static str {
+    match p {
+        Phase::Prefill => "Prefill",
+        Phase::Decode => "Decode",
+    }
+}
+
+fn bound_zh(b: analyzer::Bound) -> &'static str {
+    use analyzer::Bound;
+    match b {
+        Bound::Compute => "计算受限",
+        Bound::Memory => "访存受限",
+        Bound::Comm => "通信",
+    }
+}
+
+/// MACs 自适应:≥1e12 → T,否则 G。
+fn fmt_macs(v: f64) -> String {
+    if v >= 1e12 {
+        format!("{:.2} T", v / 1e12)
+    } else {
+        format!("{:.2} G", v / 1e9)
+    }
+}
+
+/// 字节自适应:≥1 GiB → GiB,否则 MiB。
+fn fmt_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else {
+        format!("{:.1} MiB", b / MIB)
     }
 }
 

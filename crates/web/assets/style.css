@@ -42,3 +42,13 @@ input[type="range"] {
 .chart-row { display: flex; gap: 1rem; align-items: stretch; }
 .chart-main { flex: 2 1 0; min-width: 0; }
 .chart-side { flex: 1 1 0; min-width: 0; }
+
+/* Task 13:全宽分解图 + 逐算子明细表 */
+.chart-full { width: 100%; }
+.chart-full .chart { height: 320px; }
+.op-table summary { cursor: pointer; font-size: 0.9rem; color: #555; margin: 0.25rem 0; }
+.op-table table { border-collapse: collapse; width: 100%; font-size: 0.82rem; }
+.op-table th, .op-table td { border: 1px solid #e0e0e0; padding: 0.25rem 0.5rem; text-align: right; }
+.op-table th:nth-child(-n+2), .op-table td:nth-child(-n+2) { text-align: left; }
+.op-table thead { background: #fafafa; position: sticky; top: 0; }
+.op-table td:nth-child(6) { font-variant-numeric: tabular-nums; }
