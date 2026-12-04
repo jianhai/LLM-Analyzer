@@ -70,17 +70,57 @@ python3 tools/gen_parity.py
 
 ## Built-in catalog
 
-**Models** — Llama 3.1 (8B/70B/405B), Llama 3.2 (1B/3B), Llama 2 7B, Mistral 7B,
-Qwen 2.5 (7B/14B/32B) … plus fully custom architectures.
+**10 dense/GQA models** — plus fully custom architectures via the editor:
 
-**Accelerators** — 17 entries:
+| Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
+|---|---:|---:|---:|---:|---:|---:|
+| **Meta · Llama** | | | | | | |
+| Llama 3.1 8B | 8.0 B | 32 | 4096 | 32 / 8 | 14336 | 64 KiB |
+| Llama 3.1 70B | 70.6 B | 80 | 8192 | 64 / 8 | 28672 | 160 KiB |
+| Llama 3.1 405B | 405.9 B | 126 | 16384 | 128 / 8 | 53248 | 252 KiB |
+| Llama 3.2 1B | 1.5 B | 16 | 2048 | 32 / 8 | 8192 | 16 KiB |
+| Llama 3.2 3B | 3.6 B | 28 | 3072 | 24 / 8 | 8192 | 56 KiB |
+| Llama 2 7B (MHA) | 6.7 B | 32 | 4096 | 32 / 32 | 11008 | 256 KiB |
+| **Mistral** | | | | | | |
+| Mistral 7B | 7.2 B | 32 | 4096 | 32 / 8 | 14336 | 64 KiB |
+| **Alibaba · Qwen 2.5** | | | | | | |
+| Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 28 KiB |
+| Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 96 KiB |
+| Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 128 KiB |
 
-| NVIDIA | AMD | Google | Intel | Huawei |
-|---|---|---|---|---|
-| A100 40/80GB, H100, GH200, B100, GB200 | MI300X, MI325X | TPUv4/v5e/v5p/v6 | Gaudi3 | **Ascend 910B / 910C / 950PR / 950DT** |
+¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
+² KV cache per token at bf16.
 
-> Ascend specs are cross-checked public figures (Huawei roadmap, HC'25 announcements,
-> chip databases); sub-variants differ — use the custom-system editor for precise sourcing.
+**17 accelerators**:
+
+| Chip | Peak BF16/FP16 | Memory | HBM BW | Interconnect |
+|---|---:|---:|---:|---:|
+| **NVIDIA** | | | | |
+| A100 40GB | 312 TF | 40 GB | 1.6 TB/s | 150 GB/s |
+| A100 80GB | 312 TF | 80 GB | 2.0 TB/s | 150 GB/s |
+| H100 | 989 TF | 80 GB | 3.4 TB/s | 450 GB/s |
+| GH200 | 1.98 PF | 144 GB | 4.9 TB/s | 450 GB/s |
+| B100 | 3.5 PF | 192 GB | 8.0 TB/s | 900 GB/s³ |
+| GB200 | 4.5 PF | 192 GB | 8.0 TB/s | 900 GB/s³ |
+| **AMD** | | | | |
+| MI300X | 1.31 PF | 192 GB | 5.3 TB/s | 400 GB/s |
+| MI325X | 1.31 PF | 256 GB | 6.0 TB/s | 400 GB/s |
+| **Google** | | | | |
+| TPUv4 | 275 TF | 32 GB | 1.2 TB/s | 24 GB/s |
+| TPUv5e | 197 TF | 16 GB | 0.8 TB/s | 50 GB/s |
+| TPUv5p | 459 TF | 95 GB | 2.8 TB/s | 450 GB/s |
+| TPUv6 | 926 TF | 32 GB | 1.6 TB/s | 100 GB/s |
+| **Intel** | | | | |
+| Gaudi 3 | 1.84 PF | 128 GB | 3.7 TB/s | 300 GB/s |
+| **Huawei** | | | | |
+| Ascend 910B | 320 TF | 64 GB | 0.6 TB/s | HCCS 392 GB/s |
+| Ascend 910C | 800 TF | 128 GB | 3.2 TB/s | HCCS 784 GB/s |
+| Ascend 950PR | 500 TF | 128 GB · HiBL | 1.6 TB/s | UB 2 TB/s |
+| Ascend 950DT | 500 TF | 144 GB · HiZQ | 4.0 TB/s | UB 2 TB/s |
+
+³ 0.25 µs link latency. Ascend specs are cross-checked public figures (Huawei roadmap,
+HC'25 announcements, chip databases); sub-variants differ — use the custom-system
+editor for precise sourcing.
 
 ## Getting started
 
