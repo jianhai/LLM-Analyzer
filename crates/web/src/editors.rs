@@ -1,0 +1,370 @@
+//! 自定义模型 / 系统编辑器(Task 14)。
+//! 顶栏选中「自定义…」后,左栏下方展开对应表单;
+//! 数字输入 blur(change)提交,非法值红框不写入,语义错误就地红字。
+
+use analyzer::model::models;
+use analyzer::npu::systems;
+use analyzer::{Bits, ModelConfig, NpuSpec};
+use leptos::prelude::*;
+
+use crate::fmt;
+use crate::state::AppCtx;
+
+/// 下拉自定义项的哨兵 value(panels.rs SelectSignal 使用)。
+pub const CUSTOM_SENTINEL: &str = "__custom__";
+/// 自定义项显示文案。
+pub const CUSTOM_LABEL: &str = "自定义…";
+
+/// 选中「自定义…」时以当前生效模型为模板拷贝;切回内置置 None。
+pub fn enter_custom_model(ctx: &AppCtx) {
+    if ctx.custom_model.get_untracked().is_none() {
+        let mut m = ctx.model();
+        m.name = "自定义模型";
+        ctx.custom_model.set(Some(m));
+    }
+    ctx.model_key.set(CUSTOM_SENTINEL);
+}
+
+/// 选中「自定义…」时以当前生效系统为模板拷贝;切回内置置 None。
+pub fn enter_custom_system(ctx: &AppCtx) {
+    if ctx.custom_system.get_untracked().is_none() {
+        let mut s = ctx.system();
+        s.name = "自定义系统";
+        ctx.custom_system.set(Some(s));
+    }
+    ctx.system_key.set(CUSTOM_SENTINEL);
+}
+
+/// 下拉变更分发:v 为哨兵 → 进入自定义;否则回到内置。
+pub fn on_model_change(ctx: &AppCtx, v: &'static str) {
+    if v == CUSTOM_SENTINEL {
+        enter_custom_model(ctx);
+    } else {
+        ctx.custom_model.set(None);
+        ctx.model_key.set(v);
+    }
+}
+
+pub fn on_system_change(ctx: &AppCtx, v: &'static str) {
+    if v == CUSTOM_SENTINEL {
+        enter_custom_system(ctx);
+    } else {
+        ctx.custom_system.set(None);
+        ctx.system_key.set(v);
+    }
+}
+
+// ---------- host 可测的校验 ----------
+
+/// KV 头数不得超过注意力头数。
+pub fn kv_heads_invalid(m: &ModelConfig) -> bool {
+    m.num_key_value_heads > m.num_attention_heads
+}
+
+/// 整数范围校验(含端点)。
+pub fn u64_in_range(v: u64, min: u64, max: u64) -> bool {
+    v >= min && v <= max
+}
+
+/// 浮点范围校验(含端点;NaN 一律不合法)。
+pub fn f64_in_range(v: f64, min: f64, max: f64) -> bool {
+    v.is_finite() && v >= min && v <= max
+}
+
+// ---------- 组件 ----------
+
+/// 左栏下方的编辑器容器:custom_* 为 Some 时展开对应表单。
+#[component]
+pub fn CustomEditors() -> impl IntoView {
+    let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+    view! {
+        {move || ctx.custom_model.get().is_some().then(|| view! { <ModelEditor/> }.into_any())}
+        {move || ctx.custom_system.get().is_some().then(|| view! { <SystemEditor/> }.into_any())}
+    }
+}
+
+/// 修改 custom_model 的一个字段。
+fn patch_model(ctx: &AppCtx, f: impl FnOnce(&mut ModelConfig)) {
+    if let Some(mut m) = ctx.custom_model.get_untracked() {
+        f(&mut m);
+        ctx.custom_model.set(Some(m));
+    }
+}
+
+/// 修改 custom_system 的一个字段。
+fn patch_system(ctx: &AppCtx, f: impl FnOnce(&mut NpuSpec)) {
+    if let Some(mut s) = ctx.custom_system.get_untracked() {
+        f(&mut s);
+        ctx.custom_system.set(Some(s));
+    }
+}
+
+/// 数字输入行(blur 提交):空/越界 → 红框不写入;
+/// error 闭包提供就地红字(语义校验,如 KV 头数)。
+#[allow(clippy::too_many_arguments)]
+fn num_field_view(
+    label: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+    get: impl Fn() -> String + Clone + Send + Sync + 'static,
+    set: impl Fn(f64) + Clone + Send + Sync + 'static,
+    error: impl Fn() -> Option<&'static str> + Clone + Send + Sync + 'static,
+) -> impl IntoView {
+    let invalid: RwSignal<bool> = RwSignal::new(false);
+    view! {
+        <div class="numfield editor-field">
+            <label>
+                <span class="numlabel">{label}</span>
+                <input type="number"
+                    class=move || if invalid.get() { "invalid" } else { "" }
+                    min=min.to_string() max=max.to_string() step=step.to_string()
+                    prop:value=get.clone()
+                    on:change=move |ev| {
+                        let txt = event_target_value(&ev).trim().to_string();
+                        match txt.parse::<f64>() {
+                            Ok(v) if f64_in_range(v, min, max) => {
+                                invalid.set(false);
+                                set(v);
+                            }
+                            _ => invalid.set(true),
+                        }
+                    }
+                />
+            </label>
+            {move || error().map(|msg| view! { <span class="field-error">{msg}</span> })}
+        </div>
+    }
+}
+
+/// 模型表单单个字段(返回 AnyView 以便普通函数复用)。
+#[allow(clippy::too_many_arguments)]
+fn model_field(
+    ctx: &AppCtx,
+    kv_bad: RwSignal<bool>,
+    label: &'static str,
+    min: u64,
+    max: u64,
+    is_kv: bool,
+    get: fn(&ModelConfig) -> u64,
+    setf: fn(&mut ModelConfig, u64),
+) -> AnyView {
+    let ctx_g = ctx.clone();
+    let ctx_s = ctx.clone();
+    num_field_view(
+        label,
+        min as f64,
+        max as f64,
+        1.0,
+        move || {
+            ctx_g
+                .custom_model
+                .get()
+                .map(|m| get(&m).to_string())
+                .unwrap_or_default()
+        },
+        move |v| {
+            let v = v as u64;
+            // KV 头数字段:超过注意力头数时不写入、红字提示
+            if is_kv {
+                let attn = ctx_s
+                    .custom_model
+                    .get_untracked()
+                    .map(|m| m.num_attention_heads)
+                    .unwrap_or(u64::MAX);
+                if v > attn {
+                    kv_bad.set(true);
+                    return;
+                }
+                kv_bad.set(false);
+            }
+            patch_model(&ctx_s, move |m| setf(m, v));
+        },
+        move || {
+            if kv_bad.get() {
+                Some("KV 头数不能超过注意力头数")
+            } else {
+                None
+            }
+        },
+    )
+    .into_any()
+}
+
+/// 模型编辑表单 + 派生信息(参数量 / KV 每 token)。
+#[component]
+pub fn ModelEditor() -> impl IntoView {
+    let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+
+    // KV 头数语义错误:本地态,输入合法但不写入时红字提示
+    let kv_bad: RwSignal<bool> = RwSignal::new(false);
+
+    // 派生信息:随表单与精度实时更新
+    let ctx_i = ctx.clone();
+    let derived: Memo<(u64, f64)> = Memo::new(move |_| {
+        ctx_i
+            .custom_model
+            .get()
+            .map(|m| (m.total_params(), m.kv_bytes_per_token(ctx_i.bits.get())))
+            .unwrap_or((0, 0.0))
+    });
+
+    view! {
+        <div class="editor">
+            <h3>"自定义模型"</h3>
+            {model_field(&ctx, kv_bad, "vocab_size", 1, 1_000_000, false, |m| m.vocab_size, |m, v| m.vocab_size = v)}
+            {model_field(&ctx, kv_bad, "hidden_size", 64, 131_072, false, |m| m.hidden_size, |m, v| m.hidden_size = v)}
+            {model_field(&ctx, kv_bad, "intermediate_size", 0, 1_000_000, false, |m| m.intermediate_size, |m, v| m.intermediate_size = v)}
+            {model_field(&ctx, kv_bad, "num_ffi", 1, 8, false, |m| m.num_ffi, |m, v| m.num_ffi = v)}
+            {model_field(&ctx, kv_bad, "num_decoder_layers", 1, 1024, false, |m| m.num_decoder_layers, |m, v| m.num_decoder_layers = v)}
+            {model_field(&ctx, kv_bad, "num_attention_heads", 1, 1024, false, |m| m.num_attention_heads, |m, v| m.num_attention_heads = v)}
+            {model_field(&ctx, kv_bad, "num_key_value_heads", 1, 1024, true, |m| m.num_key_value_heads, |m, v| m.num_key_value_heads = v)}
+            {model_field(&ctx, kv_bad, "head_dim", 1, 512, false, |m| m.head_dim, |m, v| m.head_dim = v)}
+            <div class="editor-derived">
+                {move || format!("参数量: {}", fmt::params(derived.get().0 as f64))}
+                <br/>
+                {move || format!("KV / token: {}", fmt::bytes(derived.get().1))}
+            </div>
+        </div>
+    }
+}
+
+/// 系统表单单个字段。
+fn system_field(
+    ctx: &AppCtx,
+    label: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+    get: fn(&NpuSpec) -> f64,
+    setf: fn(&mut NpuSpec, f64),
+) -> AnyView {
+    let ctx_g = ctx.clone();
+    let ctx_s = ctx.clone();
+    num_field_view(
+        label,
+        min,
+        max,
+        step,
+        move || {
+            ctx_g
+                .custom_system
+                .get()
+                .map(|s| format!("{}", get(&s)))
+                .unwrap_or_default()
+        },
+        move |v| patch_system(&ctx_s, move |s| setf(s, v)),
+        || None,
+    )
+    .into_any()
+}
+
+/// 系统编辑表单(名称固定显示「自定义系统」)。
+#[component]
+pub fn SystemEditor() -> impl IntoView {
+    let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+
+    view! {
+        <div class="editor">
+            <h3>"自定义系统"</h3>
+            {system_field(&ctx, "flops_tflops", 1.0, 1e5, 1.0, |s| s.flops_tflops, |s, v| s.flops_tflops = v)}
+            {system_field(&ctx, "mem_size_gb", 1.0, 1e5, 1.0, |s| s.mem_size_gb, |s, v| s.mem_size_gb = v)}
+            {system_field(&ctx, "mem_bw_gib", 1.0, 1e5, 1.0, |s| s.mem_bw_gib, |s, v| s.mem_bw_gib = v)}
+            {system_field(&ctx, "icn_bw_gib", 1.0, 1e5, 1.0, |s| s.icn_bw_gib, |s, v| s.icn_bw_gib = v)}
+            {system_field(&ctx, "icn_latency_us", 0.01, 1000.0, 0.01, |s| s.icn_latency_us, |s, v| s.icn_latency_us = v)}
+            {system_field(&ctx, "eff_compute", 0.05, 1.0, 0.05, |s| s.eff_compute, |s, v| s.eff_compute = v)}
+            {system_field(&ctx, "eff_mem", 0.05, 1.0, 0.05, |s| s.eff_mem, |s, v| s.eff_mem = v)}
+            {system_field(&ctx, "eff_comm", 0.05, 1.0, 0.05, |s| s.eff_comm, |s, v| s.eff_comm = v)}
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppCtx;
+    use analyzer::{analyze, Analysis};
+
+    #[test]
+    fn kv_heads_validation() {
+        let mut m = *models::get("meta-llama/Llama-3.1-8B").unwrap();
+        assert!(!kv_heads_invalid(&m));
+        m.num_key_value_heads = m.num_attention_heads;
+        assert!(!kv_heads_invalid(&m)); // 相等允许
+        m.num_key_value_heads += 1;
+        assert!(kv_heads_invalid(&m));
+    }
+
+    #[test]
+    fn range_checks() {
+        assert!(u64_in_range(5, 1, 10));
+        assert!(u64_in_range(1, 1, 10));
+        assert!(!u64_in_range(0, 1, 10));
+        assert!(!u64_in_range(11, 1, 10));
+
+        assert!(f64_in_range(0.05, 0.05, 1.0));
+        assert!(f64_in_range(1.0, 0.05, 1.0));
+        assert!(!f64_in_range(0.04, 0.05, 1.0));
+        assert!(!f64_in_range(f64::NAN, 0.05, 1.0));
+        assert!(!f64_in_range(f64::INFINITY, 0.05, 1e5));
+    }
+
+    #[test]
+    fn custom_template_equivalent_to_builtin() {
+        // 进入自定义 → custom 生效且数值等于模板 → 分析结果一致
+        let ctx = AppCtx::new();
+        assert_eq!(ctx.model_key.get(), "meta-llama/Llama-3.1-8B");
+        let builtin = analyze(
+            &ctx.model(),
+            &ctx.system(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+
+        enter_custom_model(&ctx);
+        assert!(ctx.custom_model.get().is_some());
+        assert_eq!(ctx.model_key.get(), CUSTOM_SENTINEL);
+        let custom = analyze(
+            &ctx.model(),
+            &ctx.system(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert_eq!(custom.ttft_ms, builtin.ttft_ms);
+        assert_eq!(custom.tpot_ms, builtin.tpot_ms);
+
+        // 切回内置
+        on_model_change(&ctx, "meta-llama/Llama-3.1-8B");
+        assert!(ctx.custom_model.get().is_none());
+        assert_eq!(ctx.model_key.get(), "meta-llama/Llama-3.1-8B");
+    }
+
+    #[test]
+    fn system_template_and_restore() {
+        let ctx = AppCtx::new();
+        assert_eq!(ctx.system_key.get(), "H100_GPU");
+        enter_custom_system(&ctx);
+        let s = ctx.custom_system.get().unwrap();
+        assert_eq!(s.name, "自定义系统");
+        assert_eq!(s.mem_bw_gib, 3400.0); // 模板拷贝自 H100
+
+        patch_system(&ctx, |s| s.mem_bw_gib = 2000.0);
+        assert_eq!(ctx.system().mem_bw_gib, 2000.0);
+
+        on_system_change(&ctx, "H100_GPU");
+        assert!(ctx.custom_system.get().is_none());
+        assert_eq!(ctx.system().mem_bw_gib, 3400.0);
+    }
+}

@@ -52,3 +52,12 @@ input[type="range"] {
 .op-table th:nth-child(-n+2), .op-table td:nth-child(-n+2) { text-align: left; }
 .op-table thead { background: #fafafa; position: sticky; top: 0; }
 .op-table td:nth-child(6) { font-variant-numeric: tabular-nums; }
+
+/* Task 14: 自定义模型/系统编辑器 */
+.editor { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 0.6rem 0.8rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.editor h3 { margin: 0 0 0.2rem; font-size: 0.85rem; }
+.editor-field { margin: 0; }
+.editor-field label { display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; }
+.editor-field input[type="number"] { width: 90px; }
+.field-error { color: #d32f2f; font-size: 0.72rem; display: block; margin-top: 0.1rem; }
+.editor-derived { margin-top: 0.3rem; font-size: 0.75rem; opacity: 0.85; border-top: 1px dashed rgba(255,255,255,0.15); padding-top: 0.4rem; }

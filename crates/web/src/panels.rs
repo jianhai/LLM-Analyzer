@@ -3,19 +3,23 @@ use analyzer::npu::systems;
 use analyzer::{Bits, NpuSpec};
 use leptos::prelude::*;
 
+use crate::editors::{on_model_change, on_system_change, CUSTOM_LABEL, CUSTOM_SENTINEL};
 use crate::state::AppCtx;
 
 /// 顶栏:模型 / 系统 / 精度 / TP 选择器(横排)。
 #[component]
 pub fn TopBar() -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+    let ctx_m = ctx.clone();
+    let ctx_s = ctx.clone();
     view! {
         <div class="topbar">
             <label class="field">
                 <span>"模型"</span>
                 <SelectSignal
                     value=ctx.model_key
-                    options=models::all().map(|m| m.name).chain(["自定义…(Task 14)"]).collect()
+                    options=models::all().map(|m| m.name).chain([CUSTOM_SENTINEL]).collect()
+                    on_change=move |v| on_model_change(&ctx_m, v)
                 />
             </label>
             <label class="field">
@@ -24,8 +28,9 @@ pub fn TopBar() -> impl IntoView {
                     value=ctx.system_key
                     options=systems::all()
                         .map(|s: NpuSpec| s.name)
-                        .chain(["自定义…(Task 14)"])
+                        .chain([CUSTOM_SENTINEL])
                         .collect()
+                    on_change=move |v| on_system_change(&ctx_s, v)
                 />
             </label>
             <label class="field">
@@ -85,31 +90,29 @@ fn bits_from_label(label: &str) -> Option<Bits> {
 }
 
 /// 通用下拉:绑定 `RwSignal<&'static str>`;prop:value 双向跟随信号,
-/// 程序化 set 后下拉自动选中对应项。禁用态占位。
+/// 程序化 set 后下拉自动选中对应项。
+/// 哨兵 `__custom__` 渲染为「自定义…」选项;on_change 在用户改选时回调。
 #[component]
-fn SelectSignal(value: RwSignal<&'static str>, options: Vec<&'static str>) -> impl IntoView {
+fn SelectSignal(
+    value: RwSignal<&'static str>,
+    options: Vec<&'static str>,
+    on_change: impl Fn(&'static str) + Clone + 'static,
+) -> impl IntoView {
     view! {
         <select
             prop:value=move || value.get().to_string()
             on:input=move |ev| {
                 let v = event_target_value(&ev);
                 if let Some(opt) = options.iter().find(|o| o.to_string() == v) {
-                    value.set(opt);
+                    on_change(opt);
                 }
             }
         >
             {options
                 .iter()
-                .filter(|o| !o.contains("自定义"))
                 .map(|o| {
-                    view! { <option value=*o>{*o}</option> }
-                })
-                .collect_view()}
-            {options
-                .iter()
-                .filter(|o| o.contains("自定义"))
-                .map(|_| {
-                    view! { <option disabled=true>"自定义…(Task 14)"</option> }
+                    let label = if *o == CUSTOM_SENTINEL { CUSTOM_LABEL } else { *o };
+                    view! { <option value=*o>{label}</option> }
                 })
                 .collect_view()}
         </select>

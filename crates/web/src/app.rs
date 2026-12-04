@@ -5,6 +5,7 @@ use analyzer::analyze::Phase;
 
 use crate::charts::{breakdown, kv_growth, roofline};
 use crate::echart::EChart;
+use crate::editors::CustomEditors;
 use crate::fmt;
 use crate::panels::{SideBar, TopBar};
 use crate::state::AppCtx;
@@ -60,6 +61,7 @@ pub fn App() -> impl IntoView {
             <div class="main">
                 <aside class="sidebar-wrap">
                     <SideBar/>
+                    <CustomEditors/>
                 </aside>
                 <section class="content">
                     {move || match report.get() {

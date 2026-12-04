@@ -19,6 +19,39 @@ pub fn gb(bytes: f64) -> String {
     format!("{:.2} GiB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
+/// 数量(参数量等)自适应:M / G / T,2 位小数。非有限值 → "—"。
+pub fn params(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    if v >= 1e12 {
+        format!("{:.2} T", v / 1e12)
+    } else if v >= 1e9 {
+        format!("{:.2} G", v / 1e9)
+    } else if v >= 1e6 {
+        format!("{:.2} M", v / 1e6)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+/// 字节自适应:GiB / MiB / KiB,2 位小数。非有限值 → "—"。
+pub fn bytes(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * KIB;
+    const GIB: f64 = 1024.0 * MIB;
+    if v >= GIB {
+        format!("{:.2} GiB", v / GIB)
+    } else if v >= MIB {
+        format!("{:.2} MiB", v / MIB)
+    } else {
+        format!("{:.2} KiB", v / KIB)
+    }
+}
+
 /// tok/s,千分位分隔。非有限值 → "—"。
 pub fn tps(v: f64) -> String {
     if !v.is_finite() {
@@ -92,6 +125,27 @@ mod tests {
     fn gb_non_finite_is_dash() {
         assert_eq!(gb(f64::NAN), "—");
         assert_eq!(gb(f64::NEG_INFINITY), "—");
+    }
+
+    #[test]
+    fn bytes_formats() {
+        assert_eq!(bytes(131_072.0), "128.00 KiB");
+        assert_eq!(bytes(2.5 * 1024.0 * 1024.0), "2.50 MiB");
+        assert_eq!(bytes(3.0 * 1024.0 * 1024.0 * 1024.0), "3.00 GiB");
+        assert_eq!(bytes(f64::NAN), "—");
+    }
+
+    #[test]
+    fn params_formats() {
+        assert_eq!(params(8_029_995_008.0), "8.03 G");
+        assert_eq!(params(70.55e9), "70.55 G");
+        assert_eq!(params(1.5e12), "1.50 T");
+        assert_eq!(params(123_456.0), "123456");
+    }
+
+    #[test]
+    fn params_non_finite_is_dash() {
+        assert_eq!(params(f64::NAN), "—");
     }
 
     #[test]
