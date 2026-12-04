@@ -47,27 +47,31 @@ const FNS = {
 
 // 深色主题默认值:Rust 侧 option 只写系列色,文字/轴线基色在这里统一注入。
 // applyDefaults(base, o):叶子以 o 为准,o 未指定的键由 base 补齐。
-const C_TEXT = "#e6e8ee";
-const C_MUTE = "#9aa3b2";
-const C_LINE = "#3a3f4b";
+// 字体与 style.css 同体系:轴刻度/数字等宽,标题等宽小字(仪器风),正文 Plex Sans。
+const C_TEXT = "#e8ebf2";
+const C_MUTE = "#8d97a9";
+const C_FAINT = "#5c6675";
+const C_LINE = "#323949";
+const F_SANS = '"IBM Plex Sans", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+const F_MONO = '"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace';
 const DARK_BASE = {
   backgroundColor: "transparent",
-  textStyle: { color: C_MUTE },
-  title: { textStyle: { color: C_TEXT }, subtextStyle: { color: C_MUTE } },
-  legend: { textStyle: { color: C_MUTE } },
+  textStyle: { color: C_MUTE, fontFamily: F_SANS },
+  title: { textStyle: { color: C_TEXT, fontFamily: F_MONO }, subtextStyle: { color: C_FAINT, fontFamily: F_MONO } },
+  legend: { textStyle: { color: C_MUTE, fontFamily: F_MONO } },
   xAxis: {
-    axisLabel: { color: C_MUTE },
+    axisLabel: { color: C_MUTE, fontFamily: F_MONO },
     axisLine: { lineStyle: { color: C_LINE } },
     axisTick: { lineStyle: { color: C_LINE } },
-    nameTextStyle: { color: C_MUTE },
-    splitLine: { lineStyle: { color: "#2a2e38" } },
+    nameTextStyle: { color: C_FAINT, fontFamily: F_MONO },
+    splitLine: { lineStyle: { color: "#222734" } },
   },
   yAxis: {
-    axisLabel: { color: C_MUTE },
+    axisLabel: { color: C_MUTE, fontFamily: F_MONO },
     axisLine: { lineStyle: { color: C_LINE } },
     axisTick: { lineStyle: { color: C_LINE } },
-    nameTextStyle: { color: C_MUTE },
-    splitLine: { lineStyle: { color: "#2a2e38" } },
+    nameTextStyle: { color: C_FAINT, fontFamily: F_MONO },
+    splitLine: { lineStyle: { color: "#222734" } },
   },
 };
 

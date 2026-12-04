@@ -83,7 +83,7 @@ pub fn App() -> impl IntoView {
                             <div class="cards">
                                 <MetricCard title="TTFT" value=fmt::ms(r.ttft_ms)/>
                                 <MetricCard title="TPOT" value=fmt::ms(r.tpot_ms)/>
-                                <MetricCard title="吞吐" value=format!("{} tok/s", fmt::tps(r.decode_throughput_tps))/>
+                                <MetricCard title="吞吐" value=format!("{} tok/s", fmt::tps(r.decode_throughput_tps)) emph=true/>
                                 <MemCard
                                     total_bytes=r.total_bytes
                                     weight_bytes=r.weight_bytes
@@ -179,13 +179,17 @@ fn bound_zh(b: analyzer::Bound) -> &'static str {
     }
 }
 
-/// 普通指标卡。
+/// 普通指标卡。emph=true 时读数用强调色(主指标:吞吐)。
 #[component]
-fn MetricCard(title: &'static str, value: String) -> impl IntoView {
+fn MetricCard(
+    title: &'static str,
+    value: String,
+    #[prop(default = false)] emph: bool,
+) -> impl IntoView {
     view! {
         <div class="card">
             <div class="card-title">{title}</div>
-            <div class="card-value">{value}</div>
+            <div class="card-value" class:accent=emph>{value}</div>
         </div>
     }
 }

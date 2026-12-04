@@ -83,7 +83,7 @@ pub fn option(report: &Report, ctx_len: u64, batch: u64, tp: u32) -> Value {
             "confine": true,
             "valueFormatter": "fn:comma2",
         },
-        "legend": { "top": 46, "data": ["权重", "权重+KV", "容量", "当前工作点"] },
+        "legend": { "bottom": 0, "data": ["权重", "权重+KV", "容量", "当前工作点"] },
         "grid": { "left": 64, "right": 24, "top": 96, "bottom": 44 },
         "xAxis": {
             "type": "value",

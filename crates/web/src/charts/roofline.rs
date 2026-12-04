@@ -119,7 +119,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         json!({
             "name": phase_label(phase),
             "type": "scatter",
-            "itemStyle": { "color": color, "opacity": 0.75 },
+            "itemStyle": { "color": color, "opacity": 0.62 },
             "emphasis": { "focus": "series" },
             "data": data,
         })

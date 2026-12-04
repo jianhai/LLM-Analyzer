@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 /// 类别顺序即堆叠顺序与图例顺序。
 /// 色板与 style.css 变量保持同一视觉体系(深色主题)。
 pub const CATEGORIES: &[(&str, &str)] = &[
-    ("Embedding", "#b07ce8"),
+    ("Embedding", "#9d86c9"),
     ("QKVO", "#4f8ef7"),
-    ("Attention", "#39c6b5"),
-    ("FFN", "#f0c04f"),
+    ("Attention", "#3aa89b"),
+    ("FFN", "#d4b25e"),
     ("通信", "#ef5350"),
-    ("其他", "#9aa3b2"),
+    ("其他", "#8d97a9"),
 ];
 
 /// TODO(structured-category): category 本质是算子的静态属性,应放进
@@ -78,25 +78,62 @@ fn stacks(report: &Report) -> Vec<(&'static str, [f64; 2])> {
 }
 
 /// 构造 breakdown option。
+///
+/// 双面板独立量程:Prefill(整段)与 Decode(单步)耗时量级可差数十倍,
+/// 共用量程会把 Decode 的类别结构压成一条线;两个 grid 各自 y 轴,
+/// 每面板顶部用透明伪系列标注总量。
 pub fn option(report: &Report) -> Value {
     let data = stacks(report);
-    let series: Vec<Value> = data
+    let col_totals = data
         .iter()
-        .map(|(cat, v)| {
-            json!({
+        .fold([0.0f64; 2], |acc, (_, v)| [acc[0] + v[0], acc[1] + v[1]]);
+    const PHASES: [&str; 2] = ["Prefill · 整段", "Decode · 单步"];
+    let mut series: Vec<Value> = Vec::with_capacity(CATEGORIES.len() * 2 + 2);
+    for (cat, v) in &data {
+        for col in 0..2 {
+            series.push(json!({
                 "name": cat,
                 "type": "bar",
                 "stack": "total",
+                "xAxisIndex": col,
+                "yAxisIndex": col,
+                "barMinHeight": 2,
                 "emphasis": { "focus": "series" },
                 "itemStyle": { "color": category_color(cat) },
-                "data": v,
-            })
+                "data": [v[col]],
+            }));
+        }
+    }
+    // 每面板一个透明"合计"伪系列:只在柱顶标注该相位总耗时
+    for col in 0..2 {
+        series.push(json!({
+            "name": "合计",
+            "type": "bar",
+            "stack": "total",
+            "xAxisIndex": col,
+            "yAxisIndex": col,
+            "barGap": "-100%",
+            "itemStyle": { "color": "transparent" },
+            "tooltip": { "show": false },
+            "data": [{ "value": 0, "label": { "show": true, "position": "top",
+                "formatter": crate::fmt::ms(col_totals[col]) } }],
+        }));
+    }
+    let y_axis = |col: usize| {
+        json!({
+            "type": "value",
+            "gridIndex": col,
+            "name": if col == 0 { "耗时 (ms)" } else { "" },
+            "nameLocation": "middle",
+            "nameGap": 42,
+            "axisLabel": { "formatter": "fn:commaTick" },
+            "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
         })
-        .collect();
+    };
     json!({
         "title": {
             "text": "逐算子耗时分解",
-            "subtext": "按类别堆叠 · 悬停查看占比",
+            "subtext": "双面板独立量程 · 悬停查看各类占比",
             "left": "center",
             "textStyle": { "fontSize": 14 },
         },
@@ -105,21 +142,18 @@ pub fn option(report: &Report) -> Value {
             "formatter": "fn:brkTip",
             "confine": true,
         },
-        "legend": { "top": 46 },
-        "grid": { "left": 80, "right": 30, "top": 84, "bottom": 40 },
-        "xAxis": {
+        "legend": { "top": 46, "data": CATEGORIES.iter().map(|(c, _)| *c).collect::<Vec<_>>() },
+        "grid": [
+            { "left": 72, "width": "36%", "top": 92, "bottom": 36 },
+            { "left": "57%", "width": "36%", "top": 92, "bottom": 36 },
+        ],
+        "xAxis": PHASES.iter().enumerate().map(|(col, p)| json!({
             "type": "category",
-            "data": ["Prefill", "Decode"],
+            "data": [p],
+            "gridIndex": col,
             "axisLine": { "show": true },
-        },
-        "yAxis": {
-            "type": "value",
-            "name": "耗时 (ms)",
-            "nameLocation": "middle",
-            "nameGap": 40,
-            "axisLabel": { "formatter": "fn:commaTick" },
-            "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
-        },
+        })).collect::<Vec<_>>(),
+        "yAxis": [y_axis(0), y_axis(1)],
         "series": series,
     })
 }
@@ -188,7 +222,8 @@ mod tests {
         let r = report(8);
         let o = option(&r);
         let series = o["series"].as_array().unwrap();
-        assert_eq!(series.len(), CATEGORIES.len());
+        // 6 类别 × 2 面板 + 2 个透明"合计"伪系列(每面板一个)
+        assert_eq!(series.len(), CATEGORIES.len() * 2 + 2);
         let mut prefill = 0.0;
         let mut decode = 0.0;
         use analyzer::analyze::Phase;
@@ -198,12 +233,40 @@ mod tests {
                 Phase::Decode => decode += op.ms,
             }
         }
-        let sp: f64 = series.iter().map(|s| s["data"][0].as_f64().unwrap()).sum();
-        let sd: f64 = series.iter().map(|s| s["data"][1].as_f64().unwrap()).sum();
-        assert!((sp - prefill).abs() < 1e-6, "{sp} vs {prefill}");
-        assert!((sd - decode).abs() < 1e-6, "{sd} vs {decode}");
-        // tp=8 有通信柱
-        assert!(series[4]["data"][0].as_f64().unwrap() > 0.0);
+        // 按面板(gridIndex)分组求和
+        let sum_grid = |grid: usize| -> f64 {
+            series
+                .iter()
+                .filter(|s| {
+                    s["name"].as_str().unwrap() != "合计"
+                        && s["xAxisIndex"].as_u64().unwrap() as usize == grid
+                })
+                .map(|s| s["data"][0].as_f64().unwrap())
+                .sum()
+        };
+        assert!((sum_grid(0) - prefill).abs() < 1e-6);
+        assert!((sum_grid(1) - decode).abs() < 1e-6);
+        // tp=8:通信类别在 prefill 面板有量
+        let comm_prefill: f64 = series
+            .iter()
+            .filter(|s| {
+                s["name"].as_str().unwrap() == "通信" && s["xAxisIndex"].as_u64().unwrap() == 0
+            })
+            .map(|s| s["data"][0].as_f64().unwrap())
+            .sum();
+        assert!(comm_prefill > 0.0);
+        // 合计伪系列:透明、不出现在图例
+        for s in series
+            .iter()
+            .filter(|s| s["name"].as_str().unwrap() == "合计")
+        {
+            assert_eq!(s["itemStyle"]["color"].as_str().unwrap(), "transparent");
+        }
+        assert!(o["legend"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d.as_str().unwrap() != "合计"));
     }
 
     #[test]
@@ -211,7 +274,12 @@ mod tests {
         let r = report(1);
         let o = option(&r);
         let series = o["series"].as_array().unwrap();
-        assert_eq!(series[4]["data"][0].as_f64().unwrap(), 0.0);
-        assert_eq!(series[4]["data"][1].as_f64().unwrap(), 0.0);
+        // tp=1 无 Sync 算子 → 通信类别两个面板均为 0
+        for s in series
+            .iter()
+            .filter(|s| s["name"].as_str().unwrap() == "通信")
+        {
+            assert_eq!(s["data"][0].as_f64().unwrap(), 0.0);
+        }
     }
 }
