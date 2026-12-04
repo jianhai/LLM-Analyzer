@@ -30,6 +30,16 @@ pub mod systems {
         spec("MI300X", 1307.0, 192.0, 5300.0, 400.0, 1.0),
         spec("MI325X", 1307.0, 256.0, 6000.0, 400.0, 1.0),
         spec("Gaudi3", 1835.0, 128.0, 3675.0, 300.0, 1.0),
+        // 昇腾系列(2026-12 添加)。Flops 取 FP16/BF16 峰值,多源核对:
+        // 910B: FP16 320T(MirrorFrog 多源一致口径)/64GB HBM2e/600GB/s(B1/B2 版本);
+        //       HCCS 片间 392GB/s。子版本(B1-B4)算力带宽有差异,以常用口径为准。
+        // 910C: FP16 800T(华为路线图)/128GB/3.2TB/s;HCCS 784GB/s。
+        // 950PR: FP8 1P → BF16 500T;HiBL 1.0 128GB/1.6TB/s(2026Q1 上市,HC'25 公布)。
+        // 950DT: FP8 1P → BF16 500T;HiZQ 2.0(朱雀)144GB/4TB/s;互联 UnifiedBus 2TB/s。
+        spec("Ascend910B", 320.0, 64.0, 600.0, 392.0, 1.0),
+        spec("Ascend910C", 800.0, 128.0, 3200.0, 784.0, 1.0),
+        spec("Ascend950PR", 500.0, 128.0, 1600.0, 2000.0, 1.0),
+        spec("Ascend950DT", 500.0, 144.0, 4000.0, 2000.0, 1.0),
     ];
 
     const fn spec(
@@ -92,10 +102,29 @@ mod tests {
             "MI300X",
             "MI325X",
             "Gaudi3",
+            "Ascend910B",
+            "Ascend910C",
+            "Ascend950PR",
+            "Ascend950DT",
         ];
         for n in names {
             assert!(systems::get(n).is_some(), "missing {}", n);
         }
         assert!(systems::get("nope").is_none());
+    }
+
+    #[test]
+    fn ascend_specs() {
+        let c = systems::get("Ascend910C").unwrap();
+        assert_eq!(c.flops_tflops, 800.0);
+        assert_eq!(c.mem_size_gb, 128.0);
+        assert_eq!(c.mem_bw_gib, 3200.0);
+        assert_eq!(c.icn_bw_gib, 784.0);
+        let pr = systems::get("Ascend950PR").unwrap();
+        let dt = systems::get("Ascend950DT").unwrap();
+        // 同算力、不同内存方案:PR 低带宽大容量,DT 高带宽
+        assert_eq!(pr.flops_tflops, dt.flops_tflops);
+        assert!(dt.mem_bw_gib > pr.mem_bw_gib);
+        assert!(dt.mem_size_gb > pr.mem_size_gb);
     }
 }
