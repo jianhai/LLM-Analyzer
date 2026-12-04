@@ -2,7 +2,7 @@
 
 # LLM Roofline Analyzer
 
-**LLM inference performance modeling — running entirely in your browser.**
+**LLM inference performance modeling.**
 
 <p>
   <a href="https://atomgit.com/luanjianhai/Analyzer">AtomGit</a>&nbsp;·&nbsp;

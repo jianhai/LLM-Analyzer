@@ -2,7 +2,7 @@
 
 # LLM Roofline Analyzer
 
-**LLM 推理性能建模 —— 全部计算在浏览器本地完成。**
+**LLM 推理性能建模。**
 
 <p>
   <a href="https://atomgit.com/luanjianhai/Analyzer">AtomGit</a>&nbsp;·&nbsp;
