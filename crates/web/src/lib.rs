@@ -1,10 +1,13 @@
 pub mod app;
 pub mod charts;
+pub mod clipboard;
 pub mod echart;
 pub mod editors;
 pub mod fmt;
 pub mod panels;
+pub mod presets;
 pub mod state;
+pub mod summary;
 
 pub use app::App;
 

@@ -35,6 +35,9 @@ pub fn sync_time_s(op: &crate::ops::Op, sys: &NpuSpec, bits: Bits, batch: u64) -
             coll, elems, nodes, ..
         } => {
             // GenZ: communication_data = batch · M · N 元素(elems 已存 M·N)
+            // 这里刻意用浮点字节数(与 GenZ collective_times 的入参口径一致),
+            // 不走 units::mem_bytes 的整字节四舍五入 —— 通信量本身允许非整数字节,
+            // 且这里只影响时间常数项,不影响显存报告。
             let data = *elems as f64 * batch as f64 * mem_multiplier(bits);
             match coll {
                 Collective::AllReduce => all_reduce_s(data, *nodes, sys),
@@ -173,6 +176,7 @@ mod tests {
             n: 2048,
             k: 4096,
             res: Residency::ALL_OFF,
+            cat: crate::ops::OpCategory::QKVO,
         };
         assert_eq!(sync_time_s(&op, &sys, Bits::Bf16, 1), 0.0);
     }

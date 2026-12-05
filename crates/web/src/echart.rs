@@ -21,6 +21,8 @@ extern "C" {
 #[component]
 pub fn EChart(
     id: String,
+    /// 图表的可访问名称(读屏器朗读;图表本身是 canvas,没有可读文本)
+    label: &'static str,
     /// 派生的 option Memo<Option<JsValue>>
     option: Memo<Option<JsValue>>,
 ) -> impl IntoView {
@@ -52,6 +54,6 @@ pub fn EChart(
     });
 
     view! {
-        <div class="chart" id=id></div>
+        <div class="chart" id=id role="img" aria-label=label></div>
     }
 }

@@ -43,6 +43,10 @@ const FNS = {
     " token<br>每卡需求 " +
     Number(p.value[1]).toLocaleString("en-US", { maximumFractionDigits: 2 }) +
     " GiB",
+  // roofline 散点 tooltip:原样输出数据项的 name(已是 HTML,含 <br/> 分行)。
+  // ECharts 的字符串模板 "{b}" 会对值做 HTML 转义,<br/> 会被显示成字面文本。
+  // name 全部由 Rust 侧用固定文案拼出,不含用户输入。
+  nameTip: (p) => (p && p.name != null ? String(p.name) : ""),
 };
 
 // 深色主题默认值:Rust 侧 option 只写系列色,文字/轴线基色在这里统一注入。
@@ -75,8 +79,41 @@ const DARK_BASE = {
   },
 };
 
+// 打印用的浅色默认值,键结构与 DARK_BASE 一致。
+// 图表是 canvas:里面的文字颜色由这里注入,CSS 的 @media print 管不到 canvas 内部 ——
+// 只把面板底色改成白色,得到的是白底浅字(标题在纸面上几乎看不见)。
+const P_TEXT = "#111418";
+const P_MUTE = "#4a5261";
+const P_FAINT = "#6b7280";
+const P_LINE = "#9aa3b2";
+const LIGHT_BASE = {
+  animation: false, // 打印快照不应截到柱子「长到一半」的动画帧
+  // 打印用不透明白底:透明 canvas 在导出 PDF 时有合成风险(透明区可能被涂黑)
+  backgroundColor: "#ffffff",
+  textStyle: { color: P_MUTE, fontFamily: F_SANS },
+  title: { textStyle: { color: P_TEXT, fontFamily: F_MONO }, subtextStyle: { color: P_FAINT, fontFamily: F_MONO } },
+  legend: { textStyle: { color: P_MUTE, fontFamily: F_MONO } },
+  xAxis: {
+    axisLabel: { color: P_MUTE, fontFamily: F_MONO },
+    axisLine: { lineStyle: { color: P_LINE } },
+    axisTick: { lineStyle: { color: P_LINE } },
+    nameTextStyle: { color: P_FAINT, fontFamily: F_MONO },
+    splitLine: { lineStyle: { color: "#e3e6ec" } },
+  },
+  yAxis: {
+    axisLabel: { color: P_MUTE, fontFamily: F_MONO },
+    axisLine: { lineStyle: { color: P_LINE } },
+    axisTick: { lineStyle: { color: P_LINE } },
+    nameTextStyle: { color: P_FAINT, fontFamily: F_MONO },
+    splitLine: { lineStyle: { color: "#e3e6ec" } },
+  },
+};
+
+// 叶子以 o 为准,o 未指定的键由 base 补齐。
+// 数组逐项处理:多轴图的 xAxis/yAxis 是数组,不展开的话这些轴拿不到主题色。
 function applyDefaults(base, o) {
-  if (Array.isArray(o) || o === null || typeof o !== "object") return o;
+  if (Array.isArray(o)) return o.map((item) => applyDefaults(base, item));
+  if (o === null || typeof o !== "object") return o;
   const r = {};
   for (const k in o) r[k] = k in base ? applyDefaults(base[k], o[k]) : o[k];
   for (const k in base) if (!(k in r)) r[k] = base[k];
@@ -97,6 +134,13 @@ function hydrate(o) {
 }
 
 
+  // 每个图表最近一次收到的**原始** option(尚未 hydrate、尚未补默认值)。
+  // 换主题(打印)时按新基色重放。ECharts 拿到的永远是 hydrate 生成的新对象,
+  // 这里的副本不会被 ECharts 改动。
+  const LAST_RAW = new Map();
+  let printMode = false;
+  const themeBase = () => (printMode ? LIGHT_BASE : DARK_BASE);
+
   function getChart(id) {
     if (typeof echarts === "undefined") {
       console.error("rfChart: echarts 未加载(echarts.min.js 应在 glue.js 之前引入)");
@@ -107,8 +151,37 @@ function hydrate(o) {
     return echarts.getInstanceByDom(el);
   }
 
+  // 容器尺寸变化 → 图表自适应。窗口 resize 之外的情形(打印布局切换、打印结束回到
+  // 屏幕布局、侧栏折叠)不会触发 window 的 resize 事件,靠 ResizeObserver 兜底;
+  // canvas 的尺寸由 ECharts 写死在像素上,不跟随 CSS 宽度。
+  const resizeObserver =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver((entries) => {
+          if (typeof echarts === "undefined") return;
+          for (const entry of entries) {
+            if (entry.contentRect.width <= 0) continue;
+            const chart = echarts.getInstanceByDom(entry.target);
+            if (chart) chart.resize();
+          }
+        })
+      : null;
+
+  // 用指定基色重放某图表当前的 option(不换数据)。返回该图表实例;无需重放时为 null。
+  function replay(id, base) {
+    const raw = LAST_RAW.get(id);
+    if (!raw) return null;
+    const chart = getChart(id);
+    if (!chart) return null;
+    const option = applyDefaults(base, hydrate(raw));
+    // 重放不做动画:打印快照不该截到「长到一半」的柱子;切回深色也没必要再演一遍入场动画
+    option.animation = false;
+    chart.setOption(option, true);
+    // 打印布局与屏幕布局宽度不同(侧栏隐藏、内容区变宽):重放时顺带贴合当前容器
+    chart.resize();
+    return chart;
+  }
+
   window.rfChartInit = (id, option) => {
-    option = applyDefaults(DARK_BASE, hydrate(option));
     if (typeof echarts === "undefined") {
       console.error("rfChart: echarts 未加载,跳过 init(" + id + ")");
       return false;
@@ -118,15 +191,20 @@ function hydrate(o) {
       console.error("rfChart: 找不到元素 #" + id);
       return false;
     }
+    LAST_RAW.set(id, option);
     const chart = echarts.getInstanceByDom(el) || echarts.init(el);
-    chart.setOption(option);
+    if (resizeObserver) resizeObserver.observe(el);
+    chart.setOption(applyDefaults(themeBase(), hydrate(option)));
     return true;
   };
 
   window.rfChartUpdate = (id, option) => {
-    option = applyDefaults(DARK_BASE, hydrate(option));
+    LAST_RAW.set(id, option);
     const chart = getChart(id);
-    if (chart) { chart.setOption(option, true); return true; }
+    if (chart) {
+      chart.setOption(applyDefaults(themeBase(), hydrate(option)), true);
+      return true;
+    }
     return false;
   };
 
@@ -137,14 +215,99 @@ function hydrate(o) {
   };
 
   window.rfChartClear = (id) => {
+    // 已清空的图表不该在下次换主题时被旧 option 复活
+    LAST_RAW.delete(id);
     const chart = getChart(id);
     if (chart) chart.clear();
     return true;
   };
 
   window.rfChartDispose = (id) => {
+    LAST_RAW.delete(id);
     const chart = getChart(id);
+    const el = chart && chart.getDom();
+    if (el && resizeObserver) resizeObserver.unobserve(el);
     if (chart) chart.dispose();
     return true;
+  };
+
+  // 打印:切浅色 / 切回深色。
+  //
+  // setOption 之后要立刻落帧:打印快照就发生在这些处理函数返回之后,等 rAF 就来不及了。
+  //
+  // 挂三个钩子,不按「模式没变就跳过」短路 —— 媒体切换与布局更新在各浏览器/各打印路径里
+  // 的先后顺序并不一致,每次触发都重放一遍、顺带贴合容器,谁先拿到正确的布局谁生效:
+  //   - beforeprint / afterprint:负责换色。实测 Chromium 的打印管线里,beforeprint 触发时
+  //     布局还是屏幕布局,在这里 resize 是空操作;
+  //   - matchMedia('print') 的 change:在快照之前触发,此时布局已是打印布局,宽度在这里贴合;
+  //   - ResizeObserver:回到屏幕后的兜底。
+  function setPrintMode(on) {
+    printMode = on;
+    for (const id of Array.from(LAST_RAW.keys())) {
+      const chart = replay(id, themeBase());
+      if (!chart) continue;
+      const zr = chart.getZr ? chart.getZr() : null;
+      if (zr && typeof zr.flush === "function") zr.flush();
+    }
+  }
+  window.rfChartPrintMode = setPrintMode; // 手动/调试入口(验收脚本也会调用)
+  window.addEventListener("beforeprint", () => setPrintMode(true));
+  window.addEventListener("afterprint", () => setPrintMode(false));
+  if (typeof matchMedia === "function") {
+    const mq = matchMedia("print");
+    const onPrintMediaChange = (e) => setPrintMode(e.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onPrintMediaChange);
+    } else if (typeof mq.addListener === "function") {
+      mq.addListener(onPrintMediaChange); // 旧 Safari
+    }
+  }
+
+  // 同步回退:textarea + execCommand。返回真实结果(非安全上下文下 navigator.clipboard 不存在)。
+  const execCommandCopy = (text) => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (e) {
+      console.error("rfCopyText: execCommand 回退失败", e);
+      return false;
+    }
+  };
+
+  // 复制纯文本到剪贴板,**真实结果**经 done(ok) 回调给 wasm 侧。
+  //
+  // 优先异步 Clipboard API(安全上下文);被拒绝、失败或不可用时回退到 execCommand。
+  // ok 只在确实写入了(异步 Promise 兑现,或回退返回 true)时为 true ——
+  // 之前这里是「已发起即返回 true」,写入被拒时按钮照样显示「已复制」。
+  //
+  // done 是 wasm 侧的一次性闭包(Closure::once_into_js),只能调用一次:settled 守卫。
+  window.rfCopyText = (text, done) => {
+    let settled = false;
+    const settle = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (typeof done === "function") done(ok);
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          () => settle(true),
+          () => settle(execCommandCopy(text)),
+        );
+        return;
+      }
+    } catch (e) {
+      /* 落到回退分支 */
+    }
+    settle(execCommandCopy(text));
   };
 })();

@@ -7,9 +7,29 @@ use std::fmt;
 use crate::comm;
 use crate::model::{decode_ops, prefill_ops, ModelConfig};
 use crate::npu::NpuSpec;
-use crate::ops::Op;
+use crate::ops::{Op, OpCategory};
 use crate::roofline::{self, Bound};
-use crate::units::{mem_gb_to_bytes, mem_multiplier, Bits};
+use crate::units::{mem_bytes, mem_gb_to_bytes, Bits};
+
+/// batch 上限:超过即拒绝。远高于 Web UI 的滑杆上限(256),
+/// 给库使用者留余量,同时挡住会让 u64 规模运算溢出的输入。
+pub const MAX_BATCH_SIZE: u64 = 4096;
+/// 输入 token 上限(256K)
+pub const MAX_INPUT_TOKENS: u64 = 262_144;
+/// 输出 token 上限(64K)
+pub const MAX_OUTPUT_TOKENS: u64 = 65_536;
+/// decoder 层数上限:算子图按层展开(每层约 8 个算子),
+/// 层数失控会直接吃光内存。上限与 Web UI 的自定义模型编辑器一致(1024),
+/// 真实模型离这个数还差两个数量级。
+pub const MAX_DECODER_LAYERS: u64 = 1024;
+/// 张量并行度上限。Web UI 只提供 1/2/4/8;给库使用者留到 1024 的余量,
+/// 同时挡住 u32 量级的 tp —— 那会让每次集合通信的延迟项按跳数线性叠加,
+/// 不报错地算出「TTFT ≈ 5.6×10⁸ ms」这种没有物理意义的数。
+pub const MAX_TP: u32 = 1024;
+
+/// u64::MAX 是饱和哨兵:任何真实值都不可能达到它(16 EiB 字节 / 1.8e19 MAC)。
+/// ops.rs 的乘法用 saturating,这里把饱和识别成显式错误而不是「看似正常」的巨值。
+const SATURATED: u64 = u64::MAX;
 
 /// 分析请求:并行度与 batch/token 配置
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +42,7 @@ pub struct Analysis {
 }
 
 /// 相位:同名算子在 prefill 与 decode 下分别聚合
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
     Prefill,
     Decode,
@@ -54,11 +74,19 @@ impl std::error::Error for AnalysisError {}
 pub struct OpStat {
     pub name: String,
     pub phase: Phase,
+    pub category: OpCategory,
     pub count: u64,
     pub macs: u64,
+    /// 总流量(字节):a + w + o 全部计入,不论驻留在片上还是片外
     pub bytes: u64,
+    /// 片外流量(字节):只计不在片上的张量 —— 经过片外带宽的那部分
+    pub offchip_bytes: u64,
     pub ms: f64,
     pub bound: Bound,
+    /// 算子强度:FLOP / **片外**字节(roofline 横轴)。片外流量为 0 时记 0。
+    ///
+    /// 经典 roofline 的定义就是 FLOP / DRAM 流量;驻留片上的张量不过片外带宽,
+    /// 所以 `intensity × bytes ≠ 2 × macs`(分母是 `offchip_bytes`,不是 `bytes`)。
     pub intensity: f64,
     pub attained_flops: f64,
 }
@@ -68,7 +96,10 @@ pub struct OpStat {
 pub struct Report {
     pub ttft_ms: f64,
     pub tpot_ms: f64,
+    /// prefill 阶段吞吐 = batch / TTFT,即**每秒处理的序列数**(GenZ 口径,GenZ 也把它
+    /// 标作 Tokens/s)。prefill 的 token 吞吐 = batch × input_tokens / TTFT。
     pub prefill_throughput_tps: f64,
+    /// decode 阶段吞吐 = batch / TPOT,单位 tok/s:每个解码步给每个序列产出一个 token。
     pub decode_throughput_tps: f64,
     pub weight_bytes: u64,
     pub kv_bytes: u64,
@@ -80,30 +111,92 @@ pub struct Report {
 }
 
 impl Analysis {
-    fn validate(&self, m: &ModelConfig) -> Result<(), AnalysisError> {
+    /// 配置校验:挡掉会让公式除零、产出 NaN/inf、或让 u64 规模运算溢出的输入。
+    ///
+    /// 三类检查:
+    /// 1. 规模上下界(batch/token/tp)
+    /// 2. 模型结构合法性(层数、头数、维度不能为 0 —— 0 层会算出「看似合理」的报告)
+    /// 3. 系统规格合法性(带宽/算力必须为正,否则 roofline 除零)
+    ///
+    /// `reason` 是给人看的文案,与 `Display` 一致使用中文;程序化判断请用 `field`。
+    fn validate(&self, m: &ModelConfig, s: &NpuSpec) -> Result<(), AnalysisError> {
+        let invalid = |field: &'static str, reason: &str| {
+            Err(AnalysisError::InvalidConfig {
+                field,
+                reason: reason.to_string(),
+            })
+        };
+
         if self.batch_size < 1 {
-            return Err(AnalysisError::InvalidConfig {
-                field: "batch_size",
-                reason: "must be >= 1".into(),
-            });
+            return invalid("batch_size", "必须 ≥ 1");
+        }
+        if self.batch_size > MAX_BATCH_SIZE {
+            return invalid("batch_size", "超过支持的上限");
         }
         if self.input_tokens < 1 {
-            return Err(AnalysisError::InvalidConfig {
-                field: "input_tokens",
-                reason: "must be >= 1".into(),
-            });
+            return invalid("input_tokens", "必须 ≥ 1");
+        }
+        if self.input_tokens > MAX_INPUT_TOKENS {
+            return invalid("input_tokens", "超过支持的上限");
+        }
+        if self.output_tokens > MAX_OUTPUT_TOKENS {
+            return invalid("output_tokens", "超过支持的上限");
         }
         if self.tp < 1 {
-            return Err(AnalysisError::InvalidConfig {
-                field: "tp",
-                reason: "must be >= 1".into(),
-            });
+            return invalid("tp", "必须 ≥ 1");
+        }
+        if self.tp > MAX_TP {
+            return invalid("tp", &format!("不得超过 {MAX_TP}"));
+        }
+
+        // 模型结构:任一维度为 0 都会让形状退化(0 层 → 空算子表 → 看似合理的报告)
+        for (field, value) in [
+            ("vocab_size", m.vocab_size),
+            ("hidden_size", m.hidden_size),
+            ("intermediate_size", m.intermediate_size),
+            ("num_ffi", m.num_ffi),
+            ("num_decoder_layers", m.num_decoder_layers),
+            ("num_attention_heads", m.num_attention_heads),
+            ("num_key_value_heads", m.num_key_value_heads),
+            ("head_dim", m.head_dim),
+        ] {
+            if value < 1 {
+                return invalid(field, "必须 ≥ 1");
+            }
         }
         if m.num_key_value_heads > m.num_attention_heads {
-            return Err(AnalysisError::InvalidConfig {
-                field: "num_key_value_heads",
-                reason: "must be <= num_attention_heads".into(),
-            });
+            return invalid(
+                "num_key_value_heads",
+                "不得大于注意力头数(num_attention_heads)",
+            );
+        }
+        if m.num_decoder_layers > MAX_DECODER_LAYERS {
+            return invalid("num_decoder_layers", "超过支持的上限");
+        }
+
+        // 系统规格:带宽/算力为 0 会让 roofline 除零(产出 inf),效率因子为 0 同理
+        for (field, value) in [
+            ("flops_tflops", s.flops_tflops),
+            ("mem_size_gb", s.mem_size_gb),
+            ("mem_bw_gib", s.mem_bw_gib),
+            ("icn_bw_gib", s.icn_bw_gib),
+            ("onchip_bw_gib", s.onchip_bw_gib),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return invalid(field, "必须是正的有限数");
+            }
+        }
+        for (field, value) in [
+            ("eff_compute", s.eff_compute),
+            ("eff_mem", s.eff_mem),
+            ("eff_comm", s.eff_comm),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return invalid(field, "必须是正的有限数");
+            }
+        }
+        if !s.icn_latency_us.is_finite() || s.icn_latency_us < 0.0 {
+            return invalid("icn_latency_us", "必须是非负的有限数");
         }
         Ok(())
     }
@@ -114,30 +207,23 @@ impl Analysis {
 struct Acc {
     name: &'static str,
     phase: Phase,
+    category: OpCategory,
     count: u64,
     macs: u64,
     bytes: u64,
+    offchip_bytes: u64,
     ms: f64,
     compute_s: f64,
     memory_s: f64,
     comm_s: f64,
 }
 
-/// 与 OpCost::finalize 相同的 GenZ 规则,用于从累计值重导出聚合 bound
-fn derive_bound(compute_s: f64, memory_s: f64, comm_s: f64) -> Bound {
-    if memory_s == 0.0 && compute_s == 0.0 && comm_s > 0.0 {
-        Bound::Comm
+/// 饱和值 → 显式溢出错误(避免把 u64::MAX 当成真实结果继续算下去)
+fn unsaturated(val: u64, field: &'static str) -> Result<u64, AnalysisError> {
+    if val == SATURATED {
+        Err(AnalysisError::Overflow { field })
     } else {
-        let ratio = if memory_s > 0.0 {
-            compute_s / memory_s
-        } else {
-            0.0
-        };
-        if ratio > 1.0 {
-            Bound::Compute
-        } else {
-            Bound::Memory
-        }
+        Ok(val)
     }
 }
 
@@ -160,9 +246,11 @@ fn accumulate(
         let entry = acc.entry((op.name(), phase)).or_insert_with(|| Acc {
             name: op.name(),
             phase,
+            category: op.category(),
             count: 0,
             macs: 0,
             bytes: 0,
+            offchip_bytes: 0,
             ms: 0.0,
             compute_s: 0.0,
             memory_s: 0.0,
@@ -171,12 +259,21 @@ fn accumulate(
         entry.count += 1;
         entry.macs = entry
             .macs
-            .checked_add(op.macs(a.batch_size))
+            .checked_add(unsaturated(op.macs(a.batch_size), "macs")?)
             .ok_or(AnalysisError::Overflow { field: "macs" })?;
         entry.bytes = entry
             .bytes
-            .checked_add(t.total_bytes(a.bits))
+            .checked_add(unsaturated(t.total_bytes(a.bits), "bytes")?)
             .ok_or(AnalysisError::Overflow { field: "bytes" })?;
+        entry.offchip_bytes = entry
+            .offchip_bytes
+            .checked_add(unsaturated(
+                op.offchip_bytes(a.batch_size, a.bits),
+                "offchip_bytes",
+            )?)
+            .ok_or(AnalysisError::Overflow {
+                field: "offchip_bytes",
+            })?;
         entry.ms += c.exec_s * 1000.0;
         entry.compute_s += c.compute_s;
         entry.memory_s += c.memory_s;
@@ -186,9 +283,11 @@ fn accumulate(
 }
 
 pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, AnalysisError> {
-    a.validate(m)?;
+    a.validate(m, s)?;
 
-    // GenZ 语义:decode 的 KV 窗口至少覆盖 1 个 token(output_gen_tokens >= 1)
+    // GenZ 语义:decode 的 KV 窗口至少覆盖 1 个 token(output_gen_tokens >= 1)。
+    // `out` 同时用于算子生成与下面的 KV 闭式公式 —— 两者必须同源,
+    // 否则 output_tokens=0 时逐算子聚合与闭式值会差一个 token 的 KV。
     let out = a.output_tokens.max(1);
     let prefill = prefill_ops(m, a.input_tokens, a.tp);
     let decode = decode_ops(m, a.input_tokens, out, a.tp);
@@ -200,28 +299,21 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
     accumulate(&decode, Phase::Decode, s, a, &mut tpot_s, &mut acc)?;
 
     // 权重只在 prefill 统计一遍(decode 的 GEMM 权重与 prefill 相同)
-    let weight_elems: u64 = prefill.iter().map(|op| op.weight_elems()).sum();
-    let weight_bytes = weight_elems
-        .checked_mul(mem_multiplier(a.bits) as u64)
-        .ok_or(AnalysisError::Overflow {
-            field: "weight_bytes",
-        })?;
+    let weight_elems = sum_checked(prefill.iter().map(|op| op.weight_elems()), "weight_bytes")?;
+    let weight_bytes = unsaturated(mem_bytes(weight_elems, a.bits), "weight_bytes")?;
 
-    let kv_elems: u64 = decode.iter().map(|op| op.kv_elems(a.batch_size)).sum();
-    let kv_bytes = kv_elems
-        .checked_mul(mem_multiplier(a.bits) as u64)
-        .ok_or(AnalysisError::Overflow { field: "kv_bytes" })?;
-    // 闭式公式(每序列):须与 Op::kv_elems 的逐算子求和保持同步,
-    // 见 llama8b_memory_report 测试的交叉验证
-    let kv_bytes_per_seq = (2u64
-        * m.num_decoder_layers
-        * m.num_key_value_heads
-        * m.head_dim
-        * (a.input_tokens + a.output_tokens))
-        .checked_mul(mem_multiplier(a.bits) as u64)
-        .ok_or(AnalysisError::Overflow {
-            field: "kv_bytes_per_seq",
-        })?;
+    let kv_elems = sum_checked(
+        decode.iter().map(|op| op.kv_elems(a.batch_size)),
+        "kv_bytes",
+    )?;
+    let kv_bytes = unsaturated(mem_bytes(kv_elems, a.bits), "kv_bytes")?;
+    // 闭式公式(每序列):与 Op::kv_elems 的逐算子求和必须保持一致,
+    // 见 llama8b_memory_report 测试的交叉验证。
+    // 元素数公式取自 ModelConfig::kv_elems_per_token(唯一真源,避免两处漂移)。
+    let kv_elems_per_seq = m
+        .kv_elems_per_token()
+        .saturating_mul(a.input_tokens.saturating_add(out));
+    let kv_bytes_per_seq = unsaturated(mem_bytes(kv_elems_per_seq, a.bits), "kv_bytes_per_seq")?;
 
     let total_bytes = weight_bytes
         .checked_add(kv_bytes)
@@ -236,8 +328,9 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
     let mut per_op: Vec<OpStat> = acc
         .into_values()
         .map(|e| {
-            let intensity = if e.bytes > 0 {
-                (e.macs as f64 * 2.0) / e.bytes as f64
+            // 屋顶线的横轴:只认经过片外带宽的流量(见 OpStat::intensity)
+            let intensity = if e.offchip_bytes > 0 {
+                (e.macs as f64 * 2.0) / e.offchip_bytes as f64
             } else {
                 0.0
             };
@@ -249,27 +342,44 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
             OpStat {
                 name: e.name.to_string(),
                 phase: e.phase,
+                category: e.category,
                 count: e.count,
                 macs: e.macs,
                 bytes: e.bytes,
+                offchip_bytes: e.offchip_bytes,
                 ms: e.ms,
-                bound: derive_bound(e.compute_s, e.memory_s, e.comm_s),
+                bound: roofline::derive_bound(e.compute_s, e.memory_s, e.comm_s),
                 intensity,
                 attained_flops,
             }
         })
         .collect();
-    // ms 降序:对 UI 消费者更友好(最耗时算子排最前)
-    per_op.sort_by(|x, y| y.ms.total_cmp(&x.ms));
+    // ms 降序:对 UI 消费者更友好(最耗时算子排最前)。
+    // 聚合来源是 HashMap(随机种子),并列项若无 tiebreaker 会在每次运行时换序 ——
+    // UI 表格的行会随机跳动,故补上 phase/name 作为确定性 tiebreaker。
+    per_op.sort_by(|x, y| {
+        y.ms.total_cmp(&x.ms)
+            .then_with(|| x.phase.cmp(&y.phase))
+            .then_with(|| x.name.cmp(&y.name))
+    });
 
-    // 吞吐(GenZ 口径):每秒处理的 token 数 = batch / 相位时长(秒)。
+    // 吞吐(GenZ 口径):batch / 相位时长(秒)。decode 下即 tok/s(每步每序列一个 token);
+    // prefill 下实为「序列/秒」(见 Report 字段文档)。
     // 与 ttft_ms/tpot_ms 的换算因子 ×1000 相互抵消,直接用 bs/秒 即可。
+    // 相位时长为 0 / 非有限时取 0,避免 inf 传播到 UI 与图表。
     let bs = a.batch_size as f64;
+    let per_second = |secs: f64| -> f64 {
+        if secs.is_finite() && secs > 0.0 {
+            bs / secs
+        } else {
+            0.0
+        }
+    };
     Ok(Report {
         ttft_ms: ttft_s * 1000.0,
         tpot_ms: tpot_s * 1000.0,
-        prefill_throughput_tps: bs / ttft_s,
-        decode_throughput_tps: bs / tpot_s,
+        prefill_throughput_tps: per_second(ttft_s),
+        decode_throughput_tps: per_second(tpot_s),
         weight_bytes,
         kv_bytes,
         kv_bytes_per_seq,
@@ -277,6 +387,17 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         mem_size_bytes,
         fits_in_memory,
         per_op,
+    })
+}
+
+/// checked 累加:溢出即报错(裸 `.sum()` 在 release 下会静默回绕)
+fn sum_checked(
+    mut iter: impl Iterator<Item = u64>,
+    field: &'static str,
+) -> Result<u64, AnalysisError> {
+    iter.try_fold(0u64, |acc, v| {
+        acc.checked_add(unsaturated(v, field)?)
+            .ok_or(AnalysisError::Overflow { field })
     })
 }
 
@@ -376,6 +497,35 @@ mod tests {
         assert!(!r.fits_in_memory);
     }
 
+    /// 回归守卫:TP 不整除 KV 头数时,每卡 KV 头数按 **ceil** 取(GenZ 的
+    /// `max(ceil(Hkv/tp), 1)`)。Qwen2.5-7B(Hkv=4)配 TP 8:每卡 1 个头,是均分值的 2 倍。
+    /// 内置 parity fixture 里 TP 都整除 Hkv,这一条是 ceil 口径目前唯一的自动化用例。
+    #[test]
+    fn kv_heads_shard_up_when_tp_does_not_divide() {
+        let m = models::get("Qwen/Qwen2.5-7B").unwrap();
+        let r = analyze(
+            m,
+            &h100(),
+            &Analysis {
+                batch_size: 64,
+                input_tokens: 8192,
+                output_tokens: 1024,
+                tp: 8,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        // 闭式:2(K+V) × 28 层 × ⌈4/8⌉=1 个头 × Dq 128 × ctx 9216 × 2 B × batch 64
+        assert_eq!(r.kv_bytes, 8_455_716_864);
+        // 对照:未分片的每序列值 → 「× batch ÷ tp」的均分估计只有真实值的一半
+        let even_split = r.kv_bytes_per_seq as f64 * 64.0 / 8.0;
+        assert!(
+            (r.kv_bytes as f64 - 2.0 * even_split).abs() < 1.0,
+            "{} vs even={even_split}",
+            r.kv_bytes
+        );
+    }
+
     #[test]
     fn invalid_configs() {
         let bad_kv = ModelConfig {
@@ -464,12 +614,60 @@ mod tests {
         let qkv = qkv_pre; // 下方自洽检查针对单相位条目
                            // tp=1 不应有任何 Sync 聚合项
         assert!(!r.per_op.iter().any(|o| o.name == "MHA AR"));
-        // intensity 与 attained 自洽
-        assert!((qkv.intensity - qkv.macs as f64 * 2.0 / qkv.bytes as f64).abs() < 1e-9);
+        // intensity 与 attained 自洽。强度按**片外**流量算:prefill QKV 全片外,
+        // 所以 offchip_bytes == bytes(驻留片上的算子见 intensity_uses_offchip_traffic)
+        assert_eq!(qkv.offchip_bytes, qkv.bytes);
+        assert!((qkv.intensity - qkv.macs as f64 * 2.0 / qkv.offchip_bytes as f64).abs() < 1e-9);
         assert!(
             (qkv.attained_flops - qkv.macs as f64 * 2.0 / (qkv.ms / 1000.0)).abs()
                 < qkv.attained_flops * 1e-12
         );
+    }
+
+    /// 回归:roofline 横轴(算子强度)曾用**总流量**做分母。驻留片上的张量不过片外带宽,
+    /// 却被计入分母 —— prefill Logit/Attend 的点因此浮在片外屋顶斜线的上方(2.28×)。
+    /// 强度必须按片外流量算,点才落在屋顶之下。
+    #[test]
+    fn intensity_uses_offchip_traffic() {
+        let r = analyze(
+            llama8b(),
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 2, // 带上纯通信算子
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        let find = |name: &str, phase: Phase| {
+            r.per_op
+                .iter()
+                .find(|o| o.name == name && o.phase == phase)
+                .unwrap()
+        };
+        // prefill Logit:分数矩阵输出在片上 → 片外流量 < 总流量
+        let logit = find("Logit", Phase::Prefill);
+        assert!(
+            logit.offchip_bytes < logit.bytes,
+            "offchip={} total={}",
+            logit.offchip_bytes,
+            logit.bytes
+        );
+        assert!(
+            (logit.intensity - logit.macs as f64 * 2.0 / logit.offchip_bytes as f64).abs() < 1e-9
+        );
+        // prefill QKV 全片外:两种口径一致
+        let qkv = find("QKV", Phase::Prefill);
+        assert_eq!(qkv.offchip_bytes, qkv.bytes);
+        // decode GEMV:a、o 在片上,只有权重出芯片
+        let qkv_dec = find("QKV", Phase::Decode);
+        assert!(qkv_dec.offchip_bytes < qkv_dec.bytes);
+        // 片外流量为 0 的条目(纯通信算子)强度记 0,不得除零
+        let comm = find("MHA AR", Phase::Prefill);
+        assert_eq!(comm.offchip_bytes, 0);
+        assert_eq!(comm.intensity, 0.0);
     }
 
     /// 收官 parity:Llama-3.2-1B,in=128,out=16,tp=1,b=1,H100 bf16。
@@ -520,5 +718,387 @@ mod tests {
             .map(|o| (o.count, o.macs, o.bytes))
             .fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
         assert_eq!(qkv_total, (32, 12_985_565_184, 423_788_544));
+    }
+
+    /// 回归:int4 的访存量曾被截断为 0 —— 权重/KV/总量全部归零,
+    /// 且 memory_s=0 让整个模型退化成「无访存的纯计算」。
+    #[test]
+    fn int4_memory_is_not_truncated_to_zero() {
+        let r = analyze(
+            llama8b(),
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Int4,
+            },
+        )
+        .unwrap();
+        // 8,029,995,008 参数 × 0.5 B = 4,014,997,504
+        assert_eq!(r.weight_bytes, 4_014_997_504);
+        // 2·32·8·128·2304 元素 × 0.5 B = 75,497,472
+        assert_eq!(r.kv_bytes_per_seq, 75_497_472);
+        assert_eq!(r.total_bytes, 4_014_997_504 + 75_497_472);
+        // 访存不再是 0 ⇒ decode 不可能塌缩到微秒级
+        assert!(r.tpot_ms > 0.5, "tpot={}", r.tpot_ms);
+        assert!(r.per_op.iter().all(|o| o.bytes > 0 || o.count == 0));
+    }
+
+    /// int2 是 0.25 B/元素:字节数必须是 bf16 的 1/8,不能是 0。
+    #[test]
+    fn int2_memory_scales_down() {
+        let bf16 = analyze(
+            llama8b(),
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        let int2 = analyze(
+            llama8b(),
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Int2,
+            },
+        )
+        .unwrap();
+        assert_eq!(int2.weight_bytes, bf16.weight_bytes / 8);
+        assert_eq!(int2.kv_bytes_per_seq, bf16.kv_bytes_per_seq / 8);
+    }
+
+    /// 回归:output_tokens=0 时,逐算子聚合的 KV 与闭式公式曾差一个 token。
+    #[test]
+    fn zero_output_tokens_keeps_kv_formula_in_sync() {
+        let r = analyze(
+            llama8b(),
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 0,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        // decode 的 KV 窗口至少覆盖 1 个 token ⇒ 闭式值含 output=1
+        let expect = 2u64 * 32 * 8 * 128 * (2048 + 1) * 2;
+        assert_eq!(r.kv_bytes_per_seq, expect);
+        // 闭式值与逐算子聚合(batch=1 时两者应相等)
+        assert_eq!(r.kv_bytes, r.kv_bytes_per_seq);
+    }
+
+    /// 回归:退化配置必须报错,而不是产出一份「看似合理」的报告。
+    #[test]
+    fn degenerate_configs_are_rejected() {
+        let mut m = *llama8b();
+        m.num_decoder_layers = 0;
+        assert!(matches!(
+            analyze(&m, &h100(), &base()),
+            Err(AnalysisError::InvalidConfig {
+                field: "num_decoder_layers",
+                ..
+            })
+        ));
+
+        let mut m = *llama8b();
+        m.hidden_size = 0;
+        assert!(matches!(
+            analyze(&m, &h100(), &base()),
+            Err(AnalysisError::InvalidConfig {
+                field: "hidden_size",
+                ..
+            })
+        ));
+
+        // 算力为 0 ⇒ roofline 除零 ⇒ 必须拒绝
+        let mut sys = h100();
+        sys.flops_tflops = 0.0;
+        assert!(matches!(
+            analyze(llama8b(), &sys, &base()),
+            Err(AnalysisError::InvalidConfig {
+                field: "flops_tflops",
+                ..
+            })
+        ));
+
+        // 带宽为 0 ⇒ 同理
+        let mut sys = h100();
+        sys.mem_bw_gib = 0.0;
+        assert!(matches!(
+            analyze(llama8b(), &sys, &base()),
+            Err(AnalysisError::InvalidConfig {
+                field: "mem_bw_gib",
+                ..
+            })
+        ));
+
+        // 规模越界
+        let mut a = base();
+        a.batch_size = MAX_BATCH_SIZE + 1;
+        assert!(matches!(
+            analyze(llama8b(), &h100(), &a),
+            Err(AnalysisError::InvalidConfig {
+                field: "batch_size",
+                ..
+            })
+        ));
+        let mut a = base();
+        a.input_tokens = MAX_INPUT_TOKENS + 1;
+        assert!(matches!(
+            analyze(llama8b(), &h100(), &a),
+            Err(AnalysisError::InvalidConfig {
+                field: "input_tokens",
+                ..
+            })
+        ));
+
+        // 层数失控会吃光内存(算子图按层展开)→ 必须拒绝
+        let mut m = *llama8b();
+        m.num_decoder_layers = MAX_DECODER_LAYERS + 1;
+        assert!(matches!(
+            analyze(&m, &h100(), &base()),
+            Err(AnalysisError::InvalidConfig {
+                field: "num_decoder_layers",
+                ..
+            })
+        ));
+    }
+
+    /// 回归:`validate` 只检查了 tp >= 1,没有上限 —— tp = u32::MAX 会不报错地算出
+    /// TTFT ≈ 5.6×10⁸ ms(每次集合通信的延迟项按跳数线性叠加)。
+    /// batch / token / 层数都有上限,tp 不该是例外。
+    #[test]
+    fn tp_above_maximum_is_rejected() {
+        let mut a = base();
+        a.tp = MAX_TP + 1;
+        assert!(matches!(
+            analyze(llama8b(), &h100(), &a),
+            Err(AnalysisError::InvalidConfig { field: "tp", .. })
+        ));
+        // 上限本身可用
+        a.tp = MAX_TP;
+        assert!(analyze(llama8b(), &h100(), &a).is_ok());
+    }
+
+    /// 错误文案面向的是中文界面(`Display` 本身就是中文),reason 不该留英文。
+    /// 尽量遍历 validate 的每一条拒绝路径;新增分支时顺手加一行。
+    #[test]
+    fn invalid_config_reasons_are_in_chinese() {
+        let mut tp0 = base();
+        tp0.tp = 0;
+        let mut tp_max = base();
+        tp_max.tp = MAX_TP + 1;
+        let mut b0 = base();
+        b0.batch_size = 0;
+        let mut b_max = base();
+        b_max.batch_size = MAX_BATCH_SIZE + 1;
+        let mut i0 = base();
+        i0.input_tokens = 0;
+        let mut i_max = base();
+        i_max.input_tokens = MAX_INPUT_TOKENS + 1;
+        let mut o_max = base();
+        o_max.output_tokens = MAX_OUTPUT_TOKENS + 1;
+        let mut lay = *llama8b();
+        lay.num_decoder_layers = 0;
+        let mut lay_max = *llama8b();
+        lay_max.num_decoder_layers = MAX_DECODER_LAYERS + 1;
+        let mut dim0 = *llama8b();
+        dim0.head_dim = 0;
+        let mut sys = h100();
+        sys.flops_tflops = 0.0;
+        let mut mem0 = h100();
+        mem0.mem_size_gb = 0.0;
+        let mut onchip0 = h100();
+        onchip0.onchip_bw_gib = 0.0;
+        let mut eff = h100();
+        eff.eff_mem = f64::NAN;
+        let mut eff_c = h100();
+        eff_c.eff_compute = f64::INFINITY;
+        let mut eff_comm = h100();
+        eff_comm.eff_comm = -1.0;
+        let mut lat = h100();
+        lat.icn_latency_us = -1.0;
+        let mut kv = *llama8b();
+        kv.num_key_value_heads = kv.num_attention_heads + 1;
+        let cases = [
+            analyze(llama8b(), &h100(), &tp0),
+            analyze(llama8b(), &h100(), &tp_max),
+            analyze(llama8b(), &h100(), &b0),
+            analyze(llama8b(), &h100(), &b_max),
+            analyze(llama8b(), &h100(), &i0),
+            analyze(llama8b(), &h100(), &i_max),
+            analyze(llama8b(), &h100(), &o_max),
+            analyze(&lay, &h100(), &base()),
+            analyze(&lay_max, &h100(), &base()),
+            analyze(&dim0, &h100(), &base()),
+            analyze(llama8b(), &sys, &base()),
+            analyze(llama8b(), &mem0, &base()),
+            analyze(llama8b(), &onchip0, &base()),
+            analyze(llama8b(), &eff, &base()),
+            analyze(llama8b(), &eff_c, &base()),
+            analyze(llama8b(), &eff_comm, &base()),
+            analyze(llama8b(), &lat, &base()),
+            analyze(&kv, &h100(), &base()),
+        ];
+        for r in cases {
+            match r {
+                Err(AnalysisError::InvalidConfig { field, reason }) => {
+                    let has_cjk = reason
+                        .chars()
+                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                    assert!(has_cjk, "字段 {field} 的 reason 应为中文:{reason}");
+                }
+                other => panic!("应为 InvalidConfig,得到 {:?}", other.map(|r| r.ttft_ms)),
+            }
+        }
+    }
+
+    /// 回归:规模爆炸时必须报溢出错误,而不是静默回绕成一个假数。
+    ///
+    /// 规模越界的输入由 validate 直接拒绝(见 degenerate_configs_are_rejected);
+    /// 这里用一个**通过校验但算术溢出**的模型走 Overflow 分支。
+    #[test]
+    fn absurd_model_reports_overflow_not_wraparound() {
+        let mut m = *llama8b();
+        m.hidden_size = 131_072;
+        m.intermediate_size = 1_000_000;
+        m.vocab_size = 1_000_000;
+        m.num_decoder_layers = 1024;
+        m.num_attention_heads = 1024;
+        m.num_key_value_heads = 1024;
+        m.head_dim = 512;
+        let a = Analysis {
+            batch_size: MAX_BATCH_SIZE,
+            input_tokens: MAX_INPUT_TOKENS,
+            output_tokens: MAX_OUTPUT_TOKENS,
+            tp: 1,
+            bits: Bits::Bf16,
+        };
+        let err = analyze(&m, &h100(), &a);
+        assert!(
+            matches!(err, Err(AnalysisError::Overflow { .. })),
+            "expected overflow, got {:?}",
+            err.map(|r| r.ttft_ms)
+        );
+    }
+
+    /// 聚合来源是 HashMap(随机种子):并列项若无 tiebreaker,UI 表格行序会随机跳动。
+    #[test]
+    fn per_op_order_is_deterministic() {
+        let a = Analysis {
+            batch_size: 1,
+            input_tokens: 2048,
+            output_tokens: 256,
+            tp: 1,
+            bits: Bits::Bf16,
+        };
+        let first: Vec<(String, Phase)> = analyze(llama8b(), &h100(), &a)
+            .unwrap()
+            .per_op
+            .iter()
+            .map(|o| (o.name.clone(), o.phase))
+            .collect();
+        for _ in 0..8 {
+            let again: Vec<(String, Phase)> = analyze(llama8b(), &h100(), &a)
+                .unwrap()
+                .per_op
+                .iter()
+                .map(|o| (o.name.clone(), o.phase))
+                .collect();
+            assert_eq!(first, again);
+        }
+    }
+
+    /// int4 的金标准:与**真实 GenZ 实测输出**逐位对齐。
+    ///
+    /// GenZ 侧(A100_80GB_GPU,tp=1,in=2048,out=256,int4,system_eff=1):
+    ///   Latency           = 28.116893275897436 ms
+    ///   Total Weights (MB)= 3578.5   (MiB,tied-embedding 口径,不含 lm_head)
+    ///   KV Cache (MB)     = 72.0
+    /// Rust 侧计入未 tie 的 lm_head(ceil(V/tp)·D·0.5B = 250.5 MiB),故权重口径
+    /// 换算为 3578.5 + 250.5 = 3829.0 MiB 后比较。
+    ///
+    /// 这组断言的价值:bf16/fp8 的金标准**测不出** sub-byte 精度下的截断 bug
+    /// (那两档的每元素字节数是整数),int4 才是能暴露问题的档位。
+    #[test]
+    fn int4_matches_live_genz_output() {
+        let r = analyze(
+            llama8b(),
+            &systems::get("A100_80GB_GPU").unwrap(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Int4,
+            },
+        )
+        .unwrap();
+        const MIB: f64 = 1_048_576.0;
+        // 延迟:15 位有效数字全等(差 7e-15 ms,纯浮点末位差)
+        assert!(
+            (r.ttft_ms - 28.116_893_275_897_436).abs() < 1e-12,
+            "ttft {} vs 28.116893275897436",
+            r.ttft_ms
+        );
+        // 权重:GenZ 3578.5 MiB + Rust 侧的 lm_head 250.5 MiB
+        let lm_head_mib = (128_256.0 * 4096.0 * 0.5) / MIB;
+        assert!((lm_head_mib - 250.5).abs() < 1e-9);
+        assert!(
+            (r.weight_bytes as f64 / MIB - (3578.5 + lm_head_mib)).abs() < 1e-6,
+            "weight {} MiB",
+            r.weight_bytes as f64 / MIB
+        );
+        // KV cache:GenZ 72.0 MiB(每卡、每序列口径)
+        assert!(
+            (r.kv_bytes_per_seq as f64 / MIB - 72.0).abs() < 1e-9,
+            "kv {} MiB",
+            r.kv_bytes_per_seq as f64 / MIB
+        );
+    }
+
+    /// 算子类别由 analyzer 标注,展示层不再按名字猜。
+    #[test]
+    fn per_op_carries_structured_category() {
+        let r = analyze(
+            llama8b(),
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 8,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        let cat = |name: &str| {
+            r.per_op
+                .iter()
+                .find(|o| o.name == name)
+                .map(|o| o.category)
+                .unwrap()
+        };
+        assert_eq!(cat("QKV"), OpCategory::QKVO);
+        assert_eq!(cat("OutProj"), OpCategory::QKVO);
+        assert_eq!(cat("Logit"), OpCategory::Attention);
+        assert_eq!(cat("Attend"), OpCategory::Attention);
+        assert_eq!(cat("up+gate"), OpCategory::FFN);
+        assert_eq!(cat("down"), OpCategory::FFN);
+        assert_eq!(cat("Embedding"), OpCategory::Embedding);
+        assert_eq!(cat("Head"), OpCategory::Embedding);
+        assert_eq!(cat("MHA AR"), OpCategory::Comm);
     }
 }

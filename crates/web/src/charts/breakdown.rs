@@ -1,73 +1,58 @@
 //! 逐算子耗时分解(堆叠柱状图)option 构造。
 //!
 //! - 两根柱:Prefill 总 ms / Decode 总 ms,每根按类别分色堆叠
-//! - 类别按算子名归类(通信按精确名集合判定),未知名字兜底
-//!   "其他"(归类完备性有单测覆盖)
+//! - 类别来自 `analyzer::OpStat::category` —— analyzer 在算子构造时标注一次,
+//!   展示层直接消费,不再按算子名猜(旧实现靠名字匹配,新增算子会静默掉进兜底组)
 //! - y 轴线性 + 千分位刻度(glue.js `fn:commaTick`);tooltip 为
 //!   `fn:brkTip`(各类 ms 与占柱内百分比)
 
-use analyzer::Report;
+use analyzer::{OpCategory, Report};
 use serde_json::{json, Value};
 
 /// 类别顺序即堆叠顺序与图例顺序。
 /// 色板与 style.css 变量保持同一视觉体系(深色主题)。
-pub const CATEGORIES: &[(&str, &str)] = &[
-    ("Embedding", "#9d86c9"),
-    ("QKVO", "#4f8ef7"),
-    ("Attention", "#3aa89b"),
-    ("FFN", "#d4b25e"),
-    ("通信", "#ef5350"),
-    ("其他", "#8d97a9"),
+pub const CATEGORIES: &[(OpCategory, &str)] = &[
+    (OpCategory::Embedding, "#9d86c9"),
+    (OpCategory::QKVO, "#4f8ef7"),
+    (OpCategory::Attention, "#3aa89b"),
+    (OpCategory::FFN, "#d4b25e"),
+    (OpCategory::Comm, "#ef5350"),
 ];
 
-/// TODO(structured-category): category 本质是算子的静态属性,应放进
-/// analyzer::OpStat(生成侧归类一次),而非在展示侧按名字猜。迁移后
-/// `categorize` 可整体删除。
-///
-/// 通信算子精确名单(与 model.rs 中 Op::Sync 的 name 一一对应)。
-/// 不用子串匹配:避免未来新增含 "ar"/"ag" 的算子名被误归类。
-const COMM_OPS: &[&str] = &["MHA AR", "FFN AR", "Emb AR", "Head AG"];
+// 编译期提醒:`OpCategory` 新增变体时,这个 match 不再穷尽、编译失败 —— 改到这里的时候
+// 顺手把上面的 CATEGORIES 也补一行。它只保证「会被提醒」,不保证 CATEGORIES 一定被补上;
+// 真漏了的话由 `stacks()` 的 expect 在运行时报错,单测 every_op_has_a_known_category 兜底。
+const _: () = match OpCategory::Embedding {
+    OpCategory::Embedding => (),
+    OpCategory::QKVO => (),
+    OpCategory::Attention => (),
+    OpCategory::FFN => (),
+    OpCategory::Comm => (),
+};
 
-/// 算子名 → 类别。通信按精确名集合判定,其余按前缀归类;未知 → "其他"。
-pub fn categorize(name: &str) -> &'static str {
-    if COMM_OPS.contains(&name) {
-        return "通信";
-    }
-    let n = name.to_ascii_lowercase();
-    if n.starts_with("embed") || n.starts_with("classifier") || n.starts_with("head") {
-        return "Embedding";
-    }
-    if n.starts_with("qkv") || n.starts_with("out proj") || n.starts_with("outproj") {
-        return "QKVO";
-    }
-    if n.starts_with("logit") || n.starts_with("attend") {
-        return "Attention";
-    }
-    if n.starts_with("up+gate") || n.starts_with("up+ gate") || n.starts_with("down") {
-        return "FFN";
-    }
-    "其他"
-}
-
-fn category_color(cat: &str) -> &'static str {
+fn category_color(cat: OpCategory) -> &'static str {
     CATEGORIES
         .iter()
         .find(|(c, _)| *c == cat)
         .map(|(_, col)| *col)
-        .unwrap_or("#9aa3b2")
+        .unwrap_or("#8d97a9")
+}
+
+/// 面板 col 的 stack id。每个面板独占一个 —— 共用会让两个面板的段叠成一根柱。
+fn stack_id(col: usize) -> String {
+    format!("panel{col}")
 }
 
 /// Prefill=0、Decode=1 两根柱;返回每类别 [prefill_ms, decode_ms]。
-fn stacks(report: &Report) -> Vec<(&'static str, [f64; 2])> {
+fn stacks(report: &Report) -> Vec<(OpCategory, [f64; 2])> {
     use analyzer::analyze::Phase;
-    let mut acc: Vec<(&'static str, [f64; 2])> =
+    let mut acc: Vec<(OpCategory, [f64; 2])> =
         CATEGORIES.iter().map(|(c, _)| (*c, [0.0; 2])).collect();
     for op in &report.per_op {
-        let cat = categorize(&op.name);
         let i = acc
             .iter()
-            .position(|(c, _)| *c == cat)
-            .expect("categorize 结果必在 CATEGORIES 内");
+            .position(|(c, _)| *c == op.category)
+            .expect("OpStat::category 必在 CATEGORIES 内");
         let col = match op.phase {
             Phase::Prefill => 0,
             Phase::Decode => 1,
@@ -90,33 +75,38 @@ pub fn option(report: &Report) -> Value {
     const PHASES: [&str; 2] = ["Prefill · 整段", "Decode · 单步"];
     let mut series: Vec<Value> = Vec::with_capacity(CATEGORIES.len() * 2 + 2);
     for (cat, v) in &data {
-        for col in 0..2 {
+        for (col, value) in v.iter().enumerate() {
             series.push(json!({
-                "name": cat,
+                "name": cat.label(),
                 "type": "bar",
-                "stack": "total",
+                // stack id 必须按面板区分。ECharts 按「stack id + 类目索引」堆叠,
+                // 与系列挂在哪个 x 轴无关:两个面板的类目索引同为 0,共用一个 id
+                // 会把 Decode 的段叠到 Prefill 的值之上(悬空碎条、量程不独立)。
+                "stack": stack_id(col),
                 "xAxisIndex": col,
                 "yAxisIndex": col,
-                "barMinHeight": 2,
+                // 不设 barMinHeight:它对 0 值也生效,TP=1 时会给恰好为 0 的
+                // 「通信」画出一条细线,图例却把它算作通信耗时。
                 "emphasis": { "focus": "series" },
-                "itemStyle": { "color": category_color(cat) },
-                "data": [v[col]],
+                "itemStyle": { "color": category_color(*cat) },
+                "data": [value],
             }));
         }
     }
-    // 每面板一个透明"合计"伪系列:只在柱顶标注该相位总耗时
-    for col in 0..2 {
+    // 每面板一个透明"合计"伪系列:只在柱顶标注该相位总耗时。
+    // 与本面板的类别系列同 stack,才会被顶到该面板堆叠柱的柱顶。
+    for (col, total) in col_totals.iter().enumerate() {
         series.push(json!({
             "name": "合计",
             "type": "bar",
-            "stack": "total",
+            "stack": stack_id(col),
             "xAxisIndex": col,
             "yAxisIndex": col,
             "barGap": "-100%",
             "itemStyle": { "color": "transparent" },
             "tooltip": { "show": false },
             "data": [{ "value": 0, "label": { "show": true, "position": "top",
-                "formatter": crate::fmt::ms(col_totals[col]) } }],
+                "formatter": crate::fmt::ms(*total) } }],
         }));
     }
     let y_axis = |col: usize| {
@@ -142,7 +132,7 @@ pub fn option(report: &Report) -> Value {
             "formatter": "fn:brkTip",
             "confine": true,
         },
-        "legend": { "top": 46, "data": CATEGORIES.iter().map(|(c, _)| *c).collect::<Vec<_>>() },
+        "legend": { "top": 46, "data": CATEGORIES.iter().map(|(c, _)| c.label()).collect::<Vec<_>>() },
         "grid": [
             { "left": 72, "width": "36%", "top": 92, "bottom": 36 },
             { "left": "57%", "width": "36%", "top": 92, "bottom": 36 },
@@ -180,41 +170,39 @@ mod tests {
         .unwrap()
     }
 
+    /// 类别由 analyzer 标注,每个算子都必须落在已定义的类别里 ——
+    /// 不存在「其他」兜底组,新增算子必须显式归类。
     #[test]
-    fn every_known_op_name_categorized() {
+    fn every_op_has_a_known_category() {
         let r = report(1);
         assert!(!r.per_op.is_empty());
         for op in &r.per_op {
-            let cat = categorize(&op.name);
             assert!(
-                CATEGORIES.iter().any(|(c, _)| *c == cat),
-                "{} -> {} 不在类别表",
+                CATEGORIES.iter().any(|(c, _)| *c == op.category),
+                "{} 的类别 {:?} 不在类别表",
                 op.name,
-                cat
+                op.category
             );
         }
         // 具体归类抽查
-        assert_eq!(categorize("Embedding"), "Embedding");
-        assert_eq!(categorize("Head"), "Embedding");
-        assert_eq!(categorize("QKV"), "QKVO");
-        assert_eq!(categorize("OutProj"), "QKVO");
-        assert_eq!(categorize("Logit"), "Attention");
-        assert_eq!(categorize("Attend"), "Attention");
-        assert_eq!(categorize("up+gate"), "FFN");
-        assert_eq!(categorize("down"), "FFN");
-        assert_eq!(categorize("MHA AR"), "通信");
-        assert_eq!(categorize("FFN AR"), "通信");
-        assert_eq!(categorize("Emb AR"), "通信");
-        assert_eq!(categorize("Head AG"), "通信");
-        // 精确名集合:含 "ar"/"ag" 子串但不在名单内的名字不归类为通信
-        assert_eq!(categorize("Garbage"), "其他");
-        assert_eq!(categorize("aggregate"), "其他");
+        let cat = |name: &str| r.per_op.iter().find(|o| o.name == name).unwrap().category;
+        assert_eq!(cat("Embedding"), OpCategory::Embedding);
+        assert_eq!(cat("Head"), OpCategory::Embedding);
+        assert_eq!(cat("QKV"), OpCategory::QKVO);
+        assert_eq!(cat("OutProj"), OpCategory::QKVO);
+        assert_eq!(cat("Logit"), OpCategory::Attention);
+        assert_eq!(cat("Attend"), OpCategory::Attention);
+        assert_eq!(cat("up+gate"), OpCategory::FFN);
+        assert_eq!(cat("down"), OpCategory::FFN);
     }
 
     #[test]
-    fn unknown_name_falls_back_to_other() {
-        assert_eq!(categorize("WeirdOp"), "其他");
-        assert_eq!(categorize(""), "其他");
+    fn category_labels_are_distinct() {
+        let labels: Vec<&str> = CATEGORIES.iter().map(|(c, _)| c.label()).collect();
+        let mut uniq = labels.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(labels.len(), uniq.len(), "类别标签必须唯一");
     }
 
     #[test]
@@ -222,7 +210,7 @@ mod tests {
         let r = report(8);
         let o = option(&r);
         let series = o["series"].as_array().unwrap();
-        // 6 类别 × 2 面板 + 2 个透明"合计"伪系列(每面板一个)
+        // 5 类别 × 2 面板 + 2 个透明"合计"伪系列(每面板一个)
         assert_eq!(series.len(), CATEGORIES.len() * 2 + 2);
         let mut prefill = 0.0;
         let mut decode = 0.0;
@@ -250,7 +238,8 @@ mod tests {
         let comm_prefill: f64 = series
             .iter()
             .filter(|s| {
-                s["name"].as_str().unwrap() == "通信" && s["xAxisIndex"].as_u64().unwrap() == 0
+                s["name"].as_str().unwrap() == OpCategory::Comm.label()
+                    && s["xAxisIndex"].as_u64().unwrap() == 0
             })
             .map(|s| s["data"][0].as_f64().unwrap())
             .sum();
@@ -277,9 +266,44 @@ mod tests {
         // tp=1 无 Sync 算子 → 通信类别两个面板均为 0
         for s in series
             .iter()
-            .filter(|s| s["name"].as_str().unwrap() == "通信")
+            .filter(|s| s["name"].as_str().unwrap() == OpCategory::Comm.label())
         {
             assert_eq!(s["data"][0].as_f64().unwrap(), 0.0);
+        }
+    }
+
+    /// 回归:两个面板的系列曾共用同一个 stack id。
+    ///
+    /// ECharts 按「stack id + 类目索引」堆叠,与系列挂在哪个 x 轴无关 ——
+    /// 两个面板的类目索引同为 0,于是 Decode 的段被叠到 Prefill 的值之上
+    /// (底边 34.76 / 79.59 / 98.12 / 285.5 ms,互不相连),y 轴量程也变成
+    /// 两面板之和,「双面板独立量程」整个失效。数值全对,错的只是布局,
+    /// 所以只校验 data 的测试测不出来。
+    #[test]
+    fn series_on_different_panels_never_share_a_stack_id() {
+        let o = option(&report(8));
+        let mut panel_of_stack: std::collections::HashMap<&str, u64> =
+            std::collections::HashMap::new();
+        for s in o["series"].as_array().unwrap() {
+            let stack = s["stack"].as_str().expect("堆叠柱系列必须带 stack");
+            let panel = s["xAxisIndex"].as_u64().unwrap();
+            let owner = panel_of_stack.entry(stack).or_insert(panel);
+            assert_eq!(*owner, panel, "stack id「{stack}」被两个面板共用");
+        }
+        assert_eq!(panel_of_stack.len(), 2, "两个面板各一个 stack id");
+    }
+
+    /// 回归:通信耗时恰为 0(tp=1)时,`barMinHeight` 仍把 0 值画成一条 2px 红线,
+    /// 图例却说那是「通信」;叠在柱顶的合计标注正好被这条线划过。
+    #[test]
+    fn zero_value_segments_are_not_forced_visible() {
+        let o = option(&report(1));
+        for s in o["series"].as_array().unwrap() {
+            assert!(
+                s.get("barMinHeight").is_none(),
+                "{} 不应设置 barMinHeight",
+                s["name"].as_str().unwrap()
+            );
         }
     }
 }

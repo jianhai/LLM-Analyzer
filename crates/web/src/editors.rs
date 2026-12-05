@@ -54,9 +54,9 @@ pub fn on_system_change(ctx: &AppCtx, v: &'static str) {
 
 // ---------- host 可测的校验 ----------
 
-/// KV 头数不得超过注意力头数。
-pub fn kv_heads_invalid(m: &ModelConfig) -> bool {
-    m.num_key_value_heads > m.num_attention_heads
+/// KV 头数不得超过注意力头数(相等允许)。
+pub fn kv_heads_invalid(num_kv_heads: u64, num_heads: u64) -> bool {
+    num_kv_heads > num_heads
 }
 
 /// 整数范围校验(含端点)。
@@ -98,6 +98,8 @@ fn patch_system(ctx: &AppCtx, f: impl FnOnce(&mut NpuSpec)) {
 }
 
 /// 数字输入行(blur 提交):空/越界 → 红框不写入;
+/// integer=true 时非整数也判为非法(模型的维度字段必须为整数 ——
+/// 之前 `v as u64` 会把 100.9 静默截成 100,用户看不出发生了什么);
 /// error 闭包提供就地红字(语义校验,如 KV 头数)。
 #[allow(clippy::too_many_arguments)]
 fn num_field_view(
@@ -105,6 +107,7 @@ fn num_field_view(
     min: f64,
     max: f64,
     step: f64,
+    integer: bool,
     get: impl Fn() -> String + Clone + Send + Sync + 'static,
     set: impl Fn(f64) + Clone + Send + Sync + 'static,
     error: impl Fn() -> Option<&'static str> + Clone + Send + Sync + 'static,
@@ -120,12 +123,16 @@ fn num_field_view(
                     prop:value=get.clone()
                     on:change=move |ev| {
                         let txt = event_target_value(&ev).trim().to_string();
-                        match txt.parse::<f64>() {
-                            Ok(v) if f64_in_range(v, min, max) => {
+                        // 解析一次:非法(含小数)→ 红框不写入
+                        let parsed = txt.parse::<f64>().ok().filter(|v| {
+                            f64_in_range(*v, min, max) && (!integer || v.fract() == 0.0)
+                        });
+                        match parsed {
+                            Some(v) => {
                                 invalid.set(false);
                                 set(v);
                             }
-                            _ => invalid.set(true),
+                            None => invalid.set(true),
                         }
                     }
                 />
@@ -154,6 +161,7 @@ fn model_field(
         min as f64,
         max as f64,
         1.0,
+        true,
         move || {
             ctx_g
                 .custom_model
@@ -163,14 +171,14 @@ fn model_field(
         },
         move |v| {
             let v = v as u64;
-            // KV 头数字段:超过注意力头数时不写入、红字提示
+            // KV 头数字段:超过注意力头数时不写入、红字提示(判定复用纯函数谓词,便于单测)
             if is_kv {
                 let attn = ctx_s
                     .custom_model
                     .get_untracked()
                     .map(|m| m.num_attention_heads)
                     .unwrap_or(u64::MAX);
-                if v > attn {
+                if kv_heads_invalid(v, attn) {
                     kv_bad.set(true);
                     return;
                 }
@@ -212,7 +220,7 @@ pub fn ModelEditor() -> impl IntoView {
             <h3>"自定义模型"</h3>
             {model_field(&ctx, kv_bad, "vocab_size", 1, 1_000_000, false, |m| m.vocab_size, |m, v| m.vocab_size = v)}
             {model_field(&ctx, kv_bad, "hidden_size", 64, 131_072, false, |m| m.hidden_size, |m, v| m.hidden_size = v)}
-            {model_field(&ctx, kv_bad, "intermediate_size", 0, 1_000_000, false, |m| m.intermediate_size, |m, v| m.intermediate_size = v)}
+            {model_field(&ctx, kv_bad, "intermediate_size", 1, 1_000_000, false, |m| m.intermediate_size, |m, v| m.intermediate_size = v)}
             {model_field(&ctx, kv_bad, "num_ffi", 1, 8, false, |m| m.num_ffi, |m, v| m.num_ffi = v)}
             {model_field(&ctx, kv_bad, "num_decoder_layers", 1, 1024, false, |m| m.num_decoder_layers, |m, v| m.num_decoder_layers = v)}
             {model_field(&ctx, kv_bad, "num_attention_heads", 1, 1024, false, |m| m.num_attention_heads, |m, v| m.num_attention_heads = v)}
@@ -244,6 +252,7 @@ fn system_field(
         min,
         max,
         step,
+        false,
         move || {
             ctx_g
                 .custom_system
@@ -268,6 +277,7 @@ pub fn SystemEditor() -> impl IntoView {
             {system_field(&ctx, "flops_tflops", 1.0, 1e5, 1.0, |s| s.flops_tflops, |s, v| s.flops_tflops = v)}
             {system_field(&ctx, "mem_size_gb", 1.0, 1e5, 1.0, |s| s.mem_size_gb, |s, v| s.mem_size_gb = v)}
             {system_field(&ctx, "mem_bw_gib", 1.0, 1e5, 1.0, |s| s.mem_bw_gib, |s, v| s.mem_bw_gib = v)}
+            {system_field(&ctx, "onchip_bw_gib", 1.0, 1e6, 1.0, |s| s.onchip_bw_gib, |s, v| s.onchip_bw_gib = v)}
             {system_field(&ctx, "icn_bw_gib", 1.0, 1e5, 1.0, |s| s.icn_bw_gib, |s, v| s.icn_bw_gib = v)}
             {system_field(&ctx, "icn_latency_us", 0.01, 1000.0, 0.01, |s| s.icn_latency_us, |s, v| s.icn_latency_us = v)}
             {system_field(&ctx, "eff_compute", 0.05, 1.0, 0.05, |s| s.eff_compute, |s, v| s.eff_compute = v)}
@@ -288,12 +298,11 @@ mod tests {
 
     #[test]
     fn kv_heads_validation() {
-        let mut m = *models::get("meta-llama/Llama-3.1-8B").unwrap();
-        assert!(!kv_heads_invalid(&m));
-        m.num_key_value_heads = m.num_attention_heads;
-        assert!(!kv_heads_invalid(&m)); // 相等允许
-        m.num_key_value_heads += 1;
-        assert!(kv_heads_invalid(&m));
+        let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+        let (attn, kv) = (m.num_attention_heads, m.num_key_value_heads);
+        assert!(!kv_heads_invalid(kv, attn));
+        assert!(!kv_heads_invalid(attn, attn)); // 相等允许
+        assert!(kv_heads_invalid(attn + 1, attn));
     }
 
     #[test]

@@ -19,6 +19,30 @@ impl Bound {
     }
 }
 
+/// GenZ 的受限类型判定规则(单一真源)。
+///
+/// com_to_mem_ratio = compute/memory;>1 → Compute,否则 Memory;
+/// compute==memory==0 且 comm>0 → Comm;memory==0 时 ratio 记 0。
+///
+/// 单算子走 [`OpCost::finalize`],聚合口径(把同相位同名算子的累计时间喂进来)
+/// 走本函数 —— 两者必须给出同一个答案。
+pub fn derive_bound(compute_s: f64, memory_s: f64, comm_s: f64) -> Bound {
+    if memory_s == 0.0 && compute_s == 0.0 && comm_s > 0.0 {
+        Bound::Comm
+    } else {
+        let ratio = if memory_s > 0.0 {
+            compute_s / memory_s
+        } else {
+            0.0
+        };
+        if ratio > 1.0 {
+            Bound::Compute
+        } else {
+            Bound::Memory
+        }
+    }
+}
+
 pub struct OpCost {
     pub compute_s: f64,
     pub memory_s: f64,
@@ -33,24 +57,7 @@ impl OpCost {
     /// compute==memory==0 且 comm>0 → Comm)
     fn finalize(compute_s: f64, memory_s: f64, comm_s: f64) -> Self {
         let exec_s = compute_s.max(memory_s).max(comm_s);
-
-        // GenZ:com_to_mem_ratio = compute/memory;>1 → Compute,否则 Memory;
-        // memory==0 时 ratio=0 → Collective(Comm)
-        let bound = if memory_s == 0.0 && compute_s == 0.0 && comm_s > 0.0 {
-            Bound::Comm
-        } else {
-            let ratio = if memory_s > 0.0 {
-                compute_s / memory_s
-            } else {
-                0.0
-            };
-            if ratio > 1.0 {
-                Bound::Compute
-            } else {
-                Bound::Memory
-            }
-        };
-
+        let bound = derive_bound(compute_s, memory_s, comm_s);
         OpCost {
             compute_s,
             memory_s,
@@ -103,7 +110,7 @@ fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
 mod tests {
     use super::*;
     use crate::npu::systems;
-    use crate::ops::{Collective, Residency};
+    use crate::ops::{Collective, OpCategory, Residency};
 
     fn h100() -> NpuSpec {
         systems::get("H100_GPU").unwrap()
@@ -116,6 +123,7 @@ mod tests {
             n: 2048,
             k: 4096,
             res: Residency::ALL_OFF,
+            cat: OpCategory::QKVO,
         }
     }
 
@@ -146,6 +154,7 @@ mod tests {
             n: 1,
             k: 4096,
             res: Residency::DECODE,
+            cat: OpCategory::QKVO,
         };
         let c = cost(&op, &h100(), Bits::Bf16, 1);
         assert!((c.compute_s - 5.089145399393327e-8).abs() < 5.089145399393327e-8 * 1e-6);

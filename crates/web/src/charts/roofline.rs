@@ -1,6 +1,8 @@
 //! 经典 Roofline 图的 ECharts option 构造(log-log)。
 //!
-//! - x 轴:算子强度 FLOP/Byte(log)
+//! - x 轴:算子强度 FLOP / **片外** Byte(log)—— 只认经过片外带宽的流量
+//!   (`OpStat::offchip_bytes`)。驻留片上的激活不过片外带宽;若按总流量算,
+//!   片上占比大的算子(prefill Logit/Attend)会浮在斜屋顶上方,看起来像跑赢了带宽。
 //! - y 轴:可达吞吐 FLOP/s(log)
 //! - 屋顶线:y = min(peak_flops, x × BW_eff),按当前系统/精度计算
 //! - 算子散点:prefill/decode 两相分色,气泡大小 ∝ ms(平方根映射)
@@ -17,9 +19,11 @@ const ROOF_POINTS: usize = 200;
 /// x 轴默认范围(decade)
 const X_MIN: f64 = 0.1;
 const X_MAX: f64 = 1e4;
-/// 气泡尺寸范围(像素直径)
-const BUBBLE_MIN: f64 = 8.0;
-const BUBBLE_MAX: f64 = 42.0;
+/// 气泡尺寸范围(像素直径)。
+/// 上限刻意压小:prefill 的 Logit / Attend 算子强度与耗时都很接近,
+/// 气泡太大会糊成一团,看不出是几个点。
+const BUBBLE_MIN: f64 = 6.0;
+const BUBBLE_MAX: f64 = 26.0;
 
 /// 当前精度下的有效峰值 FLOP/s(bf16 峰值 / compute_multiplier × eff_compute)。
 pub fn peak_flops(sys: &NpuSpec, bits: Bits) -> f64 {
@@ -99,13 +103,17 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             .map(|o| {
                 let size = (BUBBLE_MIN + (o.ms / max_ms).sqrt() * (BUBBLE_MAX - BUBBLE_MIN))
                     .clamp(BUBBLE_MIN, BUBBLE_MAX);
+                // 分行用 <br/>,并且 tooltip 必须走不转义的函数 formatter(glue.js nameTip):
+                // 字符串模板 "{b}" 会把 <br/> 转义成字面文本;ECharts 的 tooltip 容器又是
+                // white-space:nowrap,裸 \n 只会被折叠成空格。单位由 fmt 自带,格式串里不要再写。
                 let name = format!(
-                    "{}\n{} · {} ms · MACs {} · {} B\nintensity {:.1} FLOP/B · {}-bound",
+                    "{} · {}<br/>{} · MACs {} · 片外 {} / 总 {}<br/>强度 {:.1} FLOP/B(片外)· {}",
                     o.name,
                     phase_label(phase),
                     crate::fmt::ms(o.ms),
-                    crate::fmt::tps(o.macs as f64),
-                    crate::fmt::gb(o.bytes as f64),
+                    crate::fmt::macs(o.macs as f64),
+                    crate::fmt::bytes_short(o.offchip_bytes),
+                    crate::fmt::bytes_short(o.bytes),
                     o.intensity,
                     o.bound.label(),
                 );
@@ -119,7 +127,13 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         json!({
             "name": phase_label(phase),
             "type": "scatter",
-            "itemStyle": { "color": color, "opacity": 0.62 },
+            // 描边让重叠的气泡仍然可分辨
+            "itemStyle": {
+                "color": color,
+                "opacity": 0.62,
+                "borderColor": "#0b0d12",
+                "borderWidth": 1,
+            },
             "emphasis": { "focus": "series" },
             "data": data,
         })
@@ -147,7 +161,8 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         },
         "tooltip": {
             "trigger": "item",
-            "formatter": "{b}",
+            // 函数 formatter:原样输出 name(含 <br/>),不经字符串模板的 HTML 转义
+            "formatter": "fn:nameTip",
             "confine": true,
         },
         "legend": {
@@ -160,7 +175,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             "logBase": 10,
             "min": lo,
             "max": hi,
-            "name": "算子强度 (FLOP/Byte)",
+            "name": "算子强度 (FLOP / 片外 Byte)",
             "nameLocation": "middle",
             "nameGap": 30,
             "axisLine": { "show": true },
@@ -232,6 +247,12 @@ mod tests {
         assert_eq!(o["series"].as_array().unwrap().len(), 3);
         assert!(o["xAxis"]["min"].as_f64().unwrap() > 0.0);
         assert!(o["yAxis"]["min"].as_f64().unwrap() > 0.0);
+        // 横轴是「片外流量」口径,轴名必须写明,否则读者会拿明细表的总字节去对
+        assert!(
+            o["xAxis"]["name"].as_str().unwrap().contains("片外"),
+            "横轴名应注明按片外流量计: {:?}",
+            o["xAxis"]["name"]
+        );
         // 屋顶线 200 点,y = min(peak, x*bw)
         let sys = systems::get("H100_GPU").unwrap();
         let peak = peak_flops(&sys, Bits::Bf16);
@@ -278,6 +299,80 @@ mod tests {
                 !plotted.iter().any(|n| n == ex),
                 "{ex} should not be plotted"
             );
+        }
+    }
+
+    /// 回归:tooltip 文本曾是「17.4 ms ms」「5.02 GiB B」—— 格式串里的字面单位与
+    /// `fmt::ms` / `fmt::gb` 自带的单位叠加;而且用 `\n` 分行,但 ECharts 的 tooltip
+    /// 容器是 `white-space:nowrap`,`\n` 不换行,整段被拉成 700px 宽的一行。
+    #[test]
+    fn tooltip_has_single_units_and_html_line_breaks() {
+        let o = option(&report(), &systems::get("H100_GPU").unwrap(), Bits::Bf16);
+        let mut checked = 0;
+        for s in &o["series"].as_array().unwrap()[1..3] {
+            for d in s["data"].as_array().unwrap() {
+                let name = d["name"].as_str().unwrap();
+                assert!(name.contains("<br/>"), "应用 <br/> 分行: {name}");
+                assert!(!name.contains('\n'), "不应含裸换行: {name}");
+                for dup in [" ms ms", " µs ms", " GiB B", " MiB B", " KiB B"] {
+                    assert!(!name.contains(dup), "重复单位「{dup}」: {name}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "应至少画出一个算子");
+        // ECharts 的字符串模板("{b}")会对值做 HTML 转义,<br/> 会被原样显示成文本;
+        // 必须经不转义的函数 formatter(glue.js 的 nameTip)原样输出
+        assert_eq!(
+            o["tooltip"]["formatter"], "fn:nameTip",
+            "tooltip 必须走不转义的函数 formatter"
+        );
+    }
+
+    /// 屋顶线是上界:任何算子的可达吞吐都不得超过 min(峰值, 强度 × 片外带宽)。
+    ///
+    /// 回归:横轴曾按**总流量**算强度,驻留片上的激活被计入分母,
+    /// prefill Logit/Attend 的点浮在斜屋顶上方 2.28×,看起来像「跑赢」了带宽。
+    #[test]
+    fn every_plotted_point_lies_on_or_below_the_roof() {
+        // (model, system, bits, tp, batch)
+        let configs: &[(&str, &str, Bits, u32, u64)] = &[
+            ("meta-llama/Llama-3.1-8B", "H100_GPU", Bits::Bf16, 1, 8),
+            ("meta-llama/Llama-3.1-8B", "H100_GPU", Bits::Bf16, 8, 1),
+            ("Qwen/Qwen2.5-7B", "A100_80GB_GPU", Bits::Int4, 4, 32),
+            ("meta-llama/Llama-3.1-70B", "Ascend910C", Bits::Bf16, 8, 1),
+        ];
+        for (model, system, bits, tp, batch) in configs {
+            let r = analyze(
+                models::get(model).unwrap(),
+                &systems::get(system).unwrap(),
+                &Analysis {
+                    batch_size: *batch,
+                    input_tokens: 4096,
+                    output_tokens: 512,
+                    tp: *tp,
+                    bits: *bits,
+                },
+            )
+            .unwrap();
+            let sys = systems::get(system).unwrap();
+            let peak = peak_flops(&sys, *bits);
+            let bw = bw_eff(&sys);
+            for o in r
+                .per_op
+                .iter()
+                .filter(|o| o.intensity > 0.0 && o.attained_flops > 0.0)
+            {
+                let roof = peak.min(o.intensity * bw);
+                assert!(
+                    o.attained_flops <= roof * (1.0 + 1e-9),
+                    "{model}/{system} {:?} {}: attained {:.3e} > roof {:.3e}",
+                    o.phase,
+                    o.name,
+                    o.attained_flops,
+                    roof
+                );
+            }
         }
     }
 }

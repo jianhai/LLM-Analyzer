@@ -14,6 +14,8 @@
 //!     与单卡容量比较);Rust `Report::weight_bytes` / `kv_bytes` 同为每卡口径,
 //!     故 `rust_bytes == genz_mb * 2^20`。
 //!   - KV 窗口 = input + output token(两侧一致,已用 8B/H100/2048+256 验证 288 MiB)。
+//!   - 精度覆盖 bf16 / fp8 / int8 / int4 / fp32:sub-byte 档位(int4)的每元素
+//!     字节数是 0.5,必须用有理数换算 —— bf16/fp8 的金标准测不出这类截断。
 
 #![cfg(test)]
 
@@ -35,6 +37,8 @@ fn bits_from_str(s: &str) -> Bits {
         "fp32" => Bits::Fp32,
         "int8" => Bits::Int8,
         "int4" => Bits::Int4,
+        "fp4" => Bits::Fp4,
+        "int2" => Bits::Int2,
         _ => panic!("未知 bits: {s}"),
     }
 }

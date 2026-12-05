@@ -36,17 +36,43 @@ pub fn compute_multiplier(b: Bits) -> f64 {
     }
 }
 
-/// 字节/元素
-pub fn mem_multiplier(b: Bits) -> f64 {
+/// 每元素字节数(有理数 分子/分母)。
+///
+/// 与 GenZ `GenZ/npu.py` 的 `mem_multiplier` 逐值一致:
+/// fp32=4/1, bf16=2/1, fp8=1/1, int8=1/1, int4=1/2, fp4=1/2, int2=1/4。
+///
+/// 用有理数而不是 f64 的原因:sub-byte 精度(int4/fp4/int2)的每元素字节数小于 1,
+/// 若直接 `mem_multiplier(bits) as u64` 会截断成 0 —— 整张算子表的访存量归零,
+/// 显存报告与「访存受限」判定全部失真。有理数表是内存口径的唯一真源,
+/// [`mem_multiplier`] 由它派生。
+pub fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
     match b {
-        Bits::Fp32 => 4.0,
-        Bits::Bf16 => 2.0,
-        Bits::Fp8 => 1.0,
-        Bits::Int8 => 1.0,
-        Bits::Int4 => 0.5,
-        Bits::Fp4 => 0.5,
-        Bits::Int2 => 0.25,
+        Bits::Fp32 => (4, 1),
+        Bits::Bf16 => (2, 1),
+        Bits::Fp8 => (1, 1),
+        Bits::Int8 => (1, 1),
+        Bits::Int4 => (1, 2),
+        Bits::Fp4 => (1, 2),
+        Bits::Int2 => (1, 4),
     }
+}
+
+/// 元素数 → 字节数(四舍五入到整字节)。
+///
+/// 整数乘数精度(fp32/bf16/fp8/int8)的结果与整数乘法逐位相同,parity 金标准不受影响;
+/// sub-byte 精度与 GenZ 的浮点字节数相对误差 < 1 B(可忽略)。
+/// 元素数过大导致字节数超出 u64 时饱和到 u64::MAX(而不是回绕)。
+pub fn mem_bytes(elems: u64, b: Bits) -> u64 {
+    let (num, den) = mem_bytes_ratio(b);
+    let scaled = (elems as u128) * (num as u128);
+    let den = den as u128;
+    u64::try_from((scaled + den / 2) / den).unwrap_or(u64::MAX)
+}
+
+/// 字节/元素(浮点,与 GenZ mem_multiplier 一致;由有理数表派生,避免两处真源)
+pub fn mem_multiplier(b: Bits) -> f64 {
+    let (num, den) = mem_bytes_ratio(b);
+    num as f64 / den as f64
 }
 
 pub const TERA: f64 = 1e12; // FLOP/s 的 SI 前缀
@@ -81,6 +107,53 @@ mod tests {
         assert_eq!(mem_multiplier(Bits::Fp8), 1.0);
         assert_eq!(mem_multiplier(Bits::Int4), 0.5);
         assert_eq!(mem_multiplier(Bits::Fp32), 4.0);
+        assert_eq!(mem_multiplier(Bits::Fp4), 0.5);
+        assert_eq!(mem_multiplier(Bits::Int2), 0.25);
+    }
+
+    /// sub-byte 精度的每元素字节数 < 1,截断成 u64 会归零(见 mem_bytes_ratio 文档)。
+    #[test]
+    fn sub_byte_ratios_are_not_truncated() {
+        assert_eq!(mem_bytes_ratio(Bits::Int4), (1, 2));
+        assert_eq!(mem_bytes_ratio(Bits::Fp4), (1, 2));
+        assert_eq!(mem_bytes_ratio(Bits::Int2), (1, 4));
+        // 曾经的真 bug:0.5 as u64 == 0
+        assert_eq!(mem_multiplier(Bits::Int4) as u64, 0);
+        assert_ne!(mem_bytes(1024, Bits::Int4), 0);
+    }
+
+    #[test]
+    fn mem_bytes_matches_genz_multiplier() {
+        // 整数乘数:与整数乘法逐位相同(parity 金标准不受影响)
+        for (b, per) in [
+            (Bits::Fp32, 4u64),
+            (Bits::Bf16, 2),
+            (Bits::Fp8, 1),
+            (Bits::Int8, 1),
+        ] {
+            for elems in [0u64, 1, 2, 7, 4096, 8_029_995_008] {
+                assert_eq!(mem_bytes(elems, b), elems * per, "{b:?} elems={elems}");
+            }
+        }
+        // sub-byte:四舍五入到整字节
+        assert_eq!(mem_bytes(1024, Bits::Int4), 512);
+        assert_eq!(mem_bytes(1024, Bits::Int2), 256);
+        // 0.5 B → 1 B(0.25 B → 0 B)
+        assert_eq!(mem_bytes(1, Bits::Int4), 1);
+        assert_eq!(mem_bytes(1, Bits::Int2), 0);
+        // 3 个 int4 元素 = 1.5 B → 2 B
+        assert_eq!(mem_bytes(3, Bits::Int4), 2);
+        // 整数乘数下与 mem_multiplier 完全一致
+        let elems = 8_029_995_008u64;
+        for b in [Bits::Fp32, Bits::Bf16, Bits::Fp8, Bits::Int8] {
+            assert_eq!(mem_bytes(elems, b) as f64, elems as f64 * mem_multiplier(b));
+        }
+    }
+
+    #[test]
+    fn mem_bytes_saturates_instead_of_wrapping() {
+        assert_eq!(mem_bytes(u64::MAX, Bits::Fp32), u64::MAX);
+        assert_eq!(mem_bytes(u64::MAX, Bits::Bf16), u64::MAX);
     }
 
     #[test]

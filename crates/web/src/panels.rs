@@ -4,6 +4,7 @@ use analyzer::{Bits, NpuSpec};
 use leptos::prelude::*;
 
 use crate::editors::{on_model_change, on_system_change, CUSTOM_LABEL, CUSTOM_SENTINEL};
+use crate::fmt;
 use crate::state::AppCtx;
 
 /// 顶栏:模型 / 系统 / 精度 / TP 选择器(横排)。
@@ -14,7 +15,7 @@ pub fn TopBar() -> impl IntoView {
     let ctx_s = ctx.clone();
     view! {
         <div class="topbar">
-            <label class="field">
+            <label class="field field--wide">
                 <span>"模型"</span>
                 <SelectSignal
                     value=ctx.model_key
@@ -22,7 +23,7 @@ pub fn TopBar() -> impl IntoView {
                     on_change=move |v| on_model_change(&ctx_m, v)
                 />
             </label>
-            <label class="field">
+            <label class="field field--wide">
                 <span>"系统"</span>
                 <SelectSignal
                     value=ctx.system_key
@@ -33,7 +34,7 @@ pub fn TopBar() -> impl IntoView {
                     on_change=move |v| on_system_change(&ctx_s, v)
                 />
             </label>
-            <label class="field">
+            <label class="field field--narrow">
                 <span>"精度"</span>
                 <select
                     prop:value=move || bits_label(ctx.bits.get()).to_string()
@@ -48,7 +49,7 @@ pub fn TopBar() -> impl IntoView {
                     }).collect_view()}
                 </select>
             </label>
-            <label class="field">
+            <label class="field field--narrow">
                 <span>"TP"</span>
                 <select
                     prop:value=move || ctx.tp.get().to_string()
@@ -68,10 +69,18 @@ pub fn TopBar() -> impl IntoView {
 }
 
 /// 精度选项(Bits ↔ 标签)。
+///
+/// 覆盖 analyzer 支持的全部 7 档;按「常用在前」排序。
+/// sub-byte 档位(int4/fp4/int2)的每元素字节数小于 1,analyzer 用有理数换算,
+/// 不再像早期版本那样被截断成 0 字节。
 const BITS_OPTIONS: &[(Bits, &str)] = &[
     (Bits::Bf16, "bf16"),
     (Bits::Fp8, "fp8"),
+    (Bits::Int8, "int8"),
     (Bits::Int4, "int4"),
+    (Bits::Fp32, "fp32"),
+    (Bits::Fp4, "fp4"),
+    (Bits::Int2, "int2"),
 ];
 
 fn bits_label(b: Bits) -> &'static str {
@@ -119,12 +128,13 @@ fn SelectSignal(
     }
 }
 
-/// 左栏:batch / in_len / out_len(数字输入 + range 滑块双向绑定)。
+/// 左栏:batch / in_len / out_len(数字输入 + range 滑块双向绑定)+ 模型概要。
 #[component]
-pub fn SideBar() -> impl IntoView {
+pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
     view! {
         <div class="sidebar">
+            <h3 class="sidebar-title">"规模参数"</h3>
             <NumField
                 label="Batch"
                 value=ctx.batch
@@ -140,6 +150,38 @@ pub fn SideBar() -> impl IntoView {
                 value=ctx.out_len
                 min=64 max=4096 step=64
             />
+            <ModelSummary report=report/>
+        </div>
+    }
+}
+
+/// 模型概要:参数量 / KV 每 token / 每卡权重 —— 这几个数在别处看不到,
+/// 但它们决定了权重能否装进显存、KV 每 token 占多少。
+#[component]
+fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
+    let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+    view! {
+        <div class="summary-block">
+            <h3 class="sidebar-title">"模型概要"</h3>
+            {move || {
+                let m = ctx.model();
+                let bits = ctx.bits.get();
+                let weight = report.get().ok().map(|r| fmt::gb(r.weight_bytes as f64));
+                view! {
+                    <dl class="summary-list">
+                        <dt>"参数量"</dt>
+                        <dd>{fmt::params(m.total_params() as f64)}</dd>
+                        <dt>"KV / token"</dt>
+                        <dd>{fmt::bytes(m.kv_bytes_per_token(bits))}</dd>
+                        {weight.map(|w| view! {
+                            <>
+                                <dt>"每卡权重"</dt>
+                                <dd>{w}</dd>
+                            </>
+                        })}
+                    </dl>
+                }
+            }}
         </div>
     }
 }

@@ -1,7 +1,7 @@
-use crate::ops::{AttnKind, Collective, Op, Residency};
-use crate::units::{mem_multiplier, Bits};
+use crate::ops::{AttnKind, Collective, Op, OpCategory, Residency};
+use crate::units::{mem_bytes_ratio, Bits};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelConfig {
     pub name: &'static str,
     pub vocab_size: u64,
@@ -137,27 +137,62 @@ pub mod models {
 
 impl ModelConfig {
     pub fn total_params(&self) -> u64 {
-        self.vocab_size * self.hidden_size
-            + self.num_decoder_layers
-                * ((self.num_attention_heads + 2 * self.num_key_value_heads)
-                    * self.head_dim
-                    * self.hidden_size
-                    + self.hidden_size * self.num_attention_heads * self.head_dim
-                    + self.num_ffi * self.intermediate_size * self.hidden_size
-                    + self.hidden_size * self.intermediate_size)
-            + self.vocab_size * self.hidden_size
+        // 全部 saturating:裸乘在 release 下会静默回绕,产出「看似合理」的错误参数量。
+        let attn = self
+            .num_attention_heads
+            .saturating_add(self.num_key_value_heads.saturating_mul(2))
+            .saturating_mul(self.head_dim)
+            .saturating_mul(self.hidden_size);
+        let out_proj = self
+            .hidden_size
+            .saturating_mul(self.num_attention_heads)
+            .saturating_mul(self.head_dim);
+        let mlp_in = self
+            .num_ffi
+            .saturating_mul(self.intermediate_size)
+            .saturating_mul(self.hidden_size);
+        let mlp_out = self.hidden_size.saturating_mul(self.intermediate_size);
+        let embed = self.vocab_size.saturating_mul(self.hidden_size);
+        embed
+            .saturating_add(
+                self.num_decoder_layers.saturating_mul(
+                    attn.saturating_add(out_proj)
+                        .saturating_add(mlp_in)
+                        .saturating_add(mlp_out),
+                ),
+            )
+            .saturating_add(embed)
     }
 
+    /// 单序列、单 token 的 KV cache 元素数(K + V,全部层,**未按 TP 分片**)。
+    ///
+    /// 这是 KV 口径的唯一真源:`analyze` 的闭式公式与 UI 的「每序列 KV」都取自这里,
+    /// 避免两处各写一遍公式后漂移。
+    pub fn kv_elems_per_token(&self) -> u64 {
+        2u64.saturating_mul(self.num_decoder_layers)
+            .saturating_mul(self.num_key_value_heads)
+            .saturating_mul(self.head_dim)
+    }
+
+    /// 每 token 的 KV cache 字节数(未按 TP 分片)。
+    ///
+    /// sub-byte 精度下每元素字节数小于 1,用有理数换算而非浮点截断。
     pub fn kv_bytes_per_token(&self, bits: Bits) -> f64 {
-        (2 * self.num_decoder_layers * self.num_key_value_heads * self.head_dim) as f64
-            * mem_multiplier(bits)
+        let (num, den) = mem_bytes_ratio(bits);
+        self.kv_elems_per_token() as f64 * num as f64 / den as f64
     }
 }
 
 /// prefill 算子序列(GenZ attention/ffn/embedding.py,TP=tp、sp=1)。
 /// 顺序:emb GEMM, [emb AR], ×L{QKV, Logit, Attend, OutProj, [AR], up+gate, down, [AR]},
 /// head GEMM, [head AG]
+///
+/// # Panics
+///
+/// `tp` 为 0 时 panic(分片要按 tp 取整除)。[`analyze`](crate::analyze) 会先校验 tp,
+/// 直接调用本函数的库使用者需自行保证 `tp >= 1`。
 pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
+    assert!(tp >= 1, "tp must be >= 1, got {tp}");
     debug_assert!(
         m.num_key_value_heads >= 1 && m.intermediate_size >= 1,
         "num_key_value_heads and intermediate_size must be >= 1"
@@ -180,22 +215,24 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         n: s,
         k: v,
         res: Residency::ALL_OFF,
+        cat: OpCategory::Embedding,
     });
     if tp > 1 {
         ops.push(Op::Sync {
             name: "Emb AR",
             coll: Collective::AllReduce,
-            elems: s * d,
+            elems: s.saturating_mul(d),
             nodes: tp as u32,
         });
     }
     for _ in 0..m.num_decoder_layers {
         ops.push(Op::Gemm {
             name: "QKV",
-            m: (h + 2 * hkv) * dq,
+            m: h.saturating_add(hkv.saturating_mul(2)).saturating_mul(dq),
             n: s,
             k: d,
             res: Residency::ALL_OFF,
+            cat: OpCategory::QKVO,
         });
         ops.push(Op::Attn {
             name: "Logit",
@@ -221,23 +258,25 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
             name: "OutProj",
             m: d,
             n: s,
-            k: h * dq,
+            k: h.saturating_mul(dq),
             res: Residency::ALL_OFF,
+            cat: OpCategory::QKVO,
         });
         if tp > 1 {
             ops.push(Op::Sync {
                 name: "MHA AR",
                 coll: Collective::AllReduce,
-                elems: s * d,
+                elems: s.saturating_mul(d),
                 nodes: tp as u32,
             });
         }
         ops.push(Op::Gemm {
             name: "up+gate",
-            m: df * fi,
+            m: df.saturating_mul(fi),
             n: s,
             k: d,
             res: Residency::ALL_OFF,
+            cat: OpCategory::FFN,
         });
         ops.push(Op::Gemm {
             name: "down",
@@ -245,12 +284,13 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
             n: s,
             k: df,
             res: Residency::ALL_OFF,
+            cat: OpCategory::FFN,
         });
         if tp > 1 {
             ops.push(Op::Sync {
                 name: "FFN AR",
                 coll: Collective::AllReduce,
-                elems: s * d,
+                elems: s.saturating_mul(d),
                 nodes: tp as u32,
             });
         }
@@ -261,12 +301,13 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         n: s,
         k: d,
         res: Residency::ALL_OFF,
+        cat: OpCategory::Embedding,
     });
     if tp > 1 {
         ops.push(Op::Sync {
             name: "Head AG",
             coll: Collective::AllGather,
-            elems: s * m.vocab_size,
+            elems: s.saturating_mul(m.vocab_size),
             nodes: tp as u32,
         });
     }
@@ -275,7 +316,13 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
 
 /// decode 算子序列(每 token)。顺序:×L{QKV, Logit Pre(n=in), Logit Suf(n=out),
 /// Attend Pre, Attend Suf, OutProj, [AR], up+gate, down, [AR]}, head GEMM, [head AG]
+///
+/// # Panics
+///
+/// `tp` 为 0 时 panic(分片要按 tp 取整除)。[`analyze`](crate::analyze) 会先校验 tp,
+/// 直接调用本函数的库使用者需自行保证 `tp >= 1`。
 pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> Vec<Op> {
+    assert!(tp >= 1, "tp must be >= 1, got {tp}");
     debug_assert!(
         m.num_key_value_heads >= 1 && m.intermediate_size >= 1,
         "num_key_value_heads and intermediate_size must be >= 1"
@@ -307,10 +354,11 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
     for _ in 0..m.num_decoder_layers {
         ops.push(Op::Gemm {
             name: "QKV",
-            m: (h + 2 * hkv) * dq,
+            m: h.saturating_add(hkv.saturating_mul(2)).saturating_mul(dq),
             n: 1,
             k: d,
             res: Residency::DECODE,
+            cat: OpCategory::QKVO,
         });
         ops.push(attn(
             "Logit Pre",
@@ -340,8 +388,9 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
             name: "OutProj",
             m: d,
             n: 1,
-            k: h * dq,
+            k: h.saturating_mul(dq),
             res: Residency::DECODE,
+            cat: OpCategory::QKVO,
         });
         if tp > 1 {
             ops.push(Op::Sync {
@@ -353,10 +402,11 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
         }
         ops.push(Op::Gemm {
             name: "up+gate",
-            m: df * fi,
+            m: df.saturating_mul(fi),
             n: 1,
             k: d,
             res: Residency::DECODE,
+            cat: OpCategory::FFN,
         });
         ops.push(Op::Gemm {
             name: "down",
@@ -364,6 +414,7 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
             n: 1,
             k: df,
             res: Residency::DECODE,
+            cat: OpCategory::FFN,
         });
         if tp > 1 {
             ops.push(Op::Sync {
@@ -380,6 +431,7 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
         n: 1,
         k: d,
         res: Residency::DECODE,
+        cat: OpCategory::Embedding,
     });
     if tp > 1 {
         ops.push(Op::Sync {
@@ -568,6 +620,48 @@ mod tests {
         assert_eq!(sum, m.total_params());
     }
 
+    /// KV 元素数公式是闭式值与逐算子聚合的共同真源,两者必须一致。
+    #[test]
+    fn kv_elems_per_token_matches_operator_sum() {
+        let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+        let (input, output) = (2048u64, 256u64);
+        // 逐算子聚合:decode 的 Attn 算子各贡献 K 与 V
+        let per_op: u64 = decode_ops(m, input, output, 1)
+            .iter()
+            .map(|op| op.kv_elems(1))
+            .sum();
+        // 闭式:每 token 元素数 × 上下文长度
+        let closed = m.kv_elems_per_token() * (input + output);
+        assert_eq!(per_op, closed);
+        // 与 README 表格一致:8B 在 bf16 下 128 KiB/token
+        assert_eq!(m.kv_bytes_per_token(Bits::Bf16), 131_072.0);
+    }
+
+    /// 参数量与形状计算全程 saturating:裸乘在 release 下会静默回绕。
+    #[test]
+    fn absurd_model_does_not_wrap_around() {
+        let mut m = *models::get("meta-llama/Llama-3.1-8B").unwrap();
+        m.num_attention_heads = u64::MAX;
+        m.num_key_value_heads = u64::MAX;
+        m.head_dim = u64::MAX;
+        m.hidden_size = u64::MAX;
+        m.intermediate_size = u64::MAX;
+        m.vocab_size = u64::MAX;
+        // 层数保持小:算子图按层展开,层数失控会吃光内存
+        // (层数上限由 analyze::validate 把关)
+        m.num_decoder_layers = 4;
+        // 饱和到 u64::MAX,而不是回绕成一个小数
+        assert_eq!(m.total_params(), u64::MAX);
+        assert_eq!(m.kv_elems_per_token(), u64::MAX);
+        // 算子图仍能构造出来(形状同样饱和)
+        let ops = prefill_ops(&m, 8, 1);
+        assert!(!ops.is_empty());
+        let Op::Gemm { m: qkv_m, .. } = ops.iter().find(|o| o.name() == "QKV").unwrap() else {
+            panic!("expected QKV")
+        };
+        assert_eq!(*qkv_m, u64::MAX);
+    }
+
     #[test]
     fn kv_sum_formula() {
         let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
@@ -576,5 +670,22 @@ mod tests {
             .map(|op| op.kv_elems(1))
             .sum();
         assert_eq!(sum, 2 * 32 * 8 * 128 * (2048 + 256));
+    }
+
+    /// `tp = 0` 是前置条件违例:公开函数要给出点名的 panic 信息并写进文档,
+    /// 而不是从 div_ceil 里冒出一句「divisor of zero」。
+    /// (`analyze` 自己会先校验 tp,所以 App 不受影响;这是给库使用者的。)
+    #[test]
+    #[should_panic(expected = "tp must be >= 1")]
+    fn prefill_ops_rejects_zero_tp() {
+        let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+        let _ = prefill_ops(m, 8, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "tp must be >= 1")]
+    fn decode_ops_rejects_zero_tp() {
+        let m = models::get("meta-llama/Llama-3.1-8B").unwrap();
+        let _ = decode_ops(m, 8, 8, 0);
     }
 }

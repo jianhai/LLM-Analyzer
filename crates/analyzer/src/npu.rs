@@ -1,4 +1,4 @@
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpuSpec {
     pub name: &'static str,
     pub flops_tflops: f64,
@@ -57,6 +57,8 @@ pub mod systems {
             mem_bw_gib,
             icn_bw_gib,
             icn_latency_us,
+            // GenZ 的 NPU 构造默认 onchip_mem_bw=18000,且 get_inference_system
+            // 从不按芯片覆盖它 —— 所有加速器共用同一个片上带宽假设。
             onchip_bw_gib: 18000.0,
             eff_compute: 1.0,
             eff_mem: 1.0,
