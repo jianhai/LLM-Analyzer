@@ -46,6 +46,17 @@ jobs:
       - name: Install trunk
         run: cargo install trunk --locked
 
-      - name: Trunk build
-        run: trunk build
+      # 用 release 构建:这才是真正发布的产物(release 约 400 KB,
+      # debug 约 8 MB —— 两者走的是不同的优化/裁剪路径,只测 debug 会漏掉
+      # wasm-opt 阶段的问题)
+      - name: Trunk build (release)
+        run: trunk build --release
         working-directory: crates/web
+
+      - name: Check bundle size
+        run: |
+          wasm=$(ls crates/web/dist/*.wasm)
+          size=$(stat -c%s "$wasm")
+          echo "wasm: $size bytes"
+          # release 产物应在 1 MB 以内;超过说明 release 配置或依赖出问题了
+          test "$size" -lt 1048576 || (echo "wasm 体积异常: $size" && exit 1)
