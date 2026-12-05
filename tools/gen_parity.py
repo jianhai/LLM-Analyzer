@@ -33,6 +33,11 @@ FIXDIR = REPO / "crates" / "analyzer" / "tests" / "fixtures"
 
 # 配置矩阵:模型名必须是 GenZ MODEL_DICT 里的确切名字。
 # (model, system, bits, tp, batch, input, output)
+#
+# bits 一律写 Rust 侧的名字(RUST_BITS 会翻译成 GenZ 侧的名字再调用),
+# 这样 fixture 与 crates/analyzer/tests/parity.rs 的 bits_from_str 口径一致。
+# int4 / int8 / fp32 这几行是刻意加的:sub-byte 精度下每元素字节数 < 1,
+# 早期实现把它截断成 0 字节,bf16/fp8 的金标准**测不出来**。
 MATRIX = [
     ("meta-llama/llama-3.1-8b", "A100_80GB_GPU", "bf16", 1, 1, 2048, 256),
     ("meta-llama/llama-3.1-8b", "A100_80GB_GPU", "bf16", 2, 1, 2048, 256),
@@ -43,19 +48,39 @@ MATRIX = [
     ("meta-llama/llama-3.1-8b", "H100_GPU", "bf16", 4, 1, 2048, 256),
     ("meta-llama/llama-3.1-8b", "H100_GPU", "bf16", 8, 1, 2048, 256),
     ("meta-llama/llama-3.1-8b", "H100_GPU", "fp8", 1, 1, 2048, 256),
+    ("meta-llama/llama-3.1-8b", "H100_GPU", "int8", 1, 1, 2048, 256),
+    ("meta-llama/llama-3.1-8b", "H100_GPU", "int4", 1, 1, 2048, 256),
+    ("meta-llama/llama-3.1-8b", "H100_GPU", "int4", 8, 1, 2048, 256),
+    ("meta-llama/llama-3.1-8b", "A100_80GB_GPU", "fp32", 1, 1, 2048, 256),
     ("meta-llama/llama-3.1-8b", "H100_GPU", "bf16", 1, 8, 4096, 512),
     ("meta-llama/llama-3.1-8b", "GH200_GPU", "bf16", 8, 1, 8192, 1024),
     ("meta-llama/llama-3.1-70b", "H100_GPU", "bf16", 8, 1, 2048, 256),
     ("meta-llama/llama-3.1-70b", "H100_GPU", "bf16", 8, 1, 8192, 1024),
     ("meta-llama/llama-3.1-70b", "GH200_GPU", "bf16", 8, 1, 4096, 512),
+    ("meta-llama/llama-3.1-70b", "H100_GPU", "int4", 8, 1, 2048, 256),
     ("mistralai/mistral-7b", "MI300X", "bf16", 1, 1, 2048, 256),
     ("mistralai/mistral-7b", "MI300X", "bf16", 8, 1, 4096, 512),
     ("qwen/qwen2.5-7b", "H100_GPU", "bf16", 1, 1, 2048, 256),
     ("qwen/qwen2.5-7b", "A100_80GB_GPU", "bf16", 4, 1, 4096, 512),
+    ("qwen/qwen2.5-7b", "H100_GPU", "int4", 4, 1, 4096, 512),
+    # TP 不整除 KV 头数(Hkv=4 配 TP 8):每卡留 ⌈4/8⌉=1 个头,是均分值的 2 倍。
+    # 其余各行的 TP 都整除 Hkv,这一行专门钉住 ceil 分片的每卡显存口径。
+    ("qwen/qwen2.5-7b", "H100_GPU", "bf16", 8, 1, 2048, 256),
     ("meta-llama/llama-3.2-1b", "TPUv5e", "bf16", 1, 1, 2048, 256),
     ("meta-llama/llama-3.2-1b", "TPUv5e", "bf16", 4, 1, 4096, 512),
     ("meta-llama/llama-3.2-3b", "H100_GPU", "bf16", 1, 1, 2048, 256),
 ]
+
+# Rust 侧精度名 → GenZ 侧精度名(GenZ/npu.py 的 multiplier 表用的就是这套名字)
+RUST_BITS_TO_GENZ = {
+    "bf16": "bf16",
+    "fp8": "fp8",
+    "int8": "int8",
+    "int4": "int4",
+    "fp4": "fp4",
+    "int2": "int2",
+    "fp32": "f32",  # GenZ 叫 f32
+}
 
 def collect(python: str):
     """在给定解释器(装好 GenZ 的 venv)里跑采集脚本,返回 cases 列表。"""
@@ -63,11 +88,12 @@ def collect(python: str):
         "import json, sys\n"
         "from GenZ import prefill_modeling, decode_modeling\n"
         "matrix = json.loads(sys.argv[1])\n"
+        "bits_map = json.loads(sys.argv[2])\n"
         "out = []\n"
         "for model, system, bits, tp, batch, inp, outp in matrix:\n"
         "    kw = dict(model=model, batch_size=batch,\n"
         "        input_tokens=inp, system_name=system, system_eff=1,\n"
-        "        bits=bits, tensor_parallel=tp)\n"
+        "        bits=bits_map[bits], tensor_parallel=tp)\n"
         "    ttft = prefill_modeling(**kw)['Latency']\n"
         "    dec = decode_modeling(output_tokens=outp, Bb=1, **kw)\n"
         "    tpot = dec['Latency']\n"
@@ -81,11 +107,30 @@ def collect(python: str):
         "        'kv_mb': float(summ['KV Cache (MB)'])})\n"
         "print(json.dumps(out))\n"
     )
-    res = subprocess.run(
-        [python, "-c", script, json.dumps(MATRIX)],
-        capture_output=True, text=True, check=True,
-    )
-    return json.loads(res.stdout)
+    try:
+        res = subprocess.run(
+            [python, "-c", script, json.dumps(MATRIX), json.dumps(RUST_BITS_TO_GENZ)],
+            capture_output=True, text=True,
+        )
+    except OSError as e:
+        # GENZ_PYTHON 指向的解释器不存在 / 不可执行
+        raise SystemExit(
+            f"无法启动解释器 {python!r}:{e}\n"
+            "请确认 GENZ_PYTHON 指向装好 GenZ 的 venv 里的 python。"
+        )
+    if res.returncode != 0:
+        # 不用 check=True:它抛的 CalledProcessError 不带 stderr,排错时看不到 GenZ 到底报了什么。
+        # 采集失败时不落盘任何 fixture(写入发生在 main() 的 collect 之后)。
+        raise SystemExit(
+            f"GenZ 采集失败(exit {res.returncode},python = {python})\n"
+            f"--- stderr(末 4000 字符)---\n{res.stderr[-4000:]}"
+        )
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError as e:
+        raise SystemExit(
+            f"GenZ 的输出不是合法 JSON({e})。stdout 末 2000 字符:\n{res.stdout[-2000:]}"
+        )
 
 
 RUST_MODEL = {
@@ -152,6 +197,24 @@ def main():
     )
     emit_rust(cases, FIXDIR / "parity_data.rs")
     print(f"wrote {len(cases)} cases -> {FIXDIR}/parity.json, parity_data.rs")
+    print_summary(cases)
+
+
+def print_summary(cases):
+    """打印 README 可直接粘贴的摘要(案例数 + 各精度档覆盖)。"""
+    by_bits = {}
+    for c in cases:
+        by_bits[c["bits"]] = by_bits.get(c["bits"], 0) + 1
+    print()
+    print("--- README 摘要 ---")
+    print(f"案例数: {len(cases)}")
+    print("精度覆盖: " + ", ".join(f"{k}×{v}" for k, v in sorted(by_bits.items())))
+    print("两份 README 里的案例数、精度覆盖段落与 parity 输出块都要同步 —— "
+          "推荐直接跑 tools/refresh_parity.py,它会自动改写;手动改的话,"
+          "parity 输出块换成下面命令的实测值:")
+    print()
+    print("    cargo test -p analyzer --test parity -- --nocapture")
+    print()
 
 
 if __name__ == "__main__":

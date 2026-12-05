@@ -25,6 +25,14 @@ with zero servers involved.*
 
 ---
 
+## Contents
+
+- [Why](#why) · [Features](#features) · [Architecture](#architecture)
+- [How it works](#how-it-works) · [Accuracy](#accuracy--genz-parity)
+- [Built-in catalog](#built-in-catalog) · [Precision](#precision) · [Presets](#presets)
+- [Modeling assumptions](#modeling-assumptions) · [Getting started](#getting-started)
+- [Limitations](#honest-limitations) · [FAQ](#faq) · [Roadmap](#roadmap) · [Contributing](#contributing)
+
 ## Why
 
 Answering "how fast would Llama-3.1-70B serve on 8× Ascend 910C?" should not require
@@ -35,38 +43,154 @@ This project ports that modeling core to **pure Rust** and ships it as a static 
 every parameter is a signal, every change recomputes the whole model in microseconds,
 and nothing ever leaves your browser.
 
+Two crates, no framework between them and the math:
+
+- `crates/analyzer` — the modeling core. **Zero dependencies.** Pure functions over
+  `ModelConfig` × `NpuSpec` × `Analysis` → `Report`. Runs and tests on the host.
+- `crates/web` — a Leptos 0.8 CSR app that renders it. Ships as **≈400 KB** of WASM.
+
 ## Features
 
 - **Headline metrics** — TTFT, TPOT (per-token decode latency), decode throughput,
   memory per card (weights / KV split, OOM detection against capacity).
-- **Roofline chart** (log-log) — operator intensity vs. attained throughput; every
-  operator plotted as a bubble sized by its latency, colored by prefill/decode phase,
-  against a roof computed live from the selected chip and precision.
+- **Roofline chart** (log-log) — operator intensity (FLOP per **off-chip** byte) vs.
+  attained throughput; every operator plotted as a bubble sized by its latency, colored
+  by prefill/decode phase, against a roof computed live from the selected chip and
+  precision. On-chip traffic is excluded from the intensity, so no bubble floats above
+  the off-chip roof.
 - **Per-operator breakdown** — dual-panel stacked bars with independent scales
   (prefill and decode differ by orders of magnitude), plus a collapsible table of
   MACs / bytes / latency / bound-type per operator.
 - **KV growth curve** — per-card demand (weights + KV) across context lengths, with
   the capacity line and an over-capacity region marked in red.
 - **Full what-if editing** — any model architecture, any hardware spec, any
-  precision (fp32 → int2), TP 1–8. Built-in tables never get polluted by your edits.
+  precision (fp32 → int2), TP 1 / 2 / 4 / 8. Built-in tables never get polluted by
+  your edits.
+- **One-click presets** — eight realistic deployment shapes (70B on 8×H100, 405B on
+  8×B100, int4 quantization, 32K long context, batch 64, …) in a single click.
+- **Copy a summary** — one button turns the current configuration and its metrics into
+  plain text you can paste into an issue or a chat window.
 - **Instant everything** — no buttons, no requests, no loading states; the model
   rebuilds on each keystroke in microseconds.
+
+## Architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ crates/analyzer — zero-dependency modeling core (pure Rust)          │
+│                                                                      │
+│   model.rs      operator graph: ModelConfig → prefill_ops/decode_ops │
+│   roofline.rs   per-operator cost  T = max(C/(FLOPS·eff), M/(BW·eff))│
+│   comm.rs       ring AllReduce / AllGather                          │
+│   analyze.rs    aggregation → Report (TTFT/TPOT/throughput/memory)    │
+│   units.rs      unit system + precision multipliers (single source)  │
+└────────────────────────────────┬─────────────────────────────────────┘
+                                 │  crates/web — Leptos 0.8 CSR
+┌────────────────────────────────┴─────────────────────────────────────┐
+│   state.rs      global signals (model / system / scale / bits / TP)  │
+│   panels.rs     top bar + sidebar controls    presets.rs  1-click    │
+│   charts/*.rs   ECharts options (roofline / breakdown / KV growth)   │
+│   summary.rs    text summary   clipboard.rs  clipboard (wasm FFI)    │
+└────────────────────────────────┬─────────────────────────────────────┘
+                                 │  trunk build --release
+┌────────────────────────────────┴─────────────────────────────────────┐
+│   crates/web/dist/ — index.html + wasm (391 KB) + js + css + fonts   │
+│   Pure static files: deploy anywhere, compute in the browser.        │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+Data flow, end to end:
+
+```text
+ModelConfig + NpuSpec + Analysis
+          │
+          ▼
+  prefill_ops / decode_ops        expand to an operator sequence (TP-sharded)
+          │
+          ▼
+  roofline::cost(op)  +  comm::sync_time_s(op)
+          │        T = max(t_compute, t_memory, t_comm)
+          ▼
+  accumulate()                    aggregate by (operator name, phase)
+          │
+          ▼
+  Report { ttft_ms, tpot_ms, *_throughput_tps, weight_bytes, kv_bytes,
+           kv_bytes_per_seq, total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
+          │
+          ├──▶ fmt::*           → metric cards
+          ├──▶ charts/roofline  → log-log scatter against the roof
+          ├──▶ charts/breakdown → dual-panel stacked bars
+          └──▶ charts/kv_growth → per-card memory curve
+```
+
+## How it works
+
+Each operator of a sharded transformer layer is costed with a derated roofline:
+
+```text
+t_compute = MACs × C_mult / (FLOPS/2) / eff_compute
+t_memory  = Σ bytes(a, w, o) / BW(on-chip if resident, else off-chip) / eff_mem
+t_comm    = ring collective time / eff_comm          (Sync ops only)
+
+T_op = max(t_compute, t_memory, t_comm)
+
+AllReduce (ring) = 5µs + 2(N−1)·latency + 2(N−1)·(M/N)/icn_bw
+```
+
+`FLOPS/2` converts peak FLOP/s to peak MAC/s (one MAC is one multiply plus one add),
+and `C_mult` is the precision multiplier from the table below.
+
+- Prefill expands to GEMM shapes (compute-bound); decode to GEMV shapes
+  (bandwidth-bound) reading KV at the full `input + output` context.
+- Precision enters twice — compute multipliers (bf16 = 1, fp8 = 0.5, int4 = 0.25)
+  raise the roof; memory multipliers (2B / 1B / 0.5B per element) shrink the traffic.
+- Unit conventions (GenZ uses binary prefixes for bandwidth/capacity but SI for
+  FLOPS) are centralized in one module, so SI/binary mix-ups cannot happen.
+- Every operator carries a **category** assigned once at construction
+  (`Embedding` / `QKVO` / `Attention` / `FFN` / `Comm`), so the charts never have to
+  guess from operator names.
+
+Full derivation and design notes: [`docs/plans/`](docs/plans/).
 
 ## Accuracy — GenZ parity
 
 The modeling core (roofline costing, ring AllReduce/AllGather, precision multipliers,
-TP-sharded operator graphs) is a faithful port of GenZ. **22 golden cases** generated by
+TP-sharded operator graphs) is a faithful port of GenZ. **21 golden cases** generated by
 running the real GenZ toolchain are checked on every `cargo test`:
 
 ```text
-parity: 22 cases, max rel err  ttft=0.0000  tpot=0.0001  weights=0.0000  kv=0.0000
+parity: 21 cases, max rel err ttft=0.0000 tpot=0.0001 weights=0.0000 kv=0.0000
 ```
 
-Regenerate the fixtures yourself (needs network to install GenZ):
+That line is printed by the test itself — run `cargo test -p analyzer --test parity --
+--nocapture` to see it.
+
+Sub-byte precisions are covered separately, because `bf16`/`fp8` alone cannot catch a
+truncation bug: their per-element byte counts are whole numbers, while `int4` is 0.5 B
+and `int2` is 0.25 B. A dedicated test pins the `int4` path to **live GenZ output**:
+
+```text
+GenZ   Latency 28.116893275897436 ms   Weights 3578.5 MiB   KV 72.0 MiB
+Rust   Latency 28.116893275897429 ms   Weights 3829.0 MiB   KV 72.0 MiB
+                                          (= GenZ + 250.5 MiB untied lm_head)
+```
+
+Regenerate the fixtures yourself (needs the GenZ package installed):
 
 ```bash
-python3 tools/gen_parity.py
+# 一条命令:重新生成 → 跑 parity → 同步两份 README 的数字 → 全量验证
+GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 ```
+
+`tools/gen_parity.py` does the generation alone; `tools/refresh_parity.py` wraps it and
+also refreshes the numbers quoted in this section, so the docs cannot drift away from
+the fixtures.
+
+The generator's matrix covers `bf16`, `fp8`, `int8`, `int4` and `fp32`. The checked-in
+fixture set currently holds the `bf16`/`fp8` rows (21 cases) — re-running the generator
+adds the `int8` / `int4` / `fp32` rows as well (27 cases in total), on top of the
+dedicated `int4` golden above. The generator prints the new case count and the
+per-precision coverage; update the numbers quoted in this section to match it.
 
 ## Built-in catalog
 
@@ -75,52 +199,112 @@ python3 tools/gen_parity.py
 | Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
 | **Meta · Llama** | | | | | | |
-| Llama 3.1 8B | 8.0 B | 32 | 4096 | 32 / 8 | 14336 | 64 KiB |
-| Llama 3.1 70B | 70.6 B | 80 | 8192 | 64 / 8 | 28672 | 160 KiB |
-| Llama 3.1 405B | 405.9 B | 126 | 16384 | 128 / 8 | 53248 | 252 KiB |
-| Llama 3.2 1B | 1.5 B | 16 | 2048 | 32 / 8 | 8192 | 16 KiB |
-| Llama 3.2 3B | 3.6 B | 28 | 3072 | 24 / 8 | 8192 | 56 KiB |
-| Llama 2 7B (MHA) | 6.7 B | 32 | 4096 | 32 / 32 | 11008 | 256 KiB |
+| Llama 3.1 8B | 8.0 B | 32 | 4096 | 32 / 8 | 14336 | 128 KiB |
+| Llama 3.1 70B | 70.6 B | 80 | 8192 | 64 / 8 | 28672 | 320 KiB |
+| Llama 3.1 405B | 405.8 B | 126 | 16384 | 128 / 8 | 53248 | 504 KiB |
+| Llama 3.2 1B | 1.5 B | 16 | 2048 | 32 / 8 | 8192 | 32 KiB |
+| Llama 3.2 3B | 3.6 B | 28 | 3072 | 24 / 8 | 8192 | 112 KiB |
+| Llama 2 7B (MHA) | 6.7 B | 32 | 4096 | 32 / 32 | 11008 | 512 KiB |
 | **Mistral** | | | | | | |
-| Mistral 7B | 7.2 B | 32 | 4096 | 32 / 8 | 14336 | 64 KiB |
+| Mistral 7B | 7.2 B | 32 | 4096 | 32 / 8 | 14336 | 128 KiB |
 | **Alibaba · Qwen 2.5** | | | | | | |
-| Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 28 KiB |
-| Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 96 KiB |
-| Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 128 KiB |
+| Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 56 KiB |
+| Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 192 KiB |
+| Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 256 KiB |
 
 ¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
-² KV cache per token at bf16.
+² Full KV cache per token at bf16 — K and V, all layers, before TP sharding.
+   (Llama-3.1-8B: 128 KiB/token × 2304 tokens = 288 MiB, exactly the per-card
+   figure the GenZ parity fixtures report.)
 
 **17 accelerators**:
 
 | Chip | Peak BF16/FP16 | Memory | HBM BW | Interconnect |
 |---|---:|---:|---:|---:|
 | **NVIDIA** | | | | |
-| A100 40GB | 312 TF | 40 GB | 1.6 TB/s | 150 GB/s |
-| A100 80GB | 312 TF | 80 GB | 2.0 TB/s | 150 GB/s |
-| H100 | 989 TF | 80 GB | 3.4 TB/s | 450 GB/s |
-| GH200 | 1.98 PF | 144 GB | 4.9 TB/s | 450 GB/s |
-| B100 | 3.5 PF | 192 GB | 8.0 TB/s | 900 GB/s³ |
-| GB200 | 4.5 PF | 192 GB | 8.0 TB/s | 900 GB/s³ |
+| A100 40GB | 312 TF | 40 GiB | 1600 GiB/s | 150 GiB/s |
+| A100 80GB | 312 TF | 80 GiB | 2039 GiB/s | 150 GiB/s |
+| H100 | 989 TF | 80 GiB | 3400 GiB/s | 450 GiB/s |
+| GH200 | 1.98 PF | 144 GiB | 4900 GiB/s | 450 GiB/s |
+| B100 | 3.5 PF | 192 GiB | 8000 GiB/s | 900 GiB/s³ |
+| GB200 | 4.5 PF | 192 GiB | 8000 GiB/s | 900 GiB/s³ |
 | **AMD** | | | | |
-| MI300X | 1.31 PF | 192 GB | 5.3 TB/s | 400 GB/s |
-| MI325X | 1.31 PF | 256 GB | 6.0 TB/s | 400 GB/s |
+| MI300X | 1.31 PF | 192 GiB | 5300 GiB/s | 400 GiB/s |
+| MI325X | 1.31 PF | 256 GiB | 6000 GiB/s | 400 GiB/s |
 | **Google** | | | | |
-| TPUv4 | 275 TF | 32 GB | 1.2 TB/s | 24 GB/s |
-| TPUv5e | 197 TF | 16 GB | 0.8 TB/s | 50 GB/s |
-| TPUv5p | 459 TF | 95 GB | 2.8 TB/s | 450 GB/s |
-| TPUv6 | 926 TF | 32 GB | 1.6 TB/s | 100 GB/s |
+| TPUv4 | 275 TF | 32 GiB | 1228 GiB/s | 24 GiB/s |
+| TPUv5e | 197 TF | 16 GiB | 820 GiB/s | 50 GiB/s |
+| TPUv5p | 459 TF | 95 GiB | 2765 GiB/s | 450 GiB/s |
+| TPUv6 | 926 TF | 32 GiB | 1640 GiB/s | 100 GiB/s |
 | **Intel** | | | | |
-| Gaudi 3 | 1.84 PF | 128 GB | 3.7 TB/s | 300 GB/s |
+| Gaudi 3 | 1.84 PF | 128 GiB | 3675 GiB/s | 300 GiB/s |
 | **Huawei** | | | | |
-| Ascend 910B | 320 TF | 64 GB | 0.6 TB/s | HCCS 392 GB/s |
-| Ascend 910C | 800 TF | 128 GB | 3.2 TB/s | HCCS 784 GB/s |
-| Ascend 950PR | 500 TF | 128 GB · HiBL | 1.6 TB/s | UB 2 TB/s |
-| Ascend 950DT | 500 TF | 144 GB · HiZQ | 4.0 TB/s | UB 2 TB/s |
+| Ascend 910B | 320 TF | 64 GiB | 600 GiB/s | HCCS 392 GiB/s |
+| Ascend 910C | 800 TF | 128 GiB | 3200 GiB/s | HCCS 784 GiB/s |
+| Ascend 950PR | 500 TF | 128 GiB · HiBL | 1600 GiB/s | UB 2000 GiB/s |
+| Ascend 950DT | 500 TF | 144 GiB · HiZQ | 4000 GiB/s | UB 2000 GiB/s |
+
+Capacity and bandwidth are **binary** units (GiB), because that is what the model
+actually uses — GenZ's own bandwidth/capacity prefixes are binary too, while FLOPS
+is SI. The numbers are the built-in table's values verbatim.
 
 ³ 0.25 µs link latency. Ascend specs are cross-checked public figures (Huawei roadmap,
 HC'25 announcements, chip databases); sub-variants differ — use the custom-system
 editor for precise sourcing.
+
+## Precision
+
+Seven precisions, all with the exact GenZ multipliers. The compute multiplier scales
+the achievable FLOP/s; the memory multiplier scales bytes per element:
+
+| Precision | Compute mult. | Bytes / element | Note |
+|---|---:|---:|---|
+| `fp32` | 2 | 4 B | |
+| `bf16` | 1 | 2 B | default |
+| `fp8` | 0.5 | 1 B | |
+| `int8` | 0.5 | 1 B | |
+| `int4` | 0.25 | 0.5 B | sub-byte — half a byte per element |
+| `fp4` | 0.25 | 0.5 B | sub-byte |
+| `int2` | 0.125 | 0.25 B | sub-byte — a quarter byte per element |
+
+Sub-byte precisions are the reason the byte accounting uses exact rational arithmetic
+(`numerator / denominator`) rather than a float cast — truncating `0.5` to an integer
+would silently zero out the whole memory model.
+
+## Presets
+
+Eight one-click configurations, each a shape you would actually deploy:
+
+| Preset | Configuration |
+|---|---|
+| 8B 单卡 | Llama-3.1-8B · 1×H100 · bf16 · 2K context |
+| 70B 8卡 | Llama-3.1-70B · 8×H100 (TP 8) · bf16 · 2K context |
+| 70B 昇腾 | Llama-3.1-70B · 8×Ascend 910C (TP 8) · bf16 · 2K context |
+| Qwen 32B | Qwen2.5-32B · 4×H100 (TP 4) · bf16 · 2K context |
+| 405B 8卡 | Llama-3.1-405B · 8×B100 (TP 8) · bf16 · 2K context |
+| int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K context |
+| 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K input + 1K output |
+| 高并发 b=64 | Llama-3.1-8B · 1×H100 · batch 64 · 2K context |
+
+## Modeling assumptions
+
+Every number this tool produces rests on a small set of assumptions. They are inherited
+from GenZ so that the outputs stay comparable, but they are worth stating plainly:
+
+| Assumption | Value | Where it comes from |
+|---|---|---|
+| On-chip bandwidth | 18000 GiB/s, **same for every chip** | GenZ's `NPU.__init__(onchip_mem_bw=18000)` global default — `get_inference_system` never overrides it per device |
+| Compute / memory / comm efficiency | 1.0 (no derating) | GenZ's `system_eff=1`; the custom-system editor lets you lower them |
+| Collective | Ring AllReduce / AllGather, 5 µs startup | GenZ `collective_times.py` |
+| Weights / KV capacity | **per card, after TP sharding** | Same convention GenZ uses for its own memory check |
+| `lm_head` accounting | Rust counts the untied V×D head weights | GenZ's summary table uses tied-embedding accounting and excludes it; the parity test compensates for the difference |
+| Decode KV window | `input + output` tokens | The decode attention ops read KV across the whole context; matches GenZ on both sides |
+
+The `onchip_bw = 18000` assumption is the one to be most aware of: it materially affects
+decode-phase rooflines (decode puts activations and outputs on-chip), and no public
+figure exists for it on most accelerators. The roofline *chart* sidesteps it on the
+x-axis — intensity counts off-chip traffic only — but the latency numbers still depend
+on it.
 
 ## Getting started
 
@@ -134,28 +318,16 @@ cargo install trunk --locked
 cd crates/web && trunk serve      # → http://localhost:8080
 
 # Release build → crates/web/dist/ (static files, deploy anywhere)
-trunk build --release
+cd crates/web && trunk build --release
 ```
 
-## How it works
+A release build is **≈400 KB** of WASM plus ~33 KB of JS; the whole `dist/` (fonts and
+the vendored ECharts included) is about 1.5 MB. A debug build is roughly 20× larger —
+always pass `--release` when you deploy.
 
-Each operator of a sharded transformer layer is costed with a derated roofline:
-
-```text
-T_op = max( C_op / (FLOPS × eff_compute) ,
-            M_op / (BW      × eff_mem   ) )
-
-AllReduce (ring) = 5µs + 2(N−1)·latency + 2(N−1)·(M/N)/icn_bw
-```
-
-- Prefill expands to GEMM shapes (compute-bound); decode to GEMV shapes
-  (bandwidth-bound) reading KV at the full `input + output` context.
-- Precision enters twice — compute multipliers (bf16 = 1, fp8 = 0.5, int4 = 0.25)
-  raise the roof; memory multipliers (2B / 1B / 0.5B per element) shrink the traffic.
-- Unit conventions (GenZ uses binary prefixes for bandwidth/capacity but SI for
-  FLOPS) are centralized in one module, so SI/binary mix-ups cannot happen.
-
-Full derivation and design notes: [`docs/plans/`](docs/plans/).
+CI runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, a WASM build
+and a release Trunk build on every push to `main` and every pull request — plus a
+bundle-size gate that fails if the release WASM exceeds 1 MB.
 
 ## Honest limitations
 
@@ -164,12 +336,52 @@ fusion, no CUDA-graph effects, no non-linear attention kernels. Target error is
 ±5–10% versus real serving — right for architecture exploration and order-of-magnitude
 decisions, not for performance contracts.
 
+Concretely, it does not model: MoE, pipeline parallelism, chunked prefill, speculative
+decoding, continuous batching, or the KV-cache offload hierarchy.
+
+## FAQ
+
+**Is my data sent anywhere?** No. The entire model runs in your browser as WASM; there
+is no server, no telemetry, and no network request after the page loads.
+
+**Why does int4 use a quarter of the memory of bf16?** Because the per-element byte
+count is 0.5 instead of 2 — a factor of four. Quantization does not change the number
+of parameters, only how many bytes each one occupies.
+
+**What is TP and how do I pick it?** Tensor parallelism splits each matrix across
+cards. Pick the largest TP that keeps the model resident: TP 8 on H100 turns a 70B
+model from ~141 GB of weights (~131 GiB) into ~16 GiB per card.
+
+**Why are the numbers lower than what I measure?** This model has no scheduler, no
+kernel-level fusion and no queueing delay. It is a roofline: an optimistic bound with
+the efficiency factors turned down.
+
+**Can I use a model or chip that isn't in the tables?** Yes — the editors in the left
+sidebar accept any architecture and any hardware spec, including custom `on-chip`
+bandwidth and efficiency factors.
+
+**Why Rust and not Python?** The modeling core is a pure function with no dependencies,
+which makes it testable on the host, portable to WASM, and fast enough to recompute the
+whole model on every keystroke.
+
 ## Roadmap
 
 - [ ] MoE operators & expert parallelism
 - [ ] Pipeline parallelism & automatic strategy search
 - [ ] Chunked prefill & speculative decoding
 - [ ] Pareto frontier (latency vs. throughput over batch/TP)
+
+## Contributing
+
+Issues and pull requests are welcome. The modeling core is the part that matters: if
+you change a formula, keep the GenZ parity fixtures green and add a case that covers
+the change — that suite is the only thing standing between a plausible-looking number
+and a correct one.
+
+```bash
+cargo test --workspace                  # 91 tests
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
 ## License & acknowledgements
 

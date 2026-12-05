@@ -18,6 +18,9 @@
 
 1. **单位制**(`GenZ/unit.py`):计算用 SI(FLOPS: T=1e12);**带宽/容量用二进制前缀**(BW: GB/s=2^30 B/s;内存 GB→×1024 MB→×2^20 B)。`Flops` 字段是 bf16 峰值 FLOP/s;`op_rate = Flops/2`(MAC/s,1 MAC=1 乘+1 加)。
 2. **精度乘数**(`GenZ/npu.py` 顶部):compute_multiplier{fp32:2, bf16:1, fp8:0.5, int8:0.5, int4:0.25, fp4:0.25, int2:0.125};mem_multiplier{fp32:4, bf16:2, fp8:1, int8:1, int4:0.5, fp4:0.5, int2:0.25}(字节/元素)。
+   - **字节数必须用有理数,不能浮点转整数**:sub-byte 档位(int4/fp4=0.5 B,int2=0.25 B)每元素不足 1 字节,`mem_multiplier(bits) as u64` 会截断成 **0** ⇒ 整张算子表访存量归零、显存报告与「访存受限」判定全部失真(decode TPOT 会塌缩到 0.0041 ms 这种物理不可能的值)。Rust 侧以 `units::mem_bytes_ratio`(分子/分母)为唯一真源,`units::mem_bytes` 做四舍五入到整字节,`mem_multiplier` 由它派生。
+   - **bf16/fp8 的 parity 金标准测不出这类 bug**(它们的每元素字节数是整数)——所以 int4 必须有独立用例:见 `analyze.rs::tests::int4_matches_live_genz_output`(与真实 GenZ 输出逐位对齐)。
+   - GenZ 侧字节数是**浮点**(`operator_base.py` 里 element count × float multiplier),Rust 侧取整字节;相对误差 < 1 B,远低于 1% 的 parity 容差。
 3. **算子代数**(`GenZ/operators.py`):
    - GEMM dims [B,M,N,K]:tensors a=(B,N,K), w=(M,K), o=(B,N,M);MACs=B·M·N·K
    - Logit dims [B,H,M,N,D,Hkv]:a=(B,H,M,D), w=(B,Hkv,N,D), o=(B,H,M,N);MACs=B·H·M·N·D
@@ -77,7 +80,7 @@
 **手算金标准(写进测试)**:
 - Llama-3.1-8B 参数量 = 525,336,576(emb)+ 32×218,103,808(层)+ 525,336,576(head)= **8,029,995,008**;bf16 = 16,059,990,016 B = 14.9537 GiB
 - KV/token(单序列)= 2·L·Hkv·Dq = 2·32·8·128 = 65,536 elem = 131,072 B(bf16)
-- H100 prefill QKV(B=1,S=2048):MACs=6144·2048·4096=51,539,607,508;t_c=51,539,607,508/4.945e14=**104.23 µs**;bytes=92,274,688 B;t_m=92,274,688/3.650742e12=25.27 µs → exec=104.23 µs(compute-bound)
+- H100 prefill QKV(B=1,S=2048):MACs=6144·2048·4096=51,539,607,552;t_c=51,539,607,552/4.945e14=**104.23 µs**;bytes=92,274,688 B;t_m=92,274,688/3.650742e12=25.27 µs → exec=104.23 µs(compute-bound)
 - H100 TP=8 AR(bf16,S=2048,D=4096,B=1):data=16,777,216 B;t=5e-6+14e-6+14·2,097,152/4.8318e11=**79.77 µs**
 
 ---
@@ -263,7 +266,7 @@ fn gemm_tensor_algebra() {
     // QKV prefill, Llama-3.1-8B, S=2048, B=1: m=6144,n=2048,k=4096
     let op = Op::Gemm { name: "QKV", m: 6144, n: 2048, k: 4096, res: Residency::ALL_OFF };
     let t = op.tensors(1);
-    assert_eq!(op.macs(1), 51_539_607_508);
+    assert_eq!(op.macs(1), 51_539_607_552);
     assert_eq!(t.w_bytes(Bits::Bf16), 6144 * 4096 * 2);
     assert_eq!(t.total_bytes(Bits::Bf16), 92_274_688);
 }
@@ -608,3 +611,82 @@ window.rfResizeChart = (c) => c.resize();
 - 全程 @superpowers:test-driven-development:Task 1-7 每个先写失败测试再实现;Task 9-14 无法单测的 UI 以"手动验证步骤"代替,验证结果写进提交信息。
 - 公式疑问一律回查本文件"关键事实"节与 GenZ 源文件(路径已注明),不要凭感觉改。
 - 每个 Task 结束 commit;发现设计文档冲突时,以实现事实回改设计文档并单独 commit。
+
+---
+
+## 2026-12-05 代码审查后的变更(MVP 之后)
+
+一次全量代码审查 + UI/README 重做,记录在此以便追溯。**建模公式本身未改** ——
+parity 金标准仍是权威。
+
+### 修掉的缺陷
+
+| 缺陷 | 根因 | 修法 |
+|---|---|---|
+| **int4/int2/fp4 的字节数被截断为 0** 🔴 | `mem_multiplier(bits) as u64`:0.5 → 0、0.25 → 0 | `units::mem_bytes_ratio`(有理数)为唯一真源 + `units::mem_bytes` 四舍五入;见「关键事实」第 2 条 |
+| **CI 是红的** 🔴 | `web/src/charts/breakdown.rs` 2 处 `needless_range_loop` | 改迭代器写法 |
+| **`kv_bytes_per_seq` 与 decode 算子口径不一致** 🔴 | 闭式用 `output_tokens`,算子用 `output_tokens.max(1)` | 两者共用 `out`;元素数公式下沉到 `ModelConfig::kv_elems_per_token()` 单一真源 |
+| **溢出保护只做了一半** 🟡 | 累加 `checked_add`,但单算子乘法是裸乘(release 静默回绕) | 全链路 `saturating_mul` + `u64::MAX` 饱和哨兵 → 显式 `AnalysisError::Overflow` |
+| **除零 / 退化输入无防护** 🟡 | `flops_tflops=0` → inf → 吞吐静默变 0 | `Analysis::validate` 增校验模型结构、系统规格、规模上限 |
+| **层数失控会吃光内存** 🟡 | 算子图按层展开,`num_decoder_layers` 无上限 | 新增 `MAX_DECODER_LAYERS = 1024` |
+| **展示层按算子名猜类别** 🟢 | `breakdown.rs` 字符串匹配 + 「其他」兜底 | 下沉为 `analyzer::ops::OpCategory`(仅 `Op::Gemm` 带字段,`Attn`/`Sync` 由变体决定,结构上无法错标) |
+| **明细表行序随机跳动** 🟢 | 聚合器是 `HashMap`(随机种子),排序只按 ms | 加 phase/name tiebreaker |
+
+### 新增
+
+- `crates/web/src/presets.rs` —— 8 个一键预设场景
+- `crates/web/src/summary.rs` —— 结果摘要纯文本
+- `crates/web/src/clipboard.rs` —— 剪贴板(wasm_bindgen FFI,不引入新依赖)
+- 指标卡副标题、模型概要面板、7 档精度、`@media print` 样式、内联 SVG favicon
+
+### 文档纠正
+
+- README 里**每个模型的 KV/token 都少了一半**(8B 写 64 KiB,实际 128 KiB);
+  用 parity fixture 交叉验证:128 KiB × 2304 = 288 MiB ✓
+- 405B 参数量写成 "45.9 B"(实际 405.8 B);parity 案例数写成 22(实际 21)
+
+---
+
+## 2026-12-05 第二轮审查后的变更(浏览器实测)
+
+第二轮是全量审查 + **无头浏览器实测**(Playwright 读 ECharts 布局、`page.pdf()` 走真实
+打印管线)。建模公式仍未动 —— parity 金标准照旧是权威;问题全部在展示层与库 API 边界。
+
+### 修掉的缺陷
+
+| 缺陷 | 根因 | 修法 |
+|---|---|---|
+| **分解图 Decode 面板是悬空碎条、量程不独立** 🔴 | 两个面板的系列共用 `"stack": "total"`:ECharts 按「stack id + 类目索引」堆叠,与 x 轴无关,Decode 的段被叠到 Prefill 的值之上(数值全对,错的只是布局,单测测不出) | 每个面板独立 stack id(`panel{col}`),合计伪系列跟随本面板;回归守卫:`series_on_different_panels_never_share_a_stack_id` |
+| **CI 第一步(fmt)是红的** 🔴 | 新增的 `readme_catalog.rs` 没格式化 | `cargo fmt --all` |
+| **0 值的「通信」被画成红线** 🟡 | `barMinHeight: 2` 对 0 值也生效 | 去掉 `barMinHeight` |
+| **KV 增长曲线与显存卡对不上** 🟡 | `kv_rate` 用 `kv_bytes_per_seq / tp` 均分估算;TP 不整除 Hkv 时(Qwen2.5-7B@TP8)只有显存卡的 59% | 速率直接取 `report.kv_bytes / ctx_len`(每卡、含 batch、ceil 分片),签名去掉 batch/tp;新增 Qwen7B@TP8 用例 |
+| **Roofline 气泡浮在屋顶上方** 🟡 | 强度按**总流量**算,驻留片上的张量不过片外带宽却被计入分母(prefill Logit/Attend 2.28×) | `OpStat` 新增 `offchip_bytes`,`intensity` = FLOP / 片外字节;守卫:`every_plotted_point_lies_on_or_below_the_roof` |
+| **tooltip「17.4 ms ms」「5.02 GiB B」且不换行** 🟡 | 格式串里的字面单位与 `fmt` 自带单位叠加;`\n` 在 `white-space:nowrap` 的容器里被折叠;字符串模板 `{b}` 还会把 `<br/>` 转义成文本 | 去掉字面单位、MACs 用 `fmt::macs`;改 `<br/>` + 不转义的函数 formatter(`fn:nameTip`) |
+| **打印时图表白底浅字** 🟡 | canvas 里的文字颜色由 glue.js 注入,`@media print` 管不到 canvas 内部 | `LIGHT_BASE` + `beforeprint`/`afterprint` 切换并 `flush()`;宽度贴合挂在 `matchMedia('print')` 的 change 上(实测 `beforeprint` 触发时布局仍是屏幕布局);`ResizeObserver` 兜底 |
+| **复制被拒仍显示「已复制 ✓」** 🟡 | 异步 Clipboard API 的 rejection 被吞,「已发起」当成「已成功」 | `rfCopyText(text, done)` 回调真实结果(异步被拒 → 回退 `execCommand`,两条路都失败才报 false);Rust 侧 `Closure::once_into_js`,按钮三态 |
+| **`prefill_ops`/`decode_ops` 在 `tp=0` 时 panic 信息不明** 🟡 | `div_ceil` 的「divisor of zero」,无文档 | `assert!(tp >= 1)` + `# Panics` 文档 + `should_panic` 测试 |
+| **`tp` 没有上限** 🟡 | `validate` 只查 `tp >= 1`;`tp = u32::MAX` 不报错地算出 TTFT ≈ 5.6×10⁸ ms | 新增 `MAX_TP = 1024` 并导出 |
+| **错误原因是英文,混在中文横幅里** 🟢 | `reason` 一开始就写的英文 | 全部改中文(与 `Display` 一致);守卫:`invalid_config_reasons_are_in_chinese` |
+
+### 新增 / 改进
+
+- `OpStat::offchip_bytes`(roofline 横轴的分母)、`MAX_TP`
+- README **系统表**守卫(`readme_system_table_matches_code`):17 款芯片的峰值 / 显存 /
+  带宽 / 互联 / 链路延迟脚注,中英两份都钉在 `systems::SYSTEMS` 上
+  (峰值换算用整数四舍五入:1835 TF = 1.835 PF 应进位成 1.84,f64 的 `{:.2}` 会给 1.83)
+- ceil 分片口径的独立闭式守卫:`kv_heads_shard_up_when_tp_does_not_divide`
+  (Qwen2.5-7B@TP8 每卡 KV = 8,455,716,864 B,是均分值的 2 倍)。内置 parity fixture 里
+  TP 都整除 Hkv,此前没有任何用例钉住 ⌈Hkv/tp⌉ —— 独立复审指出图表侧用例的断言自指后补上
+- `OpCategory` 的编译期提醒(新增变体时 `breakdown.rs` 里的 match 不再穷尽、编译失败,
+  提醒顺手补 `CATEGORIES`;漏补仍有运行时 `expect` 与单测兜底)
+- glue.js:`applyDefaults` 支持数组(多轴图的主题色此前没被注入)、ResizeObserver 自适应
+- 去掉死标记 `<div id="app">`(`mount_to_body` 直接挂 body);`kv_heads_invalid` 改为纯谓词并被表单复用
+- `tools/gen_parity.py`:采集失败时打印 GenZ 的 stderr(三种失败路径都可读)、矩阵加一行
+  Qwen2.5-7B@TP8(钉住 ceil 分片口径);`print_summary` 去掉硬编码的案例数
+- TPOT 卡副标题改为「decode {out} tok × {batch} seq」(原文案读起来像「每步 N token」)
+
+### 未做(留给后续)
+
+- parity fixture 仍是 21 组:矩阵已 28 行,需在能跑 GenZ 的环境里执行
+  `tools/refresh_parity.py` 重新生成并同步 README
+- 字体的 OFL 许可文本未随仓库分发;CI 未加 `cargo audit` / `concurrency`

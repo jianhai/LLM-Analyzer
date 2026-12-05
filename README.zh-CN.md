@@ -24,6 +24,14 @@
 
 ---
 
+## 目录
+
+- [为什么做这个](#为什么做这个) · [功能](#功能) · [架构](#架构)
+- [建模原理](#建模原理) · [精度](#精度--genz-parity)
+- [内置目录](#内置目录) · [精度档位](#精度档位) · [预设场景](#预设场景)
+- [建模假设](#建模假设) · [快速开始](#快速开始)
+- [诚实的局限](#诚实的局限) · [FAQ](#faq) · [Roadmap](#roadmap) · [贡献](#贡献指南)
+
 ## 为什么做这个
 
 回答"Llama-3.1-70B 在 8 卡 Ascend 910C 上能跑多快"不该需要一台集群、一套 profiler
@@ -32,33 +40,142 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 到与真实硬件相差百分之几。本项目把该建模核心移植为**纯 Rust**,并以纯静态 Web 应用
 交付:所有参数都是信号,任何改动微秒级重算整个模型,任何数据都不出浏览器。
 
+两个 crate,数学和框架之间没有中间层:
+
+- `crates/analyzer` —— 建模核心,**零依赖**。`ModelConfig` × `NpuSpec` × `Analysis`
+  → `Report` 的纯函数,可在 host 上直接跑测试。
+- `crates/web` —— 渲染它的 Leptos 0.8 CSR 应用,产物只有 **≈400 KB** 的 WASM。
+
 ## 功能
 
 - **指标卡**:TTFT、TPOT(单 token 生成延迟)、解码吞吐、每卡显存(权重/KV 拆分 +
   OOM 判定)
-- **Roofline 图**(log-log):算子强度 vs 可达吞吐;算子按耗时定气泡大小、按
-  Prefill/Decode 相位着色,屋顶线随当前芯片/精度实时重算
+- **Roofline 图**(log-log):算子强度(FLOP / **片外**字节)vs 可达吞吐;算子按耗时定
+  气泡大小、按 Prefill/Decode 相位着色,屋顶线随当前芯片/精度实时重算。强度只计片外
+  流量,不会有气泡浮在片外屋顶的上方
 - **逐算子分解**:双面板独立量程堆叠柱(prefill 与 decode 量级可差数十倍)+
   可折叠明细表(每个算子的 MACs / 字节 / 耗时 / 受限类型)
 - **KV 增长曲线**:每卡需求(权重 + KV)随上下文增长,容量线与超限红区一目了然
-- **完全 what-if**:任意模型架构、任意硬件规格、fp32→int2 精度、TP 1–8;
+- **完全 what-if**:任意模型架构、任意硬件规格、fp32→int2 精度、TP 1/2/4/8;
   自定义编辑不污染内置表
+- **一键预设**:八种真实部署形态(70B 8×H100、405B 8×B100、int4 量化、
+  32K 长上下文、batch 64……)一次点击切换
+- **复制摘要**:一个按钮把当前配置与指标变成纯文本,直接粘进 issue 或聊天窗口
 - **即时一切**:无按钮、无请求、无 loading;每次按键微秒级重建模型
+
+## 架构
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ crates/analyzer — 零依赖建模核心(纯 Rust)                             │
+│                                                                      │
+│   model.rs      算子图:ModelConfig → prefill_ops / decode_ops         │
+│   roofline.rs   逐算子代价  T = max(C/(FLOPS·eff), M/(BW·eff))        │
+│   comm.rs       环形 AllReduce / AllGather                           │
+│   analyze.rs    聚合 → Report(TTFT/TPOT/吞吐/显存/逐算子明细)          │
+│   units.rs      单位制与精度乘数(唯一真源)                            │
+└────────────────────────────────┬─────────────────────────────────────┘
+                                 │  crates/web — Leptos 0.8 CSR
+┌────────────────────────────────┴─────────────────────────────────────┐
+│   state.rs      全局信号(模型 / 系统 / 规模 / 精度 / TP)               │
+│   panels.rs     顶栏与左栏控件       presets.rs   一键预设              │
+│   charts/*.rs   ECharts option(roofline / 分解 / KV 增长)             │
+│   summary.rs    文本摘要            clipboard.rs 剪贴板(wasm FFI)       │
+└────────────────────────────────┬─────────────────────────────────────┘
+                                 │  trunk build --release
+┌────────────────────────────────┴─────────────────────────────────────┐
+│   crates/web/dist/ — index.html + wasm(391 KB)+ js + css + 字体       │
+│   纯静态文件:随处部署;浏览器内计算,数据不出本机。                     │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+端到端数据流:
+
+```text
+ModelConfig + NpuSpec + Analysis
+          │
+          ▼
+  prefill_ops / decode_ops        展开成算子序列(已按 TP 分片)
+          │
+          ▼
+  roofline::cost(op)  +  comm::sync_time_s(op)
+          │        T = max(t_compute, t_memory, t_comm)
+          ▼
+  accumulate()                    按 (算子名, 相位) 聚合
+          │
+          ▼
+  Report { ttft_ms, tpot_ms, *_throughput_tps, weight_bytes, kv_bytes,
+           kv_bytes_per_seq, total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
+          │
+          ├──▶ fmt::*           → 指标卡
+          ├──▶ charts/roofline  → log-log 散点 + 屋顶线
+          ├──▶ charts/breakdown → 双面板堆叠柱
+          └──▶ charts/kv_growth → 每卡显存曲线
+```
+
+## 建模原理
+
+每层分片后的每个算子按折减屋顶线计时代价:
+
+```text
+t_compute = MACs × C_mult / (FLOPS/2) / eff_compute
+t_memory  = Σ bytes(a, w, o) / BW(在片上则用片上带宽,否则用片外) / eff_mem
+t_comm    = 环形集合通信时间 / eff_comm          (仅 Sync 算子)
+
+T_op = max(t_compute, t_memory, t_comm)
+
+AllReduce(环形)= 5µs + 2(N−1)·latency + 2(N−1)·(M/N)/icn_bw
+```
+
+`FLOPS/2` 是把峰值 FLOP/s 换成峰值 MAC/s(1 MAC = 1 乘 + 1 加),
+`C_mult` 是下表的精度乘数。
+
+- Prefill 展开为 GEMM 形状(计算受限);decode 展开为 GEMV 形状(访存受限),
+  按 input + output 全上下文读 KV
+- 精度从两处生效:计算乘数(bf16=1 / fp8=0.5 / int4=0.25)抬高屋顶;
+  内存乘数(每元素 2B / 1B / 0.5B)压低流量
+- 单位制(GenZ 带宽/容量用二进制前缀、FLOPS 用 SI)集中在一个模块换算,
+  杜绝 SI/二进制混算错位
+- 每个算子在构造时就被打上**类别**(`Embedding` / `QKVO` / `Attention` / `FFN` /
+  `Comm`),图表层不需要再靠算子名去猜
+
+完整推导与设计记录见 [`docs/plans/`](docs/plans/)。
 
 ## 精度 —— GenZ parity
 
 建模核心(屋顶线计时、环形 AllReduce/AllGather、精度乘数、TP 分片算子图)为 GenZ
-的忠实移植。每次 `cargo test` 都会核对 **22 组**由真实 GenZ 工具链生成的金标准:
+的忠实移植。每次 `cargo test` 都会核对 **21 组**由真实 GenZ 工具链生成的金标准:
 
 ```text
-parity: 22 cases, max rel err  ttft=0.0000  tpot=0.0001  weights=0.0000  kv=0.0000
+parity: 21 cases, max rel err ttft=0.0000 tpot=0.0001 weights=0.0000 kv=0.0000
 ```
 
-自行复现 fixture 生成(需网络安装 GenZ):
+这行是测试自己打印的 —— 用 `cargo test -p analyzer --test parity -- --nocapture` 才能看到。
+
+sub-byte 精度单独覆盖 —— 光靠 `bf16`/`fp8` **测不出**截断类 bug:这两档的每元素
+字节数是整数,而 `int4` 是 0.5 B、`int2` 是 0.25 B。有一条专门的测试把 `int4`
+路径钉在**真实 GenZ 输出**上:
+
+```text
+GenZ   Latency 28.116893275897436 ms   Weights 3578.5 MiB   KV 72.0 MiB
+Rust   Latency 28.116893275897429 ms   Weights 3829.0 MiB   KV 72.0 MiB
+                                          (= GenZ + 250.5 MiB 未 tie 的 lm_head)
+```
+
+自行复现 fixture 生成(需先装好 GenZ):
 
 ```bash
-python3 tools/gen_parity.py
+# 一条命令:重新生成 → 跑 parity → 同步两份 README 的数字 → 全量验证
+GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 ```
+
+`tools/gen_parity.py` 只负责生成;`tools/refresh_parity.py` 在它外面包了一层,
+顺带把本节引用的数字同步改掉,文档就不会和 fixture 脱节。
+
+生成器的矩阵覆盖 `bf16`、`fp8`、`int8`、`int4`、`fp32`。仓库里签入的 fixture
+目前是 `bf16`/`fp8` 那几行(21 组)—— 重跑一次生成器,`int8`/`int4`/`fp32` 那几行
+也会进入自动化用例(合计 27 组),和上面那条专门的 int4 金标准互为补充。
+生成器会打印新的案例数与各精度档覆盖数,**记得把本节引用的数字同步改成它打印的值**。
 
 ## 内置目录
 
@@ -67,51 +184,106 @@ python3 tools/gen_parity.py
 | 模型 | 参数量¹ | 层数 | 隐维 | 注意力 H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
 | **Meta · Llama** | | | | | | |
-| Llama 3.1 8B | 8.0 B | 32 | 4096 | 32 / 8 | 14336 | 64 KiB |
-| Llama 3.1 70B | 70.6 B | 80 | 8192 | 64 / 8 | 28672 | 160 KiB |
-| Llama 3.1 405B | 405.9 B | 126 | 16384 | 128 / 8 | 53248 | 252 KiB |
-| Llama 3.2 1B | 1.5 B | 16 | 2048 | 32 / 8 | 8192 | 16 KiB |
-| Llama 3.2 3B | 3.6 B | 28 | 3072 | 24 / 8 | 8192 | 56 KiB |
-| Llama 2 7B(MHA) | 6.7 B | 32 | 4096 | 32 / 32 | 11008 | 256 KiB |
+| Llama 3.1 8B | 8.0 B | 32 | 4096 | 32 / 8 | 14336 | 128 KiB |
+| Llama 3.1 70B | 70.6 B | 80 | 8192 | 64 / 8 | 28672 | 320 KiB |
+| Llama 3.1 405B | 405.8 B | 126 | 16384 | 128 / 8 | 53248 | 504 KiB |
+| Llama 3.2 1B | 1.5 B | 16 | 2048 | 32 / 8 | 8192 | 32 KiB |
+| Llama 3.2 3B | 3.6 B | 28 | 3072 | 24 / 8 | 8192 | 112 KiB |
+| Llama 2 7B(MHA) | 6.7 B | 32 | 4096 | 32 / 32 | 11008 | 512 KiB |
 | **Mistral** | | | | | | |
-| Mistral 7B | 7.2 B | 32 | 4096 | 32 / 8 | 14336 | 64 KiB |
+| Mistral 7B | 7.2 B | 32 | 4096 | 32 / 8 | 14336 | 128 KiB |
 | **阿里 · Qwen 2.5** | | | | | | |
-| Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 28 KiB |
-| Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 96 KiB |
-| Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 128 KiB |
+| Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 56 KiB |
+| Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 192 KiB |
+| Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 256 KiB |
 
 ¹ 未共享 lm_head 口径(含 embedding + head),与 App 内显示一致。
-² bf16 下每 token KV cache。
+² bf16 下每 token 的完整 KV cache(K + V、全部层、TP 分片前)。
+   (Llama-3.1-8B:128 KiB/token × 2304 token = 288 MiB,与 GenZ parity fixture
+   报的每卡数值完全一致。)
 
 **17 款加速器**:
 
 | 芯片 | 峰值 BF16/FP16 | 显存 | HBM 带宽 | 片间互联 |
 |---|---:|---:|---:|---:|
 | **NVIDIA** | | | | |
-| A100 40GB | 312 TF | 40 GB | 1.6 TB/s | 150 GB/s |
-| A100 80GB | 312 TF | 80 GB | 2.0 TB/s | 150 GB/s |
-| H100 | 989 TF | 80 GB | 3.4 TB/s | 450 GB/s |
-| GH200 | 1.98 PF | 144 GB | 4.9 TB/s | 450 GB/s |
-| B100 | 3.5 PF | 192 GB | 8.0 TB/s | 900 GB/s³ |
-| GB200 | 4.5 PF | 192 GB | 8.0 TB/s | 900 GB/s³ |
+| A100 40GB | 312 TF | 40 GiB | 1600 GiB/s | 150 GiB/s |
+| A100 80GB | 312 TF | 80 GiB | 2039 GiB/s | 150 GiB/s |
+| H100 | 989 TF | 80 GiB | 3400 GiB/s | 450 GiB/s |
+| GH200 | 1.98 PF | 144 GiB | 4900 GiB/s | 450 GiB/s |
+| B100 | 3.5 PF | 192 GiB | 8000 GiB/s | 900 GiB/s³ |
+| GB200 | 4.5 PF | 192 GiB | 8000 GiB/s | 900 GiB/s³ |
 | **AMD** | | | | |
-| MI300X | 1.31 PF | 192 GB | 5.3 TB/s | 400 GB/s |
-| MI325X | 1.31 PF | 256 GB | 6.0 TB/s | 400 GB/s |
+| MI300X | 1.31 PF | 192 GiB | 5300 GiB/s | 400 GiB/s |
+| MI325X | 1.31 PF | 256 GiB | 6000 GiB/s | 400 GiB/s |
 | **Google** | | | | |
-| TPUv4 | 275 TF | 32 GB | 1.2 TB/s | 24 GB/s |
-| TPUv5e | 197 TF | 16 GB | 0.8 TB/s | 50 GB/s |
-| TPUv5p | 459 TF | 95 GB | 2.8 TB/s | 450 GB/s |
-| TPUv6 | 926 TF | 32 GB | 1.6 TB/s | 100 GB/s |
+| TPUv4 | 275 TF | 32 GiB | 1228 GiB/s | 24 GiB/s |
+| TPUv5e | 197 TF | 16 GiB | 820 GiB/s | 50 GiB/s |
+| TPUv5p | 459 TF | 95 GiB | 2765 GiB/s | 450 GiB/s |
+| TPUv6 | 926 TF | 32 GiB | 1640 GiB/s | 100 GiB/s |
 | **Intel** | | | | |
-| Gaudi 3 | 1.84 PF | 128 GB | 3.7 TB/s | 300 GB/s |
+| Gaudi 3 | 1.84 PF | 128 GiB | 3675 GiB/s | 300 GiB/s |
 | **华为** | | | | |
-| 昇腾 910B | 320 TF | 64 GB | 0.6 TB/s | HCCS 392 GB/s |
-| 昇腾 910C | 800 TF | 128 GB | 3.2 TB/s | HCCS 784 GB/s |
-| 昇腾 950PR | 500 TF | 128 GB · HiBL | 1.6 TB/s | UB 2 TB/s |
-| 昇腾 950DT | 500 TF | 144 GB · HiZQ | 4.0 TB/s | UB 2 TB/s |
+| 昇腾 910B | 320 TF | 64 GiB | 600 GiB/s | HCCS 392 GiB/s |
+| 昇腾 910C | 800 TF | 128 GiB | 3200 GiB/s | HCCS 784 GiB/s |
+| 昇腾 950PR | 500 TF | 128 GiB · HiBL | 1600 GiB/s | UB 2000 GiB/s |
+| 昇腾 950DT | 500 TF | 144 GiB · HiZQ | 4000 GiB/s | UB 2000 GiB/s |
+
+容量与带宽用的是**二进制**单位(GiB)—— 这正是模型内部实际用的口径(GenZ 自身的
+带宽/容量前缀也是二进制,只有 FLOPS 用 SI)。表里的数字与内置表逐值一致。
 
 ³ 链路延迟 0.25 µs。昇腾规格为多源核对的公开口径(华为路线图 / HC'25 发布 /
 芯片数据库);子版本间存在差异,精确选型请配合「自定义系统」。
+
+## 精度档位
+
+七档精度,乘数与 GenZ 完全一致。计算乘数决定可达 FLOP/s,内存乘数决定每元素字节数:
+
+| 精度 | 计算乘数 | 每元素字节 | 说明 |
+|---|---:|---:|---|
+| `fp32` | 2 | 4 B | |
+| `bf16` | 1 | 2 B | 默认 |
+| `fp8` | 0.5 | 1 B | |
+| `int8` | 0.5 | 1 B | |
+| `int4` | 0.25 | 0.5 B | sub-byte —— 每元素半字节 |
+| `fp4` | 0.25 | 0.5 B | sub-byte |
+| `int2` | 0.125 | 0.25 B | sub-byte —— 每元素四分之一字节 |
+
+sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而不是浮点转整数的原因:
+把 `0.5` 截断成整数会让整套内存模型静默归零。
+
+## 预设场景
+
+八种一键配置,都是真实会部署的形态:
+
+| 预设 | 配置 |
+|---|---|
+| 8B 单卡 | Llama-3.1-8B · 1×H100 · bf16 · 2K 上下文 |
+| 70B 8卡 | Llama-3.1-70B · 8×H100(TP 8)· bf16 · 2K 上下文 |
+| 70B 昇腾 | Llama-3.1-70B · 8×Ascend 910C(TP 8)· bf16 · 2K 上下文 |
+| Qwen 32B | Qwen2.5-32B · 4×H100(TP 4)· bf16 · 2K 上下文 |
+| 405B 8卡 | Llama-3.1-405B · 8×B100(TP 8)· bf16 · 2K 上下文 |
+| int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K 上下文 |
+| 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K 输入 + 1K 输出 |
+| 高并发 b=64 | Llama-3.1-8B · 1×H100 · batch 64 · 2K 上下文 |
+
+## 建模假设
+
+工具给出的每个数字都建立在少量假设之上。这些假设继承自 GenZ(以保证结果可比),
+但值得摊开讲清楚:
+
+| 假设 | 取值 | 出处 |
+|---|---|---|
+| 片上带宽 | 18000 GiB/s,**所有芯片同值** | GenZ `NPU.__init__(onchip_mem_bw=18000)` 的全局默认,`get_inference_system` 从不按芯片覆盖 |
+| 计算 / 访存 / 通信效率 | 1.0(不折减) | GenZ 的 `system_eff=1`;可在「自定义系统」里调低 |
+| 集合通信 | 环形 AllReduce / AllGather,启动开销 5 µs | GenZ `collective_times.py` |
+| 权重 / KV 容量口径 | **TP 分片后每卡** | 与 GenZ 自身的显存检查同口径 |
+| `lm_head` 口径 | Rust 计入未 tie 的 V×D head 权重 | GenZ summary_table 按 tied 口径不含它,parity 测试已补偿差值 |
+| Decode KV 窗口 | `input + output` token | decode 阶段的注意力算子按整个上下文读 KV;两侧与 GenZ 一致 |
+
+其中 `onchip_bw = 18000` 最值得留意:它实质影响 decode 阶段的屋顶线(decode 把激活与
+输出放片上),而绝大多数加速器并没有公开的对应数字。Roofline **图**的横轴绕开了它
+(强度只计片外流量),但延迟数值仍然依赖这个假设。
 
 ## 快速开始
 
@@ -125,28 +297,15 @@ cargo install trunk --locked
 cd crates/web && trunk serve      # → http://localhost:8080
 
 # 发布构建 → crates/web/dist/(纯静态文件,随处部署)
-trunk build --release
+cd crates/web && trunk build --release
 ```
 
-## 建模原理
+release 构建的 WASM 是 **≈400 KB**,JS 约 33 KB;整个 `dist/`(含字体与 vendored 的
+ECharts)约 1.5 MB。debug 构建大约是它的 20 倍 —— 部署时务必带 `--release`。
 
-每层分片后的每个算子按折减屋顶线计时代价:
-
-```text
-T_op = max( C_op / (FLOPS × eff_compute) ,
-            M_op / (BW      × eff_mem   ) )
-
-AllReduce(环形)= 5µs + 2(N−1)·latency + 2(N−1)·(M/N)/icn_bw
-```
-
-- Prefill 展开为 GEMM 形状(计算受限);decode 展开为 GEMV 形状(访存受限),
-  按 input + output 全上下文读 KV
-- 精度从两处生效:计算乘数(bf16=1 / fp8=0.5 / int4=0.25)抬高屋顶;
-  内存乘数(每元素 2B / 1B / 0.5B)压低流量
-- 单位制(GenZ 带宽/容量用二进制前缀、FLOPS 用 SI)集中在一个模块换算,
-  杜绝 SI/二进制混算错位
-
-完整推导与设计记录见 [`docs/plans/`](docs/plans/)。
+CI 在每次推送到 `main` 与每个 PR 上跑 `cargo fmt --check`、
+`cargo clippy -- -D warnings`、`cargo test`、WASM 构建与 release Trunk 构建 ——
+外加一道体积闸门:release WASM 超过 1 MB 即失败。
 
 ## 诚实的局限
 
@@ -154,12 +313,46 @@ AllReduce(环形)= 5µs + 2(N−1)·latency + 2(N−1)·(M/N)/icn_bw
 真实 attention kernel 的非线性等效应。目标误差 ±5–10%——适合架构探索与量级判断,
 不适合精确性能承诺。
 
+具体来说,目前不建模:MoE、流水线并行、chunked prefill、投机解码、continuous
+batching,以及 KV cache 的分级卸载。
+
+## FAQ
+
+**我的数据会外传吗?** 不会。整个模型以 WASM 形式在浏览器里跑,没有服务端、
+没有埋点,页面加载完之后不再发任何网络请求。
+
+**为什么 int4 的显存是 bf16 的四分之一?** 因为每元素字节数从 2 B 变成 0.5 B,
+正好差四倍。量化不改变参数量,只改变每个参数占多少字节。
+
+**TP 是什么,怎么选?** 张量并行把每个矩阵切到多卡上。选「能让模型装得下的最大
+TP」:70B 在 H100 上 TP 8 时,权重从约 141 GB(约 131 GiB)降到每卡约 16 GiB。
+
+**为什么算出来的延迟比我实测的低?** 这个模型没有调度器、没有 kernel 级融合、
+也没有排队延迟。它是屋顶线:一个把效率因子调低之后的乐观上界。
+
+**表里没有的模型/芯片能用吗?** 能 —— 左栏的编辑器接受任意架构与任意硬件规格,
+包括自定义片上带宽与效率因子。
+
+**为什么用 Rust 而不是 Python?** 建模核心是一个零依赖的纯函数,因而可以在 host
+上直接测试、能编到 WASM、也快到可以在每次按键时重算整个模型。
+
 ## Roadmap
 
 - [ ] MoE 算子与专家并行
 - [ ] 流水线并行与策略自动搜索
 - [ ] Chunked prefill / 投机解码建模
 - [ ] Pareto 前沿(延迟 vs 吞吐,扫 batch/TP)
+
+## 贡献指南
+
+欢迎 issue 与 PR。真正要紧的是建模核心:改动公式时请保持 GenZ parity fixture 全绿,
+并为这次改动补一条能覆盖它的用例 —— 那套金标准是「看起来合理的数字」与「正确的
+数字」之间唯一的防线。
+
+```bash
+cargo test --workspace                  # 91 个测试
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
 ## 许可与致谢
 
