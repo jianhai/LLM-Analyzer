@@ -690,3 +690,182 @@ parity 金标准仍是权威。
 - parity fixture 仍是 21 组:矩阵已 28 行,需在能跑 GenZ 的环境里执行
   `tools/refresh_parity.py` 重新生成并同步 README
 - 字体的 OFL 许可文本未随仓库分发;CI 未加 `cargo audit` / `concurrency`
+
+## 2026-12-05 第三轮审查后的变更(三路并行审查 + 精简 + 界面重做)
+
+三路审查在各自的隔离 worktree 里并行进行(analyzer 核心 / web crate / 资源+工具+文档),
+**均无 Critical**:建模公式与 parity 口径未动。问题集中在展示层的「静默缺失」、
+跨语言契约无守卫、文档/API 面与行为不符。同轮按要求精简了无用代码并重做了界面布局。
+
+### 界面(布局重做)
+
+- **面板头统一**:图表的标题 / 副标题 / 状态标签改由 HTML 渲染(`.panel` / `.panel-head`),
+  option 不再内嵌 `title` —— canvas 里的文字不能换行、打印要整套换色,且与指标卡排版割裂。
+  KV 面板的状态标签(容量内 / 超出容量)与说明行同出一个判定(`kv_growth::status`)。
+- **顶栏**:CSS 网格,内容套与主区同宽的容器(此前顶栏全宽而主区居中,大屏左缘差 20px;
+  实测 1440px 下 brand / sidebar 左缘同为 46px)。≤1100px 拆两行,≤900px 不吸顶,
+  手机上模型下拉独占一行(顶栏高度从 630px 降到约 200px)。
+- **侧栏**拆成独立面板(预设 / 规模参数 / 自定义编辑器);数字字段改为「标签 + 读数同一行、
+  滑块在下」(编辑器的长字段名允许折行)。≤900px 顺序为 预设 → 结果 → 规模参数。
+- **图表行** 3:2(原 2:1,KV 图在 900–1200px 只有 210–290px 宽),≤1280px 上下堆叠;
+  分解图加 `barMaxWidth`、去掉单类目轴两端无意义的刻度、合计标注抬离柱顶。
+- **可访问性**:键盘焦点改实色 2px 描边(原 13% alpha 光环对比度约 1.2:1);等宽字体栈
+  (CSS 与 glue.js)加 CJK 回退;标题层级 h1 → h2;`<main>` 地标、错误横幅 `role="alert"`、
+  复制结果 `aria-live`;`<noscript>`;`lang="zh-CN"`。
+- **动效**:入场动画只在首屏演一次(内容区每次重算都会重建节点,此前拖滑块时卡片持续淡入;
+  glue.js 加载后给 `<html>` 打 `booted`);`prefers-reduced-motion` 下连延迟与 ECharts 的
+  canvas 动画一并关闭。
+- **打印**:改走普通块级流(grid / flex 容器跨页碎片化会把面板拉高出一大块空白);
+  保留标题与「模型 · 系统 · TP · batch」配置行(此前整份 PDF 里没有模型名);折叠着的明细
+  不再单独占一页;OOM 红边与警示红在纸面上用更深的红。默认配置下恰好 1 页。
+- 预设按钮的选中态(`presets::is_active`)。
+
+### 修掉的缺陷(审查发现)
+
+| 缺陷 | 根因 | 修法 |
+|---|---|---|
+| **KV 图的容量线在「放得下」的正常情形下整条跑到图外** 🟡 | `yAxis` 只设 `min`,量程随曲线自适应到 ~18 GiB,容量线挂在 80 GiB | `yAxis.max` = 曲线末点 / 容量 / 权重取大再放余量;守卫 `y_axis_always_covers_capacity` |
+| **图例里的「容量」是孤儿项** 🟡 | 图例 4 项、系列只有 3 个,渲染成灰显且点了没反应 | 容量线改为独立系列;守卫 `every_legend_item_has_a_series` |
+| **roofline 横轴把 405B 的 FFN 气泡裁到图外** 🟡 | 上限写死 `1e4` 且范围只会收窄 | 纯按数据 decade 定范围;守卫 `axes_cover_every_plotted_point` |
+| **百万级 MACs 显示成「0.00 G」** 🟡 | `fmt::macs` 只有 T / G 两档 | `params` / `macs` 合并为 `count`(整数 / M / G / T) |
+| **`zero_intensity_ops_excluded` 是空转测试** 🟡 | 场景用 TP=1(没有通信算子,循环体不执行);取算子名用 `lines()` 解析 `<br/>` 文本,比较恒不相等 | TP=8 场景 + 断言被排除集合非空 + 按「 · 」取算子名 |
+| **自定义表单每提交一个字段就整块重建,键盘焦点掉回 body** 🟡 | 动态子节点闭包直接读 `custom_model` | 「是否自定义」收进 `Memo<bool>` |
+| **KV 头数填错时 8 个字段下面同时冒出同一句红字** 🟡 | `error` 闭包没看 `is_kv` | `is_kv &&` |
+| **`"fn:NAME"` ↔ glue.js 的契约没有守卫** 🟡 | 拼错名字时 hydrate 把字符串原样交给 ECharts,刻度显示字面量 | `include_str!` 读 glue.js,扫描三张图 option 里的全部 `fn:` 引用(变异检查通过) |
+| **1000px 宽滚动后侧栏被两行顶栏遮住** 🟡 | sticky 偏移写死 `4.8rem` | `--topbar-h` 按断点实测校准;守卫 [10e] |
+| **打印丢掉了模型名 / 芯片名,OOM 红边被覆盖** 🟡 | print 规则整体隐藏顶栏与配置行 | 见「界面 → 打印」 |
+| **glue.js 的 `C_FAINT` 与 CSS 令牌不一致,对比度 3.1:1** 🟡 | 手抄的色值漂了 | 统一为 `#758092`,注释写明必须与 style.css 同步 |
+| **`refresh_parity.py --dry-run` 其实会落盘 fixture** 🟡 | 写盘发生在 `dry_run` 判断之前,README 却不改 | dry-run 只采集并打印 unified diff,不落盘、不跑 parity |
+| **README 同步的三条替换里两条是静默 no-op** 🟡 | `re.sub` 不检查命中数 | 三处都 `subn` 并要求恰好一次;覆盖段落的终点改为第一个空行 |
+| **`kv_bytes_per_seq` 的注释在 tp>1 时是错的,且无文档** 🟡 | 闭式用未分片的 Hkv,注释却写「必须与逐算子求和一致」 | 文档写明「单序列、整机、未分片」;TP=8 用例钉住它与每卡口径的关系 |
+| **`MAX_DECODER_LAYERS` 声称与编辑器一致,实际各写一份** 🟡 | `editors.rs` 硬编码 1024 | web 直接引用 analyzer 常量;其余上限的注释写明「UI 刻意更紧,不绑定」 |
+| **`prefill_throughput_tps` 名实不符且无消费者** 🟡 | 它是序列/秒而非 tok/s;README 数据流图却说它流入指标卡 | 删除字段,README 同步 |
+| 字节格式化没有 B 档、不处理单位进位;吞吐不足 1 时显示「0」 🟢 | — | `bytes_units` 四舍五入顶到 1024 就升档;tps < 1 保留两位小数 |
+| 屋顶线 tooltip 输出原始数值对;受限类型 tooltip 英文、表格中文 🟢 | — | `fn:roofTip`;文案合并到 `charts::{phase_label, bound_zh}` |
+| `execCommandCopy` 抛异常时 textarea 留在 body 里 🟢 | — | `try / finally` |
+| README 事实漂移:矩阵 27 → 28 行、`*_throughput_tps`、测试数、中文徽章跳到英文锚点、391 KB 🟢 | — | 已逐条改正;测试数与体积改成不会过期的写法 |
+
+### 精简(删除 / 收口)
+
+- **analyzer**:`Report::prefill_throughput_tps`;`OpCost::bound` 字段 + `finalize` + `with_comm`
+  (每个算子算一次却没人读;`cost` 直接接收 `comm_s`);`OpStat.name` 改 `&'static str`
+  (来源本就是静态表,省掉逐算子的堆分配);roofline 的 `X_MIN` / `X_MAX` 与 `.min(peak)` 死逻辑;
+  `units` 的 5 个换算助手、`comm::all_reduce_s` / `all_gather_s` 降为 `pub(crate)`
+  (workspace 内零外部引用);四处上限错误文案统一。
+- **web**:`u64_in_range`(只被自己的测试调用)、`lib.rs` 的 `pub use app::App` 与重复的
+  `fmt_helpers` 测试、`phase_label` / `bound_zh` 的两份定义、只用了 `is_empty()` 的 `skipped`
+  join、无对应样式的 `card-ok`;模块全部私有(web 是 cdylib,没有 rlib 消费者;主机测试下靠
+  一个空的 `mount` 桩引用到 `App`)。
+- **资源**:CSS 里无引用的 `a` 规则、`.chart-full` / `.chart-main` / `.chart-side`、`.op-table th`
+  无效的 sticky;glue.js 的主题 `title` 样式与未被调用的 `window.rfChartPrintMode`;
+  `serde` 的 `derive` feature;`.gitignore` 的 `/dist` 与 `crates/web/.gitignore` 的 `target/`
+  (没有东西写那里),补上 `__pycache__/`。
+- **工具**:`refresh_parity.py` 与 `gen_parity.py` 重复的落盘逻辑合并为 `gen_parity.write_fixtures`;
+  `RUST_MODEL` 的裸 `KeyError` 改成带提示的 `SystemExit`。
+
+### 验证
+
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -D warnings`(host 与 wasm32)零警告;
+  117 项测试(analyzer 64 + parity 1 + readme_catalog 4 + web 48);parity 输出行不变。
+- 浏览器验收脚本扩到 35 项(原 23 项 + 12 项布局 / 可访问性 / 状态检查:左右缘对齐、
+  10 个宽度下读数不溢出且无横向滚动、1000px 下 sticky 不遮挡、焦点环、首屏后无重入动画、
+  打印保留配置行、预设选中态、编辑器焦点保留、超容量三处一致等)。
+- Python 工具:假 GenZ 解释器验证 dry-run 不落盘、补丁器三种情形(正常 / 同节后续段落不被吞 /
+  缺 parity 行必须报错)。
+
+### 同日稍后:两项遗留(parity 重生成、字体许可)
+
+- **parity fixture 重生成为 28 组**(真实 GenZ,源码克隆 `astra-sim/GenZ-LLM-Analyzer@bc2df48`,
+  venv 直接从该克隆加载 GenZ):bf16×21、fp8×1、int8×1、int4×4、fp32×1。
+  原有 21 组的数值**逐位不变**(fixture 差异为纯新增 7 行),新增的 int8 / int4 / fp32 行与
+  Qwen2.5-7B@TP8(ceil 分片)那行全部通过:
+  `parity: 28 cases, max rel err ttft=0.0000 tpot=0.0001 weights=0.0000 kv=0.0000`。
+- `tools/refresh_parity.py` 的生成段落改进:按显示宽度 80 列折行(CJK 计两列、`code` 与 ASCII 词
+  不拆、行首不留收尾标点),与两份 README 的手工折行同风格;中文用顿号、英文用
+  "A, B and C";「sub-byte 行进了自动化用例」改为按数据判断;段落末尾指向工具本身。
+  dry-run 预览、`--no-verify` 实跑各一遍;补丁器的三个情形(正常 / 同节后续段落不被吞 /
+  缺 parity 行必须报错)在临时副本上复验通过。
+- README 精度一节:「sub-byte 精度单独覆盖」的措辞更新(fixture 现已含 int4 行,专门的金标准
+  测试是额外的全精度钉守);英文 README 里那行中文的 bash 注释改英文;`parity.rs` 头注同步。
+- **字体许可**:`crates/web/assets/fonts/` 新增 `OFL-IBM-Plex.txt`、`OFL-Chakra-Petch.txt`,
+  取自 `github.com/google/fonts` 的 `ofl/ibmplexsans/OFL.txt` 与 `ofl/chakrapetch/OFL.txt`
+  (IBM Plex Sans 与 Mono 的许可文本是同一份),按官方字节原样落盘(sha256 / cmp 核对)。
+  五个 woff2 与 Fontsource 官方分发包(`@fontsource/ibm-plex-*`、`@fontsource/chakra-petch`)
+  **逐字节相同** —— 是未修改的原件,随附许可即可合规分发(自制子集会触碰保留字体名 "Plex" 的
+  OFL §3 限制)。两份 README 的许可节补了字体署名;`index.html` 的 `copy-dir` 让许可文件随
+  `dist/fonts/` 一起发布。守卫:`every_bundled_font_ships_its_license`(@font-face 的每个家族
+  都要登记许可文件且文本是 OFL 1.1;目录里不许出现无许可家族的 woff2)。
+
+### 未做(留给后续)
+
+- 审查的 Minor 中未处理:CSR 下没有 panic hook(panic 只显示 "Unreachable");数字框越界时
+  静默 clamp 且不吸附 step;分析出错时三张图整体消失;`kv_growth::option` 依赖调用方传对
+  ctx_len;`validate` 接受次正规正数;`model.rs` 两段分片前导重复;CI(debug wasm 构建可用
+  `cargo check` 代替、trunk 未钉版本、`cargo audit` / `concurrency`);没有 `Trunk.toml`;
+  release profile 可再加 `codegen-units = 1` / `strip`;Plex Sans 500 只被 tooltip 的粗体用到。
+
+## 2026-12-06 第四轮审查后的变更(报告复核 + 定向修复)
+
+第四轮审查只出报告不改代码;用户选定其中三节实施:「一、已核实的新缺陷(4 条)」、
+「二、发布前必须补的(2 条)」、「三、一项结构性改进」。建模公式与 parity 口径连续四轮无问题。
+
+### 一、已核实的缺陷(4 条,全部先写失败测试再修)
+
+- **极小正数规格让报告溢出成 inf**(`analyze.rs`):`validate` 只能穷举输入下界,
+  `flops_tflops = 1e-307` 这种正规数就能让 `compute_s` 溢出。输出侧兜底:`Ok` 的报告里所有
+  f64 必须有限,否则 `AnalysisError::Overflow { field }`。测试
+  `tiny_but_positive_specs_do_not_yield_infinite_report`(1e-307 → ttft_ms;1e-308 → ttft/tpot)。
+- **权重自己就超出容量时误报「超过容量于 ctx≈0 token」**(`kv_growth::status`):
+  交点是负数。改为先判 `weight_bytes > mem_size_bytes` → 「权重已超出每卡容量」。
+  测试 `weights_alone_over_capacity_have_their_own_note`(70B/H100/TP1)。
+- **小模型显存显示「0.00 GiB」**(`fmt::gb` 固定单位):删除 `gb`,全部走 `fmt::bytes`
+  (按阈值选单位、进位到 1024 时上调一级)。测试 `bytes_have_a_byte_unit_and_carry_at_boundaries`、
+  `tps_keeps_two_decimals_below_one`、`tiny_model_memory_is_not_rounded_to_zero`。
+  顺带:`tps` 加千分位,0 不再被拆成 "0,.00"。
+- **入场动画的 `booted` 定时器从脚本加载起算**(`glue.js`):WASM 下载 / 编译 / 挂载都算在
+  700ms 里,慢机器上 `booted` 赶在首屏渲染之前加上,入场动画整段被跳过。改为从**第一张图
+  挂载**(`rfChartInit` / `rfChartClear`)起算 900ms。
+
+### 二、发布前必须补的(2 条)
+
+- **ECharts 许可文本入库**:`crates/web/assets/js/echarts-license/{LICENSE,NOTICE,licenses/LICENSE-d3}`
+  从 npm `echarts@5.6.0` 包逐字节镜像(cmp 核对),保持包内相对布局 —— LICENSE 附录引用
+  `/licenses/LICENSE-d3`(内嵌 d3 的 BSD-3)。`index.html` 本就 `copy-dir` 整目录拷贝
+  `assets/js`,许可随构建产物发布。守卫测试 `vendored_echarts_ships_its_license_texts`:
+  bundle 里的版本串(`version="5.6.0"`,别认成 zrender 的 `version:"5.6.1"`)、三个许可文件
+  的关键内容、`copy-dir` 仍在、两份 README 都写明版本与位置。
+  纠正:上一轮报告把 ECharts 版本写成 5.6.1,实际是 **5.6.0**(5.6.1 是 zrender)。
+- **子路径部署前提**:新增 `crates/web/Trunk.toml`,只显式钉 `public_url = "/"`
+  (`[build] target` 是入口 HTML 而非 rust 三元组,不要写进去);README 部署说明补
+  `trunk build --release --public-url /Analyzer/` 与 WASM MIME 的说明。实测:
+  `--public-url /Analyzer/` 构建后 CSS/JS/WASM 全部挂在 `/Analyzer/` 下,
+  静态服务器上验收 37/37。
+
+### 三、结构性改进:`EChart` 常驻,只做增量更新
+
+- 以前整块内容区是一个 `move || match report.get()` 闭包:组件函数每次改参都重跑 → 新
+  `Effect` → 旧 cleanup dispose ECharts → `rfChartUpdate` 找不到实例 → 重新 `init`
+  (实测每次改参 `update:3, init:3`,DOM 节点其实都复用了)。
+- 现在 `app.rs` 的内容区是静态骨架:横幅 / 配置行 / 指标卡是响应式闭包,三张 `EChart`
+  常驻;option 的 Memo 在出错时为 `None`,`EChart` 只 `rfChartClear` 画布并在原位显示
+  「参数无效,暂无图表」(`.chart-wrap` + `.chart-empty`),恢复后同一实例接着 `setOption`。
+  验收:改参 30 次 **0 次 init / 0 次 dispose**;Ok/Err 来回 6 次实例不销毁。
+- 顺手关掉上轮「未做」里的「分析出错时三张图整体消失」:出错态面板保留、读数显示「—」、
+  容量标签不渲染(没有报告就没有「容量内」可说)、复制按钮与明细表隐藏。
+- `CopyButton` 组件:摘要文本在点击时才拼(`report.with_untracked`),不再每次改参都拼。
+- 打印:高度规则从 `.chart` 移到 `.chart-wrap`(300px,三图等高),仍是一页。
+
+### 验证
+
+fmt;clippy host + wasm32 零警告;120 项测试(analyzer 65 + parity 1 + catalog 4,web 50);
+浏览器验收 **37/37**(新增 `[9c]` 出错态、`[10m]` booted 定时器从首张图挂载起算;
+`[9a]`/`[9b]` 改为断言 0 次 init / dispose),根路径与 `/Analyzer/` 子路径各跑一遍;
+`[10m]` 做过突变验证(把 `scheduleBoot()` 挪回脚本加载处 → FAIL)。截图复核默认态、
+出错态、打印 PDF(一页)。验收脚本第三个参数为子路径 base。
+
+### 未做(留给后续)
+
+- 上轮「未做」里仍未动:panic hook;数字框越界 clamp;`validate` 接受次正规正数;
+  `model.rs` 重复段;CI 的若干建议;release profile;Plex Sans 500。
+- `kv_growth::option` 依赖调用方传对 ctx_len:`app.rs` 里已收口为一个 `ctx_len: Memo<u64>`
+  供 KV option / status 共用,但函数签名本身没变。
