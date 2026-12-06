@@ -253,8 +253,8 @@ input[type="range"]::-moz-range-thumb {
   margin: 0 auto;
   padding: 0.75rem 1.6rem;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-areas: "brand controls link";
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas: "brand controls";
   align-items: center;
   gap: 0.75rem 1.5rem;
 }
@@ -314,22 +314,6 @@ input[type="range"]::-moz-range-thumb {
   font-weight: 500;
   letter-spacing: 0.1em;
   color: var(--text-faint);
-}
-
-.gh-link {
-  grid-area: link;
-  justify-self: end;
-  font-family: var(--font-mono);
-  font-size: var(--fs-small);
-  color: var(--text-dim);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 0.28rem 0.75rem;
-}
-.gh-link:hover {
-  color: var(--text);
-  border-color: var(--accent);
-  text-decoration: none;
 }
 
 /* 主区:264px 侧栏 + 自适应内容 ------------------------------------------ */
@@ -768,7 +752,7 @@ html:not(.booted) .chart-row .panel { animation: rise 0.5s ease 0.2s both; }
 
 /* 响应式 ------------------------------------------------------------------ */
 
-/* 中屏:顶栏拆两行(品牌 + 链接 / 下拉),内容区变窄后卡片两列、图表上下堆叠 */
+/* 中屏:顶栏拆两行(品牌 / 下拉),内容区变窄后卡片两列、图表上下堆叠 */
 @media (max-width: 1280px) {
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .chart-row { grid-template-columns: minmax(0, 1fr); }
@@ -777,10 +761,10 @@ html:not(.booted) .chart-row .panel { animation: rise 0.5s ease 0.2s both; }
 @media (max-width: 1100px) {
   :root { --topbar-h: 8.9rem; } /* 实测两行顶栏 142px */
   .topbar-inner {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
-      "brand link"
-      "controls controls";
+      "brand"
+      "controls";
   }
   .topbar { max-width: none; }
 }
@@ -839,7 +823,6 @@ html:not(.booted) .chart-row .panel { animation: rise 0.5s ease 0.2s both; }
   }
   .topbar-inner { padding: 0 0 0.5rem; }
   .topbar,
-  .gh-link,
   .brand-sub,
   .sidebar-wrap,
   .copy-btn,

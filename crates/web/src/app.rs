@@ -150,12 +150,6 @@ pub fn App() -> impl IntoView {
                     <p class="brand-sub">"LLM 推理性能建模 · 纯 Rust · 无后端"</p>
                 </div>
                 <TopBar/>
-                <a
-                    class="gh-link"
-                    href="https://atomgit.com/luanjianhai/Analyzer"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                >"AtomGit"</a>
                 </div>
             </header>
             <div class="main">

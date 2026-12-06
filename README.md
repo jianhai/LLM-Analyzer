@@ -5,7 +5,6 @@
 **LLM inference performance modeling**
 
 <p>
-  <a href="https://atomgit.com/luanjianhai/Analyzer">AtomGit</a>&nbsp;·&nbsp;
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 

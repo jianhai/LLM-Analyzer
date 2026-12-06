@@ -5,7 +5,6 @@
 **LLM 推理性能建模**
 
 <p>
-  <a href="https://atomgit.com/luanjianhai/Analyzer">AtomGit</a>&nbsp;·&nbsp;
   <a href="README.md">English</a>
 </p>
 
