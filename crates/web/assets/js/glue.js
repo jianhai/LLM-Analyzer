@@ -15,9 +15,10 @@ const FNS = {
   },
   // 千分位整数(Task 13:y 轴 ms / x 轴 token 数)
   commaTick: (v) => Number(v).toLocaleString("en-US"),
-  // 千分位 + 2 位小数(GiB 数值)
+  // 千分位 + 2 位小数(GiB 数值)。折线系列的数据是 [x, y],item 触发时可能整个数组传进来,
+  // 直接 Number(数组) 会得到 NaN —— 取 y。
   comma2: (v) =>
-    Number(v).toLocaleString("en-US", {
+    Number(Array.isArray(v) ? v[1] : v).toLocaleString("en-US", {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }),
@@ -43,6 +44,14 @@ const FNS = {
     " token<br>每卡需求 " +
     Number(p.value[1]).toLocaleString("en-US", { maximumFractionDigits: 2 }) +
     " GiB",
+  // 屋顶线 tooltip:数据是 [强度, 可达吞吐],按散点同样的口径给出单位
+  roofTip: (p) => {
+    const v = p && p.value;
+    if (!Array.isArray(v)) return "";
+    return (
+      "<b>屋顶线</b><br>强度 " + FNS.logTick(v[0]) + " FLOP/B(片外)<br>可达 " + FNS.logTick(v[1]) + " FLOP/s"
+    );
+  },
   // roofline 散点 tooltip:原样输出数据项的 name(已是 HTML,含 <br/> 分行)。
   // ECharts 的字符串模板 "{b}" 会对值做 HTML 转义,<br/> 会被显示成字面文本。
   // name 全部由 Rust 侧用固定文案拼出,不含用户输入。
@@ -52,16 +61,19 @@ const FNS = {
 // 深色主题默认值:Rust 侧 option 只写系列色,文字/轴线基色在这里统一注入。
 // applyDefaults(base, o):叶子以 o 为准,o 未指定的键由 base 补齐。
 // 字体与 style.css 同体系:轴刻度/数字等宽,标题等宽小字(仪器风),正文 Plex Sans。
+// 文字色与字体栈必须与 style.css 的令牌同步(--text / --text-dim / --text-faint /
+// --border-strong / --font-body / --font-mono):canvas 里的字 CSS 管不到。
+// C_FAINT 曾漂成 #5c6675,在面板底色上只有 3.1:1,低于 12px 小字的 4.5:1。
 const C_TEXT = "#e8ebf2";
 const C_MUTE = "#8d97a9";
-const C_FAINT = "#5c6675";
+const C_FAINT = "#758092";
 const C_LINE = "#323949";
 const F_SANS = '"IBM Plex Sans", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
-const F_MONO = '"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace';
+// 中文标签(轴名、图例)也走等宽栈,必须带 CJK 回退,否则落到系统默认等宽字体
+const F_MONO = '"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, "PingFang SC", "Microsoft YaHei", monospace';
 const DARK_BASE = {
   backgroundColor: "transparent",
   textStyle: { color: C_MUTE, fontFamily: F_SANS },
-  title: { textStyle: { color: C_TEXT, fontFamily: F_MONO }, subtextStyle: { color: C_FAINT, fontFamily: F_MONO } },
   legend: { textStyle: { color: C_MUTE, fontFamily: F_MONO } },
   xAxis: {
     axisLabel: { color: C_MUTE, fontFamily: F_MONO },
@@ -90,8 +102,7 @@ const LIGHT_BASE = {
   animation: false, // 打印快照不应截到柱子「长到一半」的动画帧
   // 打印用不透明白底:透明 canvas 在导出 PDF 时有合成风险(透明区可能被涂黑)
   backgroundColor: "#ffffff",
-  textStyle: { color: P_MUTE, fontFamily: F_SANS },
-  title: { textStyle: { color: P_TEXT, fontFamily: F_MONO }, subtextStyle: { color: P_FAINT, fontFamily: F_MONO } },
+  textStyle: { color: P_TEXT, fontFamily: F_SANS },
   legend: { textStyle: { color: P_MUTE, fontFamily: F_MONO } },
   xAxis: {
     axisLabel: { color: P_MUTE, fontFamily: F_MONO },
@@ -120,6 +131,11 @@ function applyDefaults(base, o) {
   return r;
 }
 
+function withMotion(option) {
+  if (REDUCED_MOTION) option.animation = false;
+  return option;
+}
+
 function hydrate(o) {
   if (typeof o === "string" && o.startsWith("fn:")) {
     return FNS[o.slice(3)] || o;
@@ -140,6 +156,23 @@ function hydrate(o) {
   const LAST_RAW = new Map();
   let printMode = false;
   const themeBase = () => (printMode ? LIGHT_BASE : DARK_BASE);
+  // 用户开了「减少动效」:柱子生长、气泡扩散这类 canvas 动画一并关掉
+  // (style.css 的 prefers-reduced-motion 规则管不到 canvas 内部)
+  const REDUCED_MOTION =
+    typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // 入场动画只在首屏演一次(见 style.css 的 html:not(.booted)):从**第一张图挂载**起算,
+  // 再等入场序列演完(卡片 0.45s + 最大延迟 0.18s,面板 0.5s + 0.2s)加一点余量。
+  // 以前是从本脚本加载起算 700ms —— WASM 下载/编译/挂载都算在这 700ms 里,
+  // 机器慢一点 booted 会赶在首屏渲染之前就加上,入场动画整段被跳过。
+  const BOOT_DELAY_MS = 900;
+  let bootTimer = null;
+  function scheduleBoot() {
+    if (bootTimer !== null) return;
+    bootTimer = setTimeout(() => {
+      document.documentElement.classList.add("booted");
+      bootTimer = null;
+    }, BOOT_DELAY_MS);
+  }
 
   function getChart(id) {
     if (typeof echarts === "undefined") {
@@ -194,7 +227,8 @@ function hydrate(o) {
     LAST_RAW.set(id, option);
     const chart = echarts.getInstanceByDom(el) || echarts.init(el);
     if (resizeObserver) resizeObserver.observe(el);
-    chart.setOption(applyDefaults(themeBase(), hydrate(option)));
+    chart.setOption(withMotion(applyDefaults(themeBase(), hydrate(option))));
+    scheduleBoot();
     return true;
   };
 
@@ -202,7 +236,7 @@ function hydrate(o) {
     LAST_RAW.set(id, option);
     const chart = getChart(id);
     if (chart) {
-      chart.setOption(applyDefaults(themeBase(), hydrate(option)), true);
+      chart.setOption(withMotion(applyDefaults(themeBase(), hydrate(option))), true);
       return true;
     }
     return false;
@@ -219,6 +253,8 @@ function hydrate(o) {
     LAST_RAW.delete(id);
     const chart = getChart(id);
     if (chart) chart.clear();
+    // 首屏就是出错态(参数无效)时没有 init 可挂,入场动画的收尾从这里起算
+    scheduleBoot();
     return true;
   };
 
@@ -250,7 +286,6 @@ function hydrate(o) {
       if (zr && typeof zr.flush === "function") zr.flush();
     }
   }
-  window.rfChartPrintMode = setPrintMode; // 手动/调试入口(验收脚本也会调用)
   window.addEventListener("beforeprint", () => setPrintMode(true));
   window.addEventListener("afterprint", () => setPrintMode(false));
   if (typeof matchMedia === "function") {
@@ -273,10 +308,12 @@ function hydrate(o) {
       ta.style.top = "-1000px";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      return ok;
+      try {
+        ta.select();
+        return document.execCommand("copy");
+      } finally {
+        document.body.removeChild(ta);
+      }
     } catch (e) {
       console.error("rfCopyText: execCommand 回退失败", e);
       return false;

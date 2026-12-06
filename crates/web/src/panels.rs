@@ -15,7 +15,7 @@ pub fn TopBar() -> impl IntoView {
     let ctx_s = ctx.clone();
     view! {
         <div class="topbar">
-            <label class="field field--wide">
+            <label class="field field--model">
                 <span>"模型"</span>
                 <SelectSignal
                     value=ctx.model_key
@@ -23,7 +23,7 @@ pub fn TopBar() -> impl IntoView {
                     on_change=move |v| on_model_change(&ctx_m, v)
                 />
             </label>
-            <label class="field field--wide">
+            <label class="field field--system">
                 <span>"系统"</span>
                 <SelectSignal
                     value=ctx.system_key
@@ -34,7 +34,7 @@ pub fn TopBar() -> impl IntoView {
                     on_change=move |v| on_system_change(&ctx_s, v)
                 />
             </label>
-            <label class="field field--narrow">
+            <label class="field field--bits">
                 <span>"精度"</span>
                 <select
                     prop:value=move || bits_label(ctx.bits.get()).to_string()
@@ -49,7 +49,7 @@ pub fn TopBar() -> impl IntoView {
                     }).collect_view()}
                 </select>
             </label>
-            <label class="field field--narrow">
+            <label class="field field--tp">
                 <span>"TP"</span>
                 <select
                     prop:value=move || ctx.tp.get().to_string()
@@ -83,12 +83,24 @@ const BITS_OPTIONS: &[(Bits, &str)] = &[
     (Bits::Int2, "int2"),
 ];
 
+// 编译期提醒:Bits 新增变体时这个 match 不再穷尽、编译失败 —— 顺手把 BITS_OPTIONS 补一行。
+// 不加的话,新精度会让下拉框静默显示成 bf16(bits_label 的兜底),而实际算的是新精度。
+const _: () = match Bits::Bf16 {
+    Bits::Bf16 => (),
+    Bits::Fp8 => (),
+    Bits::Int8 => (),
+    Bits::Int4 => (),
+    Bits::Fp32 => (),
+    Bits::Fp4 => (),
+    Bits::Int2 => (),
+};
+
 fn bits_label(b: Bits) -> &'static str {
     BITS_OPTIONS
         .iter()
         .find(|(b2, _)| *b2 == b)
         .map(|(_, l)| *l)
-        .unwrap_or("bf16")
+        .expect("BITS_OPTIONS 覆盖全部 Bits 变体")
 }
 
 fn bits_from_label(label: &str) -> Option<Bits> {
@@ -133,8 +145,8 @@ fn SelectSignal(
 pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
     view! {
-        <div class="sidebar">
-            <h3 class="sidebar-title">"规模参数"</h3>
+        <section class="panel panel--side sidebar">
+            <h2 class="sidebar-title">"规模参数"</h2>
             <NumField
                 label="Batch"
                 value=ctx.batch
@@ -151,7 +163,7 @@ pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView 
                 min=64 max=4096 step=64
             />
             <ModelSummary report=report/>
-        </div>
+        </section>
     }
 }
 
@@ -166,11 +178,11 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
             {move || {
                 let m = ctx.model();
                 let bits = ctx.bits.get();
-                let weight = report.get().ok().map(|r| fmt::gb(r.weight_bytes as f64));
+                let weight = report.get().ok().map(|r| fmt::bytes(r.weight_bytes as f64));
                 view! {
                     <dl class="summary-list">
                         <dt>"参数量"</dt>
-                        <dd>{fmt::params(m.total_params() as f64)}</dd>
+                        <dd>{fmt::count(m.total_params() as f64)}</dd>
                         <dt>"KV / token"</dt>
                         <dd>{fmt::bytes(m.kv_bytes_per_token(bits))}</dd>
                         {weight.map(|w| view! {

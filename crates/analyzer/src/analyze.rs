@@ -11,18 +11,19 @@ use crate::ops::{Op, OpCategory};
 use crate::roofline::{self, Bound};
 use crate::units::{mem_bytes, mem_gb_to_bytes, Bits};
 
-/// batch 上限:超过即拒绝。远高于 Web UI 的滑杆上限(256),
-/// 给库使用者留余量,同时挡住会让 u64 规模运算溢出的输入。
+/// batch 上限:超过即拒绝。Web UI 的输入框刻意收得更紧(`crates/web/src/panels.rs`
+/// 里 NumField 的 max,256),不绑定本常量;这里给库使用者留余量,
+/// 同时挡住会让 u64 规模运算溢出的输入。
 pub const MAX_BATCH_SIZE: u64 = 4096;
-/// 输入 token 上限(256K)
+/// 输入 token 上限(256K)。同上,Web UI 的输入框上限更紧(32768)且不绑定。
 pub const MAX_INPUT_TOKENS: u64 = 262_144;
-/// 输出 token 上限(64K)
+/// 输出 token 上限(64K)。同上,Web UI 的输入框上限更紧(4096)且不绑定。
 pub const MAX_OUTPUT_TOKENS: u64 = 65_536;
 /// decoder 层数上限:算子图按层展开(每层约 8 个算子),
-/// 层数失控会直接吃光内存。上限与 Web UI 的自定义模型编辑器一致(1024),
-/// 真实模型离这个数还差两个数量级。
+/// 层数失控会直接吃光内存。Web UI 的自定义模型编辑器直接引用本常量
+/// (`crates/web/src/editors.rs`),改这里即两边同步;真实模型离这个数还差两个数量级。
 pub const MAX_DECODER_LAYERS: u64 = 1024;
-/// 张量并行度上限。Web UI 只提供 1/2/4/8;给库使用者留到 1024 的余量,
+/// 张量并行度上限。Web UI 的下拉只提供 1/2/4/8(不绑定本常量);给库使用者留到 1024 的余量,
 /// 同时挡住 u32 量级的 tp —— 那会让每次集合通信的延迟项按跳数线性叠加,
 /// 不报错地算出「TTFT ≈ 5.6×10⁸ ms」这种没有物理意义的数。
 pub const MAX_TP: u32 = 1024;
@@ -72,7 +73,8 @@ impl std::error::Error for AnalysisError {}
 /// 同名同相位算子的聚合统计
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpStat {
-    pub name: String,
+    /// 算子名,来自静态表(如 "QKV"、"up+gate")
+    pub name: &'static str,
     pub phase: Phase,
     pub category: OpCategory,
     pub count: u64,
@@ -83,12 +85,13 @@ pub struct OpStat {
     pub offchip_bytes: u64,
     pub ms: f64,
     pub bound: Bound,
+    /// 可达吞吐(FLOP/s)= 2 × macs / exec_s;exec_s 为 0 时记 0。roofline 纵轴。
+    pub attained_flops: f64,
     /// 算子强度:FLOP / **片外**字节(roofline 横轴)。片外流量为 0 时记 0。
     ///
     /// 经典 roofline 的定义就是 FLOP / DRAM 流量;驻留片上的张量不过片外带宽,
     /// 所以 `intensity × bytes ≠ 2 × macs`(分母是 `offchip_bytes`,不是 `bytes`)。
     pub intensity: f64,
-    pub attained_flops: f64,
 }
 
 /// 端到端报告
@@ -96,14 +99,17 @@ pub struct OpStat {
 pub struct Report {
     pub ttft_ms: f64,
     pub tpot_ms: f64,
-    /// prefill 阶段吞吐 = batch / TTFT,即**每秒处理的序列数**(GenZ 口径,GenZ 也把它
-    /// 标作 Tokens/s)。prefill 的 token 吞吐 = batch × input_tokens / TTFT。
-    pub prefill_throughput_tps: f64,
     /// decode 阶段吞吐 = batch / TPOT,单位 tok/s:每个解码步给每个序列产出一个 token。
     pub decode_throughput_tps: f64,
+    /// 权重占用(字节,**每卡**,已按 TP 分片)
     pub weight_bytes: u64,
+    /// KV cache 占用(字节,**每卡**,含 batch 与 GenZ 的 ⌈Hkv/tp⌉ 分片口径)
     pub kv_bytes: u64,
+    /// 单条序列在 input + output 窗口内的 KV 字节数:**整机口径,未按 TP 分片**。
+    /// 它与 `kv_bytes` 不同源:TP 整除 KV 头数时 `kv_bytes == kv_bytes_per_seq × batch ÷ tp`,
+    /// 不整除时按 ⌈Hkv/tp⌉·tp/Hkv 倍放大。
     pub kv_bytes_per_seq: u64,
+    /// 每卡总需求 = weight_bytes + kv_bytes(与 `mem_size_bytes` 比较得出 fits_in_memory)
     pub total_bytes: u64,
     pub mem_size_bytes: u64,
     pub fits_in_memory: bool,
@@ -118,6 +124,13 @@ impl Analysis {
     /// 2. 模型结构合法性(层数、头数、维度不能为 0 —— 0 层会算出「看似合理」的报告)
     /// 3. 系统规格合法性(带宽/算力必须为正,否则 roofline 除零)
     ///
+    /// 这里的检查只管输入;算术层面的兜底在 `analyze` 返回前:报告里出现非有限值即报
+    /// [`AnalysisError::Overflow`]。所以 **Ok 的报告里所有 f64 都是有限值**。
+    ///
+    /// **不做**的检查:GQA 整除(`H % Hkv == 0`)、投影维度一致性(`H × Dq == D`)、
+    /// `num_ffi ∈ {1, 2}`。GenZ 自己也不查,加了会偏离 parity;内置模型都满足,
+    /// 自定义模型违反时仍能算出一个数,只是物理上不自洽。
+    ///
     /// `reason` 是给人看的文案,与 `Display` 一致使用中文;程序化判断请用 `field`。
     fn validate(&self, m: &ModelConfig, s: &NpuSpec) -> Result<(), AnalysisError> {
         let invalid = |field: &'static str, reason: &str| {
@@ -131,16 +144,16 @@ impl Analysis {
             return invalid("batch_size", "必须 ≥ 1");
         }
         if self.batch_size > MAX_BATCH_SIZE {
-            return invalid("batch_size", "超过支持的上限");
+            return invalid("batch_size", &format!("不得超过 {MAX_BATCH_SIZE}"));
         }
         if self.input_tokens < 1 {
             return invalid("input_tokens", "必须 ≥ 1");
         }
         if self.input_tokens > MAX_INPUT_TOKENS {
-            return invalid("input_tokens", "超过支持的上限");
+            return invalid("input_tokens", &format!("不得超过 {MAX_INPUT_TOKENS}"));
         }
         if self.output_tokens > MAX_OUTPUT_TOKENS {
-            return invalid("output_tokens", "超过支持的上限");
+            return invalid("output_tokens", &format!("不得超过 {MAX_OUTPUT_TOKENS}"));
         }
         if self.tp < 1 {
             return invalid("tp", "必须 ≥ 1");
@@ -237,10 +250,12 @@ fn accumulate(
     acc: &mut HashMap<(&'static str, Phase), Acc>,
 ) -> Result<(), AnalysisError> {
     for op in ops {
-        let mut c = roofline::cost(op, sys, a.bits, a.batch_size);
-        if matches!(op, Op::Sync { .. }) {
-            c = c.with_comm(comm::sync_time_s(op, sys, a.bits, a.batch_size));
-        }
+        // 集合通信时间只有 Sync 算子有,其余算子传 0
+        let comm_s = match op {
+            Op::Sync { .. } => comm::sync_time_s(op, sys, a.bits, a.batch_size),
+            _ => 0.0,
+        };
+        let c = roofline::cost(op, sys, a.bits, a.batch_size, comm_s);
         *total_s += c.exec_s;
         let t = op.tensors(a.batch_size);
         let entry = acc.entry((op.name(), phase)).or_insert_with(|| Acc {
@@ -307,9 +322,9 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         "kv_bytes",
     )?;
     let kv_bytes = unsaturated(mem_bytes(kv_elems, a.bits), "kv_bytes")?;
-    // 闭式公式(每序列):与 Op::kv_elems 的逐算子求和必须保持一致,
-    // 见 llama8b_memory_report 测试的交叉验证。
-    // 元素数公式取自 ModelConfig::kv_elems_per_token(唯一真源,避免两处漂移)。
+    // 闭式公式(单序列、未分片):元素数取自 ModelConfig::kv_elems_per_token(唯一真源)。
+    // tp=1 时与上面 Op::kv_elems 的逐算子求和相等(llama8b_memory_report 交叉验证);
+    // tp>1 时逐算子求和按每卡 ⌈Hkv/tp⌉ 个头算,二者相差 ⌈Hkv/tp⌉·tp/Hkv 倍。
     let kv_elems_per_seq = m
         .kv_elems_per_token()
         .saturating_mul(a.input_tokens.saturating_add(out));
@@ -340,7 +355,7 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
                 0.0
             };
             OpStat {
-                name: e.name.to_string(),
+                name: e.name,
                 phase: e.phase,
                 category: e.category,
                 count: e.count,
@@ -360,11 +375,11 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
     per_op.sort_by(|x, y| {
         y.ms.total_cmp(&x.ms)
             .then_with(|| x.phase.cmp(&y.phase))
-            .then_with(|| x.name.cmp(&y.name))
+            .then_with(|| x.name.cmp(y.name))
     });
 
-    // 吞吐(GenZ 口径):batch / 相位时长(秒)。decode 下即 tok/s(每步每序列一个 token);
-    // prefill 下实为「序列/秒」(见 Report 字段文档)。
+    // 吞吐(GenZ 口径):batch / decode 步时长(秒)= tok/s(每步每序列一个 token)。
+    // prefill 侧不单列:batch / TTFT 是「序列/秒」,叫吞吐会误导,需要的调用方自己除。
     // 与 ttft_ms/tpot_ms 的换算因子 ×1000 相互抵消,直接用 bs/秒 即可。
     // 相位时长为 0 / 非有限时取 0,避免 inf 传播到 UI 与图表。
     let bs = a.batch_size as f64;
@@ -375,10 +390,27 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
             0.0
         }
     };
+    // 输出侧兜底:validate 只能穷举输入下界,追不完 —— flops_tflops = 1e-307 这种正规数
+    // 就能让 compute_s 溢出成 inf(吞吐另有守卫会归 0,但相位时长与 per_op 不会)。
+    // 约定:Ok 的报告里所有 f64 都是有限值。
+    let overflow = |field: &'static str| -> Result<Report, AnalysisError> {
+        Err(AnalysisError::Overflow { field })
+    };
+    if !ttft_s.is_finite() {
+        return overflow("ttft_ms");
+    }
+    if !tpot_s.is_finite() {
+        return overflow("tpot_ms");
+    }
+    if per_op
+        .iter()
+        .any(|o| !o.ms.is_finite() || !o.intensity.is_finite() || !o.attained_flops.is_finite())
+    {
+        return overflow("per_op");
+    }
     Ok(Report {
         ttft_ms: ttft_s * 1000.0,
         tpot_ms: tpot_s * 1000.0,
-        prefill_throughput_tps: per_second(ttft_s),
         decode_throughput_tps: per_second(tpot_s),
         weight_bytes,
         kv_bytes,
@@ -449,7 +481,6 @@ mod tests {
         // 粗检防回归(python3 金标准:ttft≈35.48ms, tpot≈4.19ms)
         assert!((1.0..200.0).contains(&r.ttft_ms), "ttft={}", r.ttft_ms);
         assert!((0.5..100.0).contains(&r.tpot_ms), "tpot={}", r.tpot_ms);
-        assert!((r.prefill_throughput_tps - 1000.0 / r.ttft_ms).abs() < 1e-9);
         assert!((r.decode_throughput_tps - 1000.0 / r.tpot_ms).abs() < 1e-9);
     }
 
@@ -471,6 +502,10 @@ mod tests {
         assert_eq!(r.weight_bytes, 2_007_498_752);
         // kv 同样分片:2·32·1·128·2304 元素 × 2B = 37,748,736 字节
         assert_eq!(r.kv_bytes, 37_748_736);
+        // kv_bytes_per_seq 是「单序列、整机」口径,不随 TP 分片:与 tp=1 时同一个值
+        assert_eq!(r.kv_bytes_per_seq, 301_989_888);
+        // Hkv=8 被 TP 8 整除时,每卡 KV == 单序列整机值 × batch ÷ tp
+        assert_eq!(r.kv_bytes as u128, r.kv_bytes_per_seq as u128 / 8);
         assert!((r.total_bytes as f64) < r.mem_size_bytes as f64);
         assert!(r.fits_in_memory);
         // "MHA AR" 只在 tp>1 时出现
@@ -994,6 +1029,41 @@ mod tests {
         );
     }
 
+    /// 输出侧兜底:`validate` 只能穷举输入下界,追不完。
+    ///
+    /// 回归:`flops_tflops = 1e-307` 是正规数(不是次正规),能通过校验,却让 compute_s
+    /// 溢出成 inf —— analyze 照样返回 Ok,报告里 ttft_ms / tpot_ms 是 inf。
+    /// 约定改为:**Ok 的报告里所有 f64 都有限**,否则报 Overflow。
+    #[test]
+    fn tiny_but_positive_specs_do_not_yield_infinite_report() {
+        let a = Analysis {
+            batch_size: 8,
+            input_tokens: 2048,
+            output_tokens: 256,
+            tp: 1,
+            bits: Bits::Bf16,
+        };
+        let mut s = h100();
+        s.flops_tflops = 1e-307;
+        let err = analyze(llama8b(), &s, &a).unwrap_err();
+        assert_eq!(err, AnalysisError::Overflow { field: "ttft_ms" });
+
+        // 只有 decode 溢出的场景:prefill 的 GEMM 行数是 batch·seq,decode 是 batch,
+        // decode 的 MACs 小三个数量级 —— 取一个恰好在两者之间的算力。
+        // (反方向「flops 极大」不会产生 inf:换算先溢出成 inf,耗时归 0。)
+        s.flops_tflops = 1e-308;
+        let err = analyze(llama8b(), &s, &a).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AnalysisError::Overflow {
+                    field: "ttft_ms" | "tpot_ms"
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
     /// 聚合来源是 HashMap(随机种子):并列项若无 tiebreaker,UI 表格行序会随机跳动。
     #[test]
     fn per_op_order_is_deterministic() {
@@ -1004,18 +1074,18 @@ mod tests {
             tp: 1,
             bits: Bits::Bf16,
         };
-        let first: Vec<(String, Phase)> = analyze(llama8b(), &h100(), &a)
+        let first: Vec<(&str, Phase)> = analyze(llama8b(), &h100(), &a)
             .unwrap()
             .per_op
             .iter()
-            .map(|o| (o.name.clone(), o.phase))
+            .map(|o| (o.name, o.phase))
             .collect();
         for _ in 0..8 {
-            let again: Vec<(String, Phase)> = analyze(llama8b(), &h100(), &a)
+            let again: Vec<(&str, Phase)> = analyze(llama8b(), &h100(), &a)
                 .unwrap()
                 .per_op
                 .iter()
-                .map(|o| (o.name.clone(), o.phase))
+                .map(|o| (o.name, o.phase))
                 .collect();
             assert_eq!(first, again);
         }

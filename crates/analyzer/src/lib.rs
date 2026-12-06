@@ -7,8 +7,8 @@ pub mod roofline;
 pub mod units;
 
 pub use analyze::{
-    analyze, Analysis, AnalysisError, OpStat, Phase, Report, MAX_BATCH_SIZE, MAX_INPUT_TOKENS,
-    MAX_OUTPUT_TOKENS, MAX_TP,
+    analyze, Analysis, AnalysisError, OpStat, Phase, Report, MAX_BATCH_SIZE, MAX_DECODER_LAYERS,
+    MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, MAX_TP,
 };
 pub use model::ModelConfig;
 pub use npu::NpuSpec;

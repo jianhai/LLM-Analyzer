@@ -49,13 +49,17 @@ fn readme_model_table_matches_code() {
                 .find(|l| l.starts_with(&format!("| {display}")))
                 .unwrap_or_else(|| panic!("{readme}: 找不到「{display}」那一行"));
 
+            // 按单元格精确比较:子串匹配下 "18.0 B".contains("8.0 B") 也为真
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let has = |want: String| cells.iter().any(|c| *c == want);
+            let (want_params, want_kv) = (format!("{params_b:.1} B"), format!("{kv_kib:.0} KiB"));
             assert!(
-                row.contains(&format!("{params_b:.1} B")),
-                "{readme}「{display}」:参数量应为 {params_b:.1} B,实际行 = {row}"
+                has(want_params.clone()),
+                "{readme}「{display}」:应有单元格恰为「{want_params}」,实际行 = {row}"
             );
             assert!(
-                row.contains(&format!("{kv_kib:.0} KiB")),
-                "{readme}「{display}」:KV/token 应为 {kv_kib:.0} KiB,实际行 = {row}"
+                has(want_kv.clone()),
+                "{readme}「{display}」:应有单元格恰为「{want_kv}」,实际行 = {row}"
             );
         }
     }

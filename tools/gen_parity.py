@@ -175,8 +175,14 @@ def emit_rust(cases, path: Path):
         return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     for c in cases:
-        model = RUST_MODEL[c["model"]]
-        system = RUST_SYSTEM[c["system"]]
+        model = RUST_MODEL.get(c["model"])
+        system = RUST_SYSTEM.get(c["system"])
+        if model is None or system is None:
+            # 裸 KeyError 只会打印一个键名,看不出该去哪张表补
+            raise SystemExit(
+                f"矩阵项没有登记 Rust 侧的名字映射: {c['model']!r} / {c['system']!r}\n"
+                "请补 RUST_MODEL / RUST_SYSTEM(两边的名字大小写并不总是一致)。"
+            )
         lines.append(
             f"    ParityCase {{ model: {rq(model)}, system: {rq(system)}, "
             f"bits: {rq(c['bits'])}, tp: {c['tp']}, batch: {c['batch']}, "
@@ -188,15 +194,20 @@ def emit_rust(cases, path: Path):
     path.write_text("\n".join(lines))
 
 
-def main():
-    python = os.environ.get("GENZ_PYTHON", sys.executable)
-    cases = collect(python)
+def write_fixtures(cases):
+    """把采集结果落盘:parity.json(审计用)+ parity_data.rs(测试 include!)。"""
     FIXDIR.mkdir(parents=True, exist_ok=True)
     (FIXDIR / "parity.json").write_text(
         json.dumps({"cases": cases}, indent=2) + "\n"
     )
     emit_rust(cases, FIXDIR / "parity_data.rs")
     print(f"wrote {len(cases)} cases -> {FIXDIR}/parity.json, parity_data.rs")
+
+
+def main():
+    python = os.environ.get("GENZ_PYTHON", sys.executable)
+    cases = collect(python)
+    write_fixtures(cases)
     print_summary(cases)
 
 

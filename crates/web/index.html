@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
@@ -14,6 +14,9 @@
   <link data-trunk rel="rust" data-type="main"/>
 </head>
 <body>
+  <noscript>
+    <p style="margin: 2rem; font-family: system-ui, sans-serif">本工具在浏览器里本地完成全部计算,需要启用 JavaScript。</p>
+  </noscript>
   <!-- 应用由 lib.rs 的 mount_to_body 直接挂到 <body>,这里不需要占位容器 -->
   <script src="js/echarts.min.js"></script>
   <script src="js/glue.js"></script>

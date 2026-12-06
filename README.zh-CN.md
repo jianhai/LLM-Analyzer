@@ -13,7 +13,7 @@
 [![Rust](https://img.shields.io/badge/Rust-stable-dea584.svg?logo=rust)](https://www.rust-lang.org)
 [![WebAssembly](https://img.shields.io/badge/WASM-no%20backend-654ff0.svg)](https://webassembly.org)
 [![Leptos](https://img.shields.io/badge/UI-Leptos%200.8-ff8f17.svg)](https://leptos.dev)
-[![GenZ parity](https://img.shields.io/badge/GenZ%20parity-max%200.01%25-3aa89b.svg)](README.md#accuracy--genz-parity)
+[![GenZ parity](https://img.shields.io/badge/GenZ%20parity-max%200.01%25-3aa89b.svg)](#精度--genz-parity)
 
 <img src="docs/images/screenshot.png" alt="LLM Roofline Analyzer 截图" width="880">
 
@@ -84,7 +84,7 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 └────────────────────────────────┬─────────────────────────────────────┘
                                  │  trunk build --release
 ┌────────────────────────────────┴─────────────────────────────────────┐
-│   crates/web/dist/ — index.html + wasm(391 KB)+ js + css + 字体       │
+│   crates/web/dist/ — index.html + wasm(≈400 KB)+ js + css + 字体       │
 │   纯静态文件:随处部署;浏览器内计算,数据不出本机。                     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -104,7 +104,7 @@ ModelConfig + NpuSpec + Analysis
   accumulate()                    按 (算子名, 相位) 聚合
           │
           ▼
-  Report { ttft_ms, tpot_ms, *_throughput_tps, weight_bytes, kv_bytes,
+  Report { ttft_ms, tpot_ms, decode_throughput_tps, weight_bytes, kv_bytes,
            kv_bytes_per_seq, total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
           │
           ├──▶ fmt::*           → 指标卡
@@ -144,17 +144,17 @@ AllReduce(环形)= 5µs + 2(N−1)·latency + 2(N−1)·(M/N)/icn_bw
 ## 精度 —— GenZ parity
 
 建模核心(屋顶线计时、环形 AllReduce/AllGather、精度乘数、TP 分片算子图)为 GenZ
-的忠实移植。每次 `cargo test` 都会核对 **21 组**由真实 GenZ 工具链生成的金标准:
+的忠实移植。每次 `cargo test` 都会核对 **28 组**由真实 GenZ 工具链生成的金标准:
 
 ```text
-parity: 21 cases, max rel err ttft=0.0000 tpot=0.0001 weights=0.0000 kv=0.0000
+parity: 28 cases, max rel err ttft=0.0000 tpot=0.0001 weights=0.0000 kv=0.0000
 ```
 
 这行是测试自己打印的 —— 用 `cargo test -p analyzer --test parity -- --nocapture` 才能看到。
 
-sub-byte 精度单独覆盖 —— 光靠 `bf16`/`fp8` **测不出**截断类 bug:这两档的每元素
-字节数是整数,而 `int4` 是 0.5 B、`int2` 是 0.25 B。有一条专门的测试把 `int4`
-路径钉在**真实 GenZ 输出**上:
+sub-byte 精度要有自己的用例 —— 光靠 `bf16`/`fp8` **测不出**截断类 bug:这两档的
+每元素字节数是整数,而 `int4` 是 0.5 B、`int2` 是 0.25 B。除了 fixture 里的 `int4`
+各行,还有一条专门的测试把一个 `int4` 用例按完整精度钉在**真实 GenZ 输出**上:
 
 ```text
 GenZ   Latency 28.116893275897436 ms   Weights 3578.5 MiB   KV 72.0 MiB
@@ -172,10 +172,10 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 `tools/gen_parity.py` 只负责生成;`tools/refresh_parity.py` 在它外面包了一层,
 顺带把本节引用的数字同步改掉,文档就不会和 fixture 脱节。
 
-生成器的矩阵覆盖 `bf16`、`fp8`、`int8`、`int4`、`fp32`。仓库里签入的 fixture
-目前是 `bf16`/`fp8` 那几行(21 组)—— 重跑一次生成器,`int8`/`int4`/`fp32` 那几行
-也会进入自动化用例(合计 27 组),和上面那条专门的 int4 金标准互为补充。
-生成器会打印新的案例数与各精度档覆盖数,**记得把本节引用的数字同步改成它打印的值**。
+生成器的矩阵覆盖 `bf16`、`fp8`、`int8`、`int4`、`fp32`。仓库里签入的 fixture 就
+是这 28 组(bf16×21、fp8×1、int8×1、int4×4、fp32×1)—— sub-byte 档位也进了自动化用
+例,和上面那条专门的 int4 金标准互为补充。重跑 `tools/refresh_parity.py` 即可重新
+生成 fixture 并同步本节引用的数字。
 
 ## 内置目录
 
@@ -298,7 +298,16 @@ cd crates/web && trunk serve      # → http://localhost:8080
 
 # 发布构建 → crates/web/dist/(纯静态文件,随处部署)
 cd crates/web && trunk build --release
+
+# 部署在子路径下(例如 Pages 的 https://<user>.github.io/Analyzer/)时,基路径必须一致,
+# 否则页面会去域名根路径找 WASM 与脚本,整页空白:
+cd crates/web && trunk build --release --public-url /Analyzer/
 ```
+
+`crates/web/Trunk.toml` 里显式钉了 `public_url = "/"`(根路径部署);子路径部署按上面
+在命令行覆盖,不要改这个文件。产物是纯静态文件,任何静态托管都能用;WASM 需以
+`Content-Type: application/wasm` 下发(多数托管与 `trunk serve` 都已如此,否则浏览器会
+退回较慢的 `instantiate` 路径并在控制台警告)。
 
 release 构建的 WASM 是 **≈400 KB**,JS 约 33 KB;整个 `dist/`(含字体与 vendored 的
 ECharts)约 1.5 MB。debug 构建大约是它的 20 倍 —— 部署时务必带 `--release`。
@@ -350,7 +359,7 @@ TP」:70B 在 H100 上 TP 8 时,权重从约 141 GB(约 131 GiB)降到每卡约 
 数字」之间唯一的防线。
 
 ```bash
-cargo test --workspace                  # 91 个测试
+cargo test --workspace                  # GenZ parity + analyzer 单测 + web 的图表/格式化测试
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -358,5 +367,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 [MIT](LICENSE)。建模公式、效率系数与精度乘数表移植自
 [GenZ-LLM-Analyzer](https://github.com/astra-sim/GenZ-LLM-Analyzer)(MIT,
-ICCAD'26 论文工具,现名 ECHELON)。`crates/web/assets/js/echarts.min.js` 为 vendored
-未修改的 [ECharts](https://echarts.apache.org/)(Apache-2.0)。
+ICCAD'26 论文工具,现名 ECHELON)。`crates/web/assets/js/echarts.min.js` 是 npm 包
+[ECharts 5.6.0](https://echarts.apache.org/) 里 `dist/echarts.min.js` 的逐字节相同副本
+(Apache-2.0,© The Apache Software Foundation)。许可原文镜像自同一个 npm 包、保持包内
+的目录布局,放在 `crates/web/assets/js/echarts-license/`(`LICENSE`、`NOTICE`,以及内嵌
+d3 代码的 BSD-3 许可 `licenses/LICENSE-d3`);`index.html` 整目录拷贝 `assets/js`,
+所以它们随每次构建一起发布。bundle 里的版本串与这一节不一致时,会有测试失败。
+
+随包分发的网页字体 —— [IBM Plex Sans](https://github.com/IBM/plex) 与
+[IBM Plex Mono](https://github.com/IBM/plex)(Copyright © 2017 IBM Corp.,保留字体名
+"Plex")、[Chakra Petch](https://github.com/m4rc1e/Chakra-Petch)(Copyright 2018 The
+Chakra Petch Project Authors)—— 是 [Fontsource](https://fontsource.org/) 发布的 latin
+子集的未修改副本,按 SIL Open Font License 1.1 分发。许可原文随字体文件放在
+`crates/web/assets/fonts/`(`OFL-IBM-Plex.txt`、`OFL-Chakra-Petch.txt`);新增字体家族
+却不带许可文件时,会有测试失败。

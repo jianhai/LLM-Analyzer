@@ -128,20 +128,36 @@ pub fn apply(ctx: &AppCtx, p: &Preset) {
     ctx.bits.set(p.bits);
 }
 
+/// 当前配置是否与预设逐项相同(预设按钮的选中态)。
+/// 自定义模型/系统生效时一律不算 —— 预设都指向内置表。
+pub fn is_active(ctx: &AppCtx, p: &Preset) -> bool {
+    ctx.custom_model.get().is_none()
+        && ctx.custom_system.get().is_none()
+        && ctx.model_key.get() == p.model
+        && ctx.system_key.get() == p.system
+        && ctx.batch.get() == p.batch
+        && ctx.in_len.get() == p.in_len
+        && ctx.out_len.get() == p.out_len
+        && ctx.tp.get() == p.tp
+        && ctx.bits.get() == p.bits
+}
+
 /// 预设按钮条(侧栏顶部):一键切换整套场景。
 #[component]
 pub fn PresetBar() -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
     view! {
-        <div class="presets">
-            <h3 class="sidebar-title">"预设场景"</h3>
+        <section class="panel panel--side presets">
+            <h2 class="sidebar-title">"预设场景"</h2>
             <div class="preset-list">
                 {PRESETS.iter().map(|p| {
                     let ctx = ctx.clone();
+                    let ctx_a = ctx.clone();
                     view! {
                         <button
                             type="button"
                             class="preset-chip"
+                            class:active=move || is_active(&ctx_a, p)
                             title=p.hint
                             on:click=move |_| apply(&ctx, p)
                         >
@@ -150,7 +166,7 @@ pub fn PresetBar() -> impl IntoView {
                     }
                 }).collect_view()}
             </div>
-        </div>
+        </section>
     }
 }
 
@@ -202,5 +218,36 @@ mod tests {
         assert_eq!(ctx.bits.get(), p.bits);
         assert!(ctx.custom_model.get().is_none());
         assert!(ctx.custom_system.get().is_none());
+    }
+
+    /// 选中态:套用某预设后恰好它为 active;改任一参数或进入自定义后不再 active。
+    #[test]
+    fn active_preset_tracks_config() {
+        let ctx = AppCtx::new();
+        assert!(
+            PRESETS.iter().all(|p| !is_active(&ctx, p)),
+            "默认配置不对应任何预设"
+        );
+        for p in PRESETS {
+            apply(&ctx, p);
+            let active: Vec<&str> = PRESETS
+                .iter()
+                .filter(|q| is_active(&ctx, q))
+                .map(|q| q.label)
+                .collect();
+            assert_eq!(active, vec![p.label], "套用 {} 后只有它处于选中态", p.label);
+        }
+        apply(&ctx, &PRESETS[0]);
+        ctx.batch.set(ctx.batch.get() + 1);
+        assert!(
+            PRESETS.iter().all(|p| !is_active(&ctx, p)),
+            "改了 batch 后不应再有选中态"
+        );
+        apply(&ctx, &PRESETS[0]);
+        ctx.custom_model.set(Some(ctx.model()));
+        assert!(
+            PRESETS.iter().all(|p| !is_active(&ctx, p)),
+            "自定义模型生效时不算选中(预设都指向内置表)"
+        );
     }
 }

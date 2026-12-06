@@ -4,7 +4,7 @@ use crate::units::{bw_gib_to_bytes, mem_multiplier, Bits};
 
 /// 环形 AllReduce 秒数。data 字节,N 个节点。
 /// GenZ collective_times.py: 5e-6 + 2(N-1)·lat + 2(N-1)·(data/N)/BW,再除 eff_comm
-pub fn all_reduce_s(data: f64, nodes: u32, sys: &NpuSpec) -> f64 {
+pub(crate) fn all_reduce_s(data: f64, nodes: u32, sys: &NpuSpec) -> f64 {
     if data == 0.0 || nodes <= 1 {
         return 0.0;
     }
@@ -16,7 +16,7 @@ pub fn all_reduce_s(data: f64, nodes: u32, sys: &NpuSpec) -> f64 {
 }
 
 /// 环形 AllGather 秒数。GenZ: 5e-6 + (N-1)·lat + (N-1)·(data/N)/BW,再除 eff_comm
-pub fn all_gather_s(data: f64, nodes: u32, sys: &NpuSpec) -> f64 {
+pub(crate) fn all_gather_s(data: f64, nodes: u32, sys: &NpuSpec) -> f64 {
     if data == 0.0 || nodes <= 1 {
         return 0.0;
     }

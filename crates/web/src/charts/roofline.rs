@@ -8,6 +8,7 @@
 //! - 算子散点:prefill/decode 两相分色,气泡大小 ∝ ms(平方根映射)
 //! - intensity==0 或 attained==0 的算子(纯通信)不画(log 轴无意义)
 
+use super::{bound_zh, phase_label};
 use analyzer::analyze::Phase;
 use analyzer::npu::NpuSpec;
 use analyzer::units::{compute_multiplier, GIB, TERA};
@@ -16,9 +17,6 @@ use serde_json::{json, Value};
 
 /// 屋顶线绘制点数
 const ROOF_POINTS: usize = 200;
-/// x 轴默认范围(decade)
-const X_MIN: f64 = 0.1;
-const X_MAX: f64 = 1e4;
 /// 气泡尺寸范围(像素直径)。
 /// 上限刻意压小:prefill 的 Logit / Attend 算子强度与耗时都很接近,
 /// 气泡太大会糊成一团,看不出是几个点。
@@ -35,37 +33,54 @@ pub fn bw_eff(sys: &NpuSpec) -> f64 {
     sys.mem_bw_gib * GIB * sys.eff_mem
 }
 
+/// 是否存在画不进 roofline 的算子(强度或吞吐为 0 的纯通信算子)。
+fn skips_any(report: &Report) -> bool {
+    report
+        .per_op
+        .iter()
+        .any(|o| o.intensity <= 0.0 || o.attained_flops <= 0.0)
+}
+
+/// 面板头副标题:精度、峰值算力与片外带宽;有通信算子(TP>1)时注明其不参与 roofline。
+pub fn subtitle(report: &Report, sys: &NpuSpec, bits: Bits) -> String {
+    format!(
+        "{} · peak {:.0} TFLOP/s · BW {:.1} TB/s{}",
+        bits.label(),
+        peak_flops(sys, bits) / TERA,
+        bw_eff(sys) / 1e12,
+        if skips_any(report) {
+            " · 通信算子不参与 roofline"
+        } else {
+            ""
+        }
+    )
+}
+
 /// 构造 roofline option。sys 为当前生效系统(Report 的算子也按同一系统/精度算出)。
 pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
     let peak = peak_flops(sys, bits);
     let bw = bw_eff(sys);
 
-    // 可画算子:强度与吞吐均 > 0(排除纯通信算子)
+    // 可画算子:强度与吞吐均 > 0(排除纯通信算子;是否有被排除的见 subtitle 的注脚)
     let plottable: Vec<_> = report
         .per_op
         .iter()
         .filter(|o| o.intensity > 0.0 && o.attained_flops > 0.0)
         .collect();
-    let skipped: String = report
-        .per_op
-        .iter()
-        .filter(|o| o.intensity <= 0.0 || o.attained_flops <= 0.0)
-        .map(|o| o.name.as_str())
-        .collect::<Vec<_>>()
-        .join("、");
 
-    // x 范围:按数据 decade 对齐(pad 整格),保证 log 轴刻度落在 10^k 上
-    let mut lo = X_MIN;
-    let mut hi = X_MAX;
+    // x 范围:按数据 decade 对齐(pad 整格),保证 log 轴刻度落在 10^k 上。
+    // 纯按数据定,不设写死的上下限 —— 上限曾是 1e4 且只会收窄,
+    // 405B 的 FFN(片外强度 ≈1.2e4)就被静默裁到图外。
+    let (mut lo, mut hi) = (1.0, 1e3);
     if !plottable.is_empty() {
         let d: Vec<_> = plottable.iter().map(|o| o.intensity.log10()).collect();
         let dmin = d.iter().cloned().fold(f64::INFINITY, f64::min);
         let dmax = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let lo2 = lo.max(10f64.powf(dmin.floor()));
-        let hi2 = hi.min(10f64.powf(dmax.ceil()));
-        if hi2 > lo2 {
-            lo = lo2;
-            hi = hi2;
+        lo = 10f64.powf(dmin.floor());
+        hi = 10f64.powf(dmax.ceil());
+        // 所有点挤在同一个 decade(log 轴 min == max 画不出来)
+        if hi <= lo {
+            hi = lo * 10.0;
         }
     }
 
@@ -79,7 +94,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
     }
     // 同样 decade 对齐,避免 log 轴出现 2.4169… 之类的非整刻度
     y_lo = 10f64.powf((y_lo.log10() - 1.0).floor()).max(1e6);
-    y_hi = 10f64.powf(y_hi.min(peak).log10().ceil());
+    y_hi = 10f64.powf(y_hi.log10().ceil());
 
     // 屋顶线:200 点
     let roof: Vec<(f64, f64)> = (0..ROOF_POINTS)
@@ -111,11 +126,11 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
                     o.name,
                     phase_label(phase),
                     crate::fmt::ms(o.ms),
-                    crate::fmt::macs(o.macs as f64),
+                    crate::fmt::count(o.macs as f64),
                     crate::fmt::bytes_short(o.offchip_bytes),
                     crate::fmt::bytes_short(o.bytes),
                     o.intensity,
-                    o.bound.label(),
+                    bound_zh(o.bound),
                 );
                 json!({
                     "value": [o.intensity, o.attained_flops],
@@ -139,26 +154,8 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         })
     };
 
-    // 图例注脚:纯通信算子不参与 roofline(不列名单,避免过长被裁切)
-    let subtitle = format!(
-        "{} · peak {:.0} TFLOP/s · BW {:.1} TB/s{}",
-        bits.label(),
-        peak / TERA,
-        bw / 1e12,
-        if skipped.is_empty() {
-            ""
-        } else {
-            " · 通信算子不参与 roofline"
-        }
-    );
-
+    // 标题/副标题由 HTML 面板头渲染(见 subtitle()),canvas 顶部只留图例
     json!({
-        "title": {
-            "text": "Roofline(每卡)",
-            "subtext": subtitle,
-            "left": "center",
-            "textStyle": { "fontSize": 14 },
-        },
         "tooltip": {
             "trigger": "item",
             // 函数 formatter:原样输出 name(含 <br/>),不经字符串模板的 HTML 转义
@@ -167,9 +164,9 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         },
         "legend": {
             "data": ["Prefill", "Decode", "Roofline"],
-            "top": 42,
+            "top": 4,
         },
-        "grid": { "left": 70, "right": 30, "top": 80, "bottom": 50 },
+        "grid": { "left": 70, "right": 30, "top": 40, "bottom": 50 },
         "xAxis": {
             "type": "log",
             "logBase": 10,
@@ -203,20 +200,14 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
                 "smooth": false,
                 "lineStyle": { "color": "#7a8291", "width": 2 },
                 "itemStyle": { "color": "#7a8291" },
-                "tooltip": { "formatter": "{c}" },
+                // 字符串模板 "{c}" 对二维数据输出的是原始数值对(「63.09,1.2e+12」),没有单位
+                "tooltip": { "formatter": "fn:roofTip" },
                 "z": 1,
             },
             scatter(Phase::Prefill, "#4f8ef7"),
             scatter(Phase::Decode, "#f0954f"),
         ],
     })
-}
-
-fn phase_label(p: Phase) -> &'static str {
-    match p {
-        Phase::Prefill => "Prefill",
-        Phase::Decode => "Decode",
-    }
 }
 
 #[cfg(test)]
@@ -227,6 +218,10 @@ mod tests {
     use analyzer::{analyze, Analysis};
 
     fn report() -> analyzer::Report {
+        report_tp(1)
+    }
+
+    fn report_tp(tp: u32) -> analyzer::Report {
         analyze(
             models::get("meta-llama/Llama-3.1-8B").unwrap(),
             &systems::get("H100_GPU").unwrap(),
@@ -234,7 +229,7 @@ mod tests {
                 batch_size: 8,
                 input_tokens: 2048,
                 output_tokens: 256,
-                tp: 1,
+                tp,
                 bits: Bits::Bf16,
             },
         )
@@ -270,40 +265,90 @@ mod tests {
         assert!((peak_flops(&sys, Bits::Fp8) / peak_flops(&sys, Bits::Bf16) - 2.0).abs() < 1e-9);
     }
 
+    /// 面板标题/副标题由 HTML(EChart 组件的 panel-head)渲染,不画进 canvas:
+    /// canvas 里的文字字体、换行与打印换色都受 ECharts 限制,且与指标卡的排版割裂。
+    #[test]
+    fn option_has_no_embedded_title() {
+        let o = option(&report(), &systems::get("H100_GPU").unwrap(), Bits::Bf16);
+        assert!(o.get("title").is_none(), "标题应由 HTML 面板头渲染");
+    }
+
+    /// 面板头副标题:精度 + 峰值 + 带宽;有通信算子(TP>1)时注明其不参与 roofline。
+    #[test]
+    fn subtitle_states_peak_and_bandwidth() {
+        let sys = systems::get("H100_GPU").unwrap();
+        let s1 = subtitle(&report(), &sys, Bits::Bf16);
+        assert!(s1.starts_with("bf16 · "), "{s1}");
+        assert!(
+            s1.contains(&format!(
+                "peak {:.0} TFLOP/s",
+                peak_flops(&sys, Bits::Bf16) / TERA
+            )),
+            "{s1}"
+        );
+        assert!(
+            s1.contains(&format!("BW {:.1} TB/s", bw_eff(&sys) / 1e12)),
+            "{s1}"
+        );
+        assert!(!s1.contains("通信"), "TP=1 没有通信算子,不该出现注脚:{s1}");
+
+        let r8 = analyze(
+            models::get("meta-llama/Llama-3.1-8B").unwrap(),
+            &sys,
+            &Analysis {
+                batch_size: 8,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 8,
+                bits: Bits::Fp8,
+            },
+        )
+        .unwrap();
+        let s8 = subtitle(&r8, &sys, Bits::Fp8);
+        assert!(s8.starts_with("fp8 · "), "{s8}");
+        assert!(s8.ends_with("通信算子不参与 roofline"), "{s8}");
+    }
+
+    /// 纯通信算子(强度或吞吐为 0)不上 roofline —— log 轴画不了 0。
+    ///
+    /// 这条测试曾空转:场景用 TP=1(根本没有通信算子,循环体一次不执行),而且取算子名用的
+    /// `lines()` 只认 `\n`,tooltip 改成 `<br/>` 分行后取到的是整段字符串,比较恒不相等。
     #[test]
     fn zero_intensity_ops_excluded() {
-        let r = report();
+        let r = report_tp(8);
         let o = option(&r, &systems::get("H100_GPU").unwrap(), Bits::Bf16);
         let excluded: Vec<&str> = r
             .per_op
             .iter()
             .filter(|op| op.intensity <= 0.0 || op.attained_flops <= 0.0)
-            .map(|op| op.name.as_str())
+            .map(|op| op.name)
             .collect();
+        assert!(
+            !excluded.is_empty(),
+            "TP=8 应存在被排除的通信算子,否则这条测试什么都没验证"
+        );
         let plotted: Vec<String> = o["series"].as_array().unwrap()[1..3]
             .iter()
             .flat_map(|s| {
                 s["data"].as_array().unwrap().iter().map(|d| {
+                    // name 的第一段(「 · 」之前)是算子名
                     d["name"]
                         .as_str()
                         .unwrap()
-                        .lines()
+                        .split(" · ")
                         .next()
                         .unwrap()
                         .to_string()
                 })
             })
             .collect();
-        for ex in excluded {
-            assert!(
-                !plotted.iter().any(|n| n == ex),
-                "{ex} should not be plotted"
-            );
+        for ex in &excluded {
+            assert!(!plotted.iter().any(|n| n == ex), "{ex} 不应被画出来");
         }
     }
 
     /// 回归:tooltip 文本曾是「17.4 ms ms」「5.02 GiB B」—— 格式串里的字面单位与
-    /// `fmt::ms` / `fmt::gb` 自带的单位叠加;而且用 `\n` 分行,但 ECharts 的 tooltip
+    /// `fmt::ms` 等格式化助手自带的单位叠加;而且用 `\n` 分行,但 ECharts 的 tooltip
     /// 容器是 `white-space:nowrap`,`\n` 不换行,整段被拉成 700px 宽的一行。
     #[test]
     fn tooltip_has_single_units_and_html_line_breaks() {
@@ -327,6 +372,59 @@ mod tests {
             o["tooltip"]["formatter"], "fn:nameTip",
             "tooltip 必须走不转义的函数 formatter"
         );
+    }
+
+    /// 坐标范围必须罩住每一个要画的点。
+    ///
+    /// 回归:横轴上界曾写死 1e4 且只会收窄。405B 的 FFN(片外强度 ≈1.2e4)在
+    /// TP=1、长上下文下被裁到图外 —— 数值全对、气泡不见了,断言 data 的测试测不出。
+    #[test]
+    fn axes_cover_every_plotted_point() {
+        let r = analyze(
+            models::get("meta-llama/Llama-3.1-405B").unwrap(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: 8,
+                input_tokens: 8192,
+                output_tokens: 1024,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        let o = option(&r, &systems::get("H100_GPU").unwrap(), Bits::Bf16);
+        let (lo, hi) = (
+            o["xAxis"]["min"].as_f64().unwrap(),
+            o["xAxis"]["max"].as_f64().unwrap(),
+        );
+        assert!(hi > 1e4, "有强度超过 1e4 的算子时横轴必须外扩,现在是 {hi}");
+        let (y_lo, y_hi) = (
+            o["yAxis"]["min"].as_f64().unwrap(),
+            o["yAxis"]["max"].as_f64().unwrap(),
+        );
+        let plottable: Vec<_> = r
+            .per_op
+            .iter()
+            .filter(|o| o.intensity > 0.0 && o.attained_flops > 0.0)
+            .collect();
+        assert!(
+            plottable.iter().any(|o| o.intensity > 1e4),
+            "场景应包含越界的点"
+        );
+        for op in plottable {
+            assert!(
+                op.intensity >= lo && op.intensity <= hi,
+                "{} 强度 {} 不在 [{lo}, {hi}]",
+                op.name,
+                op.intensity
+            );
+            assert!(
+                op.attained_flops >= y_lo && op.attained_flops <= y_hi,
+                "{} 吞吐 {:e} 不在 [{y_lo:e}, {y_hi:e}]",
+                op.name,
+                op.attained_flops
+            );
+        }
     }
 
     /// 屋顶线是上界:任何算子的可达吞吐都不得超过 min(峰值, 强度 × 片外带宽)。

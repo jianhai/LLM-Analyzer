@@ -40,10 +40,10 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
         fmt::ms(r.ttft_ms),
         fmt::ms(r.tpot_ms),
         fmt::tps(r.decode_throughput_tps),
-        fmt::gb(r.total_bytes as f64),
-        fmt::gb(r.weight_bytes as f64),
-        fmt::gb(r.kv_bytes as f64),
-        fmt::gb(r.mem_size_bytes as f64),
+        fmt::bytes(r.total_bytes as f64),
+        fmt::bytes(r.weight_bytes as f64),
+        fmt::bytes(r.kv_bytes as f64),
+        fmt::bytes(r.mem_size_bytes as f64),
         fits,
     )
 }
@@ -79,5 +79,42 @@ mod tests {
         // 纯文本:不含制表符或 ANSI 转义
         assert!(!s.contains('\t'));
         assert!(!s.contains('\u{1b}'));
+    }
+
+    /// 回归:显存曾固定按 GiB 显示两位小数,极小的自定义模型四处都是「0.00 GiB」
+    /// (和「百万级 MACs 显示成 0.00 G」同一类问题)。应跟随 `fmt::bytes` 分档。
+    #[test]
+    fn tiny_model_memory_is_not_rounded_to_zero() {
+        let ctx = AppCtx::new();
+        let mut m = ctx.model();
+        m.vocab_size = 1;
+        m.hidden_size = 64;
+        m.intermediate_size = 1;
+        m.num_ffi = 1;
+        m.num_decoder_layers = 1;
+        m.num_attention_heads = 1;
+        m.num_key_value_heads = 1;
+        m.head_dim = 1;
+        ctx.custom_model.set(Some(m));
+        let r = analyze(
+            &ctx.model(),
+            &ctx.system(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert!(r.total_bytes < 1 << 20, "场景应是不足 1 MiB 的小模型");
+        let s = summary_text(&ctx, &r);
+        let mem_line = s.lines().find(|l| l.starts_with("显存")).unwrap();
+        // 三个读数(总 / 权重 / KV)都不足 1 MiB:单位应是 KiB,整行不出现 GiB
+        assert!(
+            mem_line.contains("KiB") && !mem_line.contains("GiB"),
+            "{mem_line}"
+        );
     }
 }

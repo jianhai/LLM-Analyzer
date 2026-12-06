@@ -1,7 +1,7 @@
 /* ==========================================================================
    LLM Roofline Analyzer — 仪表级深色主题(instrument-grade)
    概念:精密测量仪器 / 坐标纸。近黑底 + 蓝图网格底纹 + 发丝线分隔,
-   数字一律等宽读数,标签一律小号大写间距字。单一强调色贯穿。
+   数字一律等宽读数,标签一律小号间距字。单一强调色贯穿。
    系列色(与 charts/*.rs 同源):Prefill #4f8ef7 / Decode #f0954f / OOM #ef5350
    ========================================================================== */
 
@@ -45,27 +45,38 @@
 
 :root {
   --bg: #0b0d12;
+  --bg-glass: rgba(11, 13, 18, 0.9);
   --bg-raised: #12151d;
   --bg-input: #0e1118;
   --border: #222734;
   --border-strong: #323949;
-  --hairline: rgba(126, 156, 255, 0.10);
+  --grid-line: rgba(126, 156, 255, 0.07);
+  --grid-line-fine: rgba(126, 156, 255, 0.03);
+  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, 0.03);
   --text: #e8ebf2;
   --text-dim: #8d97a9;
   --text-faint: #758092;
   --accent: #4f8ef7;
   --accent-soft: rgba(79, 142, 247, 0.13);
+  --selection: rgba(79, 142, 247, 0.32);
+  --ok: #3aa89b;
   --oom: #ef5350;
   --oom-soft: rgba(239, 83, 80, 0.12);
-  --prefill: #4f8ef7;
-  --decode: #f0954f;
   --radius: 8px;
   --radius-sm: 5px;
   --sidebar-w: 264px;
-  --focus-ring: 0 0 0 2px var(--accent-soft);
+  --topbar-h: 4.8rem; /* 顶栏高度(sticky 偏移用),各断点下方按实测校准 */
   --font-body: "IBM Plex Sans", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-display: "Chakra Petch", "IBM Plex Sans", "PingFang SC", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  /* 等宽栈必须带 CJK 回退:界面里大量中文标签走等宽栈,
+     没有回退时 Windows 会落到新宋体,与 Plex Mono 并排非常割裂 */
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, "PingFang SC", "Microsoft YaHei", monospace;
+  /* 字号三档:刻字标签 / 小字(副标题、表格)/ 控件正文 */
+  --fs-label: 0.72rem;
+  --fs-small: 0.78rem;
+  --fs-body: 0.85rem;
+  --fs-title: 0.95rem;
+  --fs-value: 1.6rem;
 }
 
 * { box-sizing: border-box; }
@@ -81,15 +92,22 @@ body {
   /* 坐标纸:细网格 8px + 主网格 40px,固定不滚动 */
   background-color: var(--bg);
   background-image:
-    linear-gradient(rgba(126,156,255,0.07) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(126,156,255,0.07) 1px, transparent 1px),
-    linear-gradient(rgba(126, 156, 255, 0.03) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(126, 156, 255, 0.03) 1px, transparent 1px);
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(var(--grid-line-fine) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line-fine) 1px, transparent 1px);
   background-size: 40px 40px, 40px 40px, 8px 8px, 8px 8px;
   background-attachment: fixed;
 }
 
-::selection { background: var(--accent-soft); color: var(--text); }
+::selection { background: var(--selection); color: var(--text); }
+
+/* 键盘焦点:统一用实色描边。深色底上若只用 13% 透明度的强调色光环,
+   对比度约 1.2:1,等于没有焦点指示(WCAG 2.4.7) */
+:where(a, button, summary, select, input):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 /* 细滚动条 */
 * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
@@ -107,11 +125,11 @@ input[type="number"] {
   border-radius: var(--radius);
   padding: 0.34rem 0.55rem;
   font-family: var(--font-mono);
-  font-size: 0.85rem;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  font-size: var(--fs-body);
+  transition: border-color 0.15s ease;
 }
 
-/* 自绘下拉箭头 */
+/* 自绘下拉箭头(描边色即 --text-dim;data URI 引用不了变量,改令牌时一并改) */
 select {
   appearance: none;
   -webkit-appearance: none;
@@ -123,18 +141,11 @@ select {
 }
 select:hover { border-color: var(--border-strong); }
 
-select:focus-visible,
-input[type="number"]:focus-visible {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: var(--focus-ring);
-}
-
 input[type="range"] {
   display: block;
   width: 100%;
-  margin: 0.45rem 0 0;
-  height: 18px;
+  margin: 0.3rem 0 0;
+  height: 22px;
   appearance: none;
   -webkit-appearance: none;
   background: transparent;
@@ -148,12 +159,12 @@ input[type="range"]::-webkit-slider-runnable-track {
 }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 14px;
-  height: 14px;
-  margin-top: -6px;
+  width: 16px;
+  height: 16px;
+  margin-top: -6.5px;
   background: var(--bg-raised);
   border: 2px solid var(--accent);
-  border-radius: 3px;
+  border-radius: 4px;
   transition: background 0.15s ease;
 }
 input[type="range"]::-webkit-slider-thumb:hover { background: var(--accent); }
@@ -162,17 +173,68 @@ input[type="range"]::-moz-range-track {
   background: var(--border-strong);
 }
 input[type="range"]::-moz-range-thumb {
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   background: var(--bg-raised);
   border: 2px solid var(--accent);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
+/* 面板:图表 / 侧栏卡片共用的一套「仪器面板」 ---------------------------- */
 
-/* 三区布局:sticky 顶栏 / 264px 左栏 / 自适应内容 ------------------------ */
+.panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--inset-hi);
+}
+
+.panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.7rem 1rem 0.55rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-titles { min-width: 0; }
+
+.panel-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--fs-title);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.3;
+}
+
+.panel-sub {
+  margin: 0.15rem 0 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+  color: var(--text-faint);
+}
+
+/* 状态标签(如图表的「容量内 / 超出容量」) */
+.pill {
+  flex: none;
+  margin-top: 0.1rem;
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+  letter-spacing: 0.06em;
+  color: var(--ok);
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0.08rem 0.6rem;
+}
+.pill-warn { color: var(--oom); }
+
+/* 顶栏:sticky,内容与下方主区同宽对齐 ----------------------------------- */
 
 .app { min-height: 100vh; }
 
@@ -180,17 +242,24 @@ a:hover { text-decoration: underline; }
   position: sticky;
   top: 0;
   z-index: 10;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 1rem 2rem;
-  padding: 0.8rem 1.6rem;
-  background: rgba(11, 13, 18, 0.88);
+  background: var(--bg-glass);
+  -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
 }
 
-.brand { display: flex; flex-direction: column; gap: 0.15rem; }
+.topbar-inner {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 0.75rem 1.6rem;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "brand controls link";
+  align-items: center;
+  gap: 0.75rem 1.5rem;
+}
+
+.brand { grid-area: brand; display: flex; flex-direction: column; gap: 0.15rem; }
 .brand h1 {
   margin: 0;
   font-family: var(--font-display);
@@ -211,46 +280,47 @@ a:hover { text-decoration: underline; }
 .brand-sub {
   margin: 0.1rem 0 0;
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: var(--fs-label);
   letter-spacing: 0.08em;
   color: var(--text-faint);
 }
 
+/* 四个下拉按内容长度分列宽:模型名最长,TP 最短 */
 .topbar {
-  display: flex;
-  gap: 0.9rem;
-  flex-wrap: wrap;
-  align-items: end;
+  grid-area: controls;
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.1fr) minmax(0, 0.55fr) minmax(0, 0.4fr);
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 860px;
+  justify-self: end;
 }
 
 .topbar .field {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
+  min-width: 0;
 }
+.topbar select { width: 100%; }
 
 /* 字段微标签:仪器面板刻字。
    不用 text-transform:uppercase —— 中英混排时全大写只作用于英文,
    反而与中文标签割裂;统一靠字号 + 字距表达「刻字」的克制感。 */
 .numlabel,
-.topbar .field span,
-.editor-field label span:first-child {
+.topbar .field span {
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: var(--fs-label);
   font-weight: 500;
   letter-spacing: 0.1em;
   color: var(--text-faint);
 }
 
-/* 顶栏下拉按内容分档宽度:模型/系统名长,精度与 TP 短 */
-.topbar .field--wide select { min-width: 15rem; }
-.topbar .field--narrow select { min-width: 6.2rem; }
-
 .gh-link {
-  margin-left: auto;
-  align-self: center;
+  grid-area: link;
+  justify-self: end;
   font-family: var(--font-mono);
-  font-size: 0.8rem;
+  font-size: var(--fs-small);
   color: var(--text-dim);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -262,39 +332,37 @@ a:hover { text-decoration: underline; }
   text-decoration: none;
 }
 
+/* 主区:264px 侧栏 + 自适应内容 ------------------------------------------ */
+
 .main {
   display: flex;
   gap: 1.1rem;
   align-items: flex-start;
   max-width: 1400px;
   margin: 0 auto;
-  padding: 1.3rem 1.6rem 3.5rem;
+  padding: 1.3rem 1.6rem 3rem;
 }
 
 .sidebar-wrap {
   flex: 0 0 var(--sidebar-w);
   position: sticky;
-  top: 4.8rem;
-  max-height: calc(100vh - 5.8rem);
+  top: calc(var(--topbar-h) + 1.1rem);
+  max-height: calc(100vh - var(--topbar-h) - 2rem);
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 1.1rem;
-  padding: 1rem;
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
 }
 
-.sidebar > .numfield + .numfield { margin-top: 0.9rem; }
+.panel--side { padding: 0.9rem 1rem 1rem; flex: none; }
 
 /* 侧栏小节标题 ------------------------------------------------------- */
 
 .sidebar-title {
-  margin: 0 0 0.55rem;
+  margin: 0 0 0.6rem;
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: var(--fs-label);
   font-weight: 500;
   letter-spacing: 0.12em;
   color: var(--text-faint);
@@ -302,22 +370,21 @@ a:hover { text-decoration: underline; }
 
 /* 一键预设场景 ------------------------------------------------------- */
 
-.presets { padding-bottom: 0.9rem; border-bottom: 1px solid var(--border); }
-
 .preset-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem;
+  gap: 0.4rem;
 }
 
 .preset-chip {
+  min-height: 28px;
   background: var(--bg-input);
   color: var(--text-dim);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 0.24rem 0.5rem;
+  padding: 0.25rem 0.55rem;
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: var(--fs-label);
   letter-spacing: 0.03em;
   cursor: pointer;
   transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
@@ -327,14 +394,49 @@ a:hover { text-decoration: underline; }
   border-color: var(--accent);
   background: var(--accent-soft);
 }
-.preset-chip:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+/* 当前配置恰好等于该预设 */
+.preset-chip.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* 数字字段:标签与读数同一行,滑块在其下 ------------------------------ */
+
+.sidebar .numfield + .numfield { margin-top: 0.85rem; }
+
+.numfield label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+.numfield .numlabel { flex: 1 1 auto; min-width: 0; white-space: nowrap; }
+.numfield input[type="number"] {
+  flex: none;
+  width: 6rem;
+  text-align: right;
+}
+.numfield input[type="number"].invalid {
+  border-color: var(--oom);
+  box-shadow: 0 0 0 2px var(--oom-soft);
+}
+
+.field-error {
+  display: block;
+  margin-top: 0.15rem;
+  color: var(--oom);
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
 }
 
 /* 模型概要 ----------------------------------------------------------- */
 
-.summary-block { margin-top: 1.1rem; padding-top: 0.9rem; border-top: 1px solid var(--border); }
+.summary-block {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
 
 .summary-list {
   display: grid;
@@ -342,18 +444,13 @@ a:hover { text-decoration: underline; }
   gap: 0.18rem 0.7rem;
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--fs-label);
   font-variant-numeric: tabular-nums;
 }
 .summary-list dt { color: var(--text-faint); }
 .summary-list dd { margin: 0; color: var(--text); text-align: right; }
 
-.numfield .numlabel { display: block; margin-bottom: 0.1rem; }
-.numfield input[type="number"] { width: 100%; }
-.numfield input[type="number"].invalid {
-  border-color: var(--oom);
-  box-shadow: 0 0 0 2px var(--oom-soft);
-}
+/* 内容区 ------------------------------------------------------------------ */
 
 .content {
   flex: 1 1 0;
@@ -363,21 +460,21 @@ a:hover { text-decoration: underline; }
   gap: 1.1rem;
 }
 
-/* 内容区顶栏:当前场景摘要 + 复制动作 ---------------------------------------- */
+/* 内容区顶栏:当前场景摘要 + 复制动作 */
 
 .content-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding: 0.45rem 0.2rem 0;
+  padding: 0.15rem 0.15rem 0;
 }
 
 .content-bar-note {
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--fs-small);
   letter-spacing: 0.04em;
-  color: var(--text-faint);
+  color: var(--text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -385,13 +482,14 @@ a:hover { text-decoration: underline; }
 
 .copy-btn {
   flex: 0 0 auto;
+  min-height: 30px;
   background: var(--bg-raised);
   color: var(--text-dim);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 0.3rem 0.8rem;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--fs-label);
   letter-spacing: 0.06em;
   cursor: pointer;
   transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
@@ -406,16 +504,12 @@ a:hover { text-decoration: underline; }
   color: var(--oom);
   border-color: var(--oom);
 }
-.copy-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
 
 /* 指标卡:仪器读数盘 ------------------------------------------------------ */
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 1.1rem;
 }
 
@@ -425,12 +519,13 @@ a:hover { text-decoration: underline; }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 0.95rem 1.05rem 0.85rem;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  box-shadow: var(--inset-hi);
   transition: border-color 0.18s ease, transform 0.18s ease;
-  animation: rise 0.45s ease both;
   /* 四张卡等高:副标题行数不同也不让卡片参差 */
   display: flex;
   flex-direction: column;
+  /* 读数字号随卡片宽度伸缩:nowrap 的读数在窄卡片里不会顶出边框 */
+  container-type: inline-size;
 }
 .card:hover {
   border-color: var(--border-strong);
@@ -448,14 +543,10 @@ a:hover { text-decoration: underline; }
   transition: width 0.18s ease;
 }
 .card:hover::before { width: 34px; }
-.cards .card:nth-child(1) { animation-delay: 0.03s; }
-.cards .card:nth-child(2) { animation-delay: 0.08s; }
-.cards .card:nth-child(3) { animation-delay: 0.13s; }
-.cards .card:nth-child(4) { animation-delay: 0.18s; }
 
 .card-title {
   font-family: var(--font-mono);
-  font-size: 0.64rem;
+  font-size: var(--fs-label);
   font-weight: 500;
   color: var(--text-faint);
   text-transform: uppercase;
@@ -464,7 +555,7 @@ a:hover { text-decoration: underline; }
 
 .card-value {
   font-family: var(--font-mono);
-  font-size: 1.68rem;
+  font-size: clamp(1.1rem, 9cqi, var(--fs-value));
   font-weight: 500;
   margin: 0.32rem 0 0.2rem;
   line-height: 1.15;
@@ -476,7 +567,7 @@ a:hover { text-decoration: underline; }
 
 .card-sub {
   font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: var(--fs-label);
   color: var(--text-dim);
   line-height: 1.65;
   font-variant-numeric: tabular-nums;
@@ -493,7 +584,7 @@ a:hover { text-decoration: underline; }
 .oom-badge {
   margin-top: 0.5rem;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--fs-small);
   font-weight: 500;
   color: var(--oom);
   border-left: 2px solid var(--oom);
@@ -508,62 +599,95 @@ a:hover { text-decoration: underline; }
   border-radius: var(--radius);
   padding: 0.75rem 1rem;
   font-family: var(--font-mono);
-  font-size: 0.85rem;
+  font-size: var(--fs-body);
 }
 
-/* 图表 -------------------------------------------------------------------- */
+/* 图表:标题在 HTML 面板头,画布只画图 ------------------------------------- */
 
+/* chart-wrap 定住画布高度,兼作空态注记的定位基准:参数无效时画布清空、
+   实例保留,注记盖在原位(见 EChart 组件) */
+.chart-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
 .chart {
   width: 100%;
-  height: 420px;
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
-  animation: rise 0.5s ease both;
-  animation-delay: 0.22s;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.chart-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  pointer-events: none;
 }
 
-.chart-row { display: flex; gap: 1.1rem; align-items: stretch; }
-.chart-main { flex: 2 1 0; min-width: 0; }
-.chart-side { flex: 1 1 0; min-width: 0; }
-
-.chart-full { width: 100%; }
-.chart-full .chart {
-  height: 300px;
-  animation-delay: 0.3s;
+/* Roofline 占 3/5、KV 增长占 2/5;再窄就上下堆叠(侧图要放得下四个图例项) */
+.chart-row {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 1.1rem;
+  align-items: stretch;
 }
-
-.op-table { margin-top: 0.2rem; }
-.op-table[open] {
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 0.55rem 0.85rem 0.75rem;
+.chart-row .chart-wrap {
+  flex: 1 1 auto;
+  height: 360px;
 }
+/* 分解图是内容区的直接子面板 */
+.content > .panel .chart-wrap { height: 260px; }
 
-/* 逐算子明细表:横向发丝线,数字等宽右对齐 -------------------------------- */
+/* 逐算子明细:折叠面板,头部与图表面板同一套排版 ---------------------------- */
 
 .op-table summary {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding: 0.7rem 1rem;
   cursor: pointer;
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
-  color: var(--text-faint);
-  margin: 0.4rem 0 0.5rem;
+  list-style: none;
   user-select: none;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--inset-hi);
 }
-.op-table summary:hover { color: var(--text-dim); }
-.op-table summary::marker { content: "▸ "; color: var(--accent); }
-.op-table[open] summary::marker { content: "▾ "; }
+.op-table summary::-webkit-details-marker { display: none; }
+.op-table summary::before {
+  content: "▸";
+  flex: none;
+  font-family: var(--font-mono);
+  color: var(--accent);
+}
+.op-table[open] summary::before { content: "▾"; }
+.op-table summary:hover .panel-title { color: var(--accent); }
+.op-table[open] summary {
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+.op-table-body {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 var(--radius) var(--radius);
+  padding: 0.35rem 0.85rem 0.75rem;
+  box-shadow: var(--inset-hi);
+}
+
+/* 明细表:横向发丝线,数字等宽右对齐 */
 
 .op-table table {
   border-collapse: collapse;
   width: 100%;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: var(--fs-small);
   font-variant-numeric: tabular-nums;
 }
 
@@ -573,13 +697,10 @@ a:hover { text-decoration: underline; }
   padding: 0.35rem 0.6rem;
   text-align: right;
   font-weight: 500;
-  font-size: 0.64rem;
+  font-size: var(--fs-label);
   text-transform: uppercase;
   letter-spacing: 0.1em;
   color: var(--text-faint);
-  background: var(--bg-raised);
-  position: sticky;
-  top: 0;
 }
 
 .op-table td {
@@ -596,58 +717,35 @@ a:hover { text-decoration: underline; }
 .op-table tbody tr:hover { background: var(--accent-soft); }
 .op-table tbody tr:last-child td { border-bottom: none; }
 
-/* 自定义模型/系统编辑器 --------------------------------------------------- */
+/* 自定义模型/系统编辑器(侧栏面板内的表单) -------------------------------- */
 
-.editor {
-  background: var(--bg-input);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 0.8rem 0.9rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
-
-.editor h3 {
-  margin: 0 0 0.2rem;
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
-  color: var(--text-dim);
-}
-
-.editor-field { margin: 0; }
-
-.editor-field label {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.4rem;
-}
-
-.editor-field input[type="number"] { width: 96px; }
-
-.field-error {
-  color: var(--oom);
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  display: block;
-  margin-top: 0.15rem;
+.editor .numfield + .numfield { margin-top: 0.5rem; }
+/* 编辑器的字段名很长(num_attention_heads),一行放不下就折行,不要截断 */
+.editor .numlabel {
+  white-space: normal;
+  overflow-wrap: anywhere; /* 字段名是没有断点的标识符,不加这条折不了行 */
 }
 
 .editor-derived {
-  margin-top: 0.35rem;
+  margin-top: 0.6rem;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--fs-label);
   font-variant-numeric: tabular-nums;
   color: var(--text-dim);
   border-top: 1px dashed var(--border-strong);
   padding-top: 0.5rem;
 }
 
-/* 页面载入动画 ------------------------------------------------------------ */
+/* 页面载入动画:只在首屏演一次 --------------------------------------------
+   动画若常驻在节点上,改参时重建的卡片会不停从透明淡入。
+   glue.js 在第一张图挂载、入场序列演完之后给 <html> 打上 booted。 */
+
+html:not(.booted) .cards .card { animation: rise 0.45s ease both; }
+html:not(.booted) .cards .card:nth-child(2) { animation-delay: 0.06s; }
+html:not(.booted) .cards .card:nth-child(3) { animation-delay: 0.12s; }
+html:not(.booted) .cards .card:nth-child(4) { animation-delay: 0.18s; }
+html:not(.booted) .content > .panel,
+html:not(.booted) .chart-row .panel { animation: rise 0.5s ease 0.2s both; }
 
 @keyframes rise {
   from {
@@ -660,40 +758,70 @@ a:hover { text-decoration: underline; }
   }
 }
 
+/* 连动画的延迟也一并去掉:fill-mode:both 会让元素在延迟期间停在透明态 */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
+    animation: none !important;
+    transition: none !important;
   }
 }
 
-/* 中屏:<1180px 指标卡改 2×2,避免数值被挤到换行 ----------------------- */
+/* 响应式 ------------------------------------------------------------------ */
 
-@media (max-width: 1180px) {
-  .cards { grid-template-columns: repeat(2, 1fr); }
+/* 中屏:顶栏拆两行(品牌 + 链接 / 下拉),内容区变窄后卡片两列、图表上下堆叠 */
+@media (max-width: 1280px) {
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-row { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* 窄屏降级:<900px 左栏折叠为上下堆叠 ----------------------------------- */
+@media (max-width: 1100px) {
+  :root { --topbar-h: 8.9rem; } /* 实测两行顶栏 142px */
+  .topbar-inner {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "brand link"
+      "controls controls";
+  }
+  .topbar { max-width: none; }
+}
 
+/* 窄屏:顶栏不再吸顶,侧栏不再吸顶;预设留在结果上方,
+   规模参数与编辑器排到结果之后(手机上首屏直接看到指标,细调在下方) */
 @media (max-width: 900px) {
-  /* 竖排后必须 stretch:否则 align-items:flex-start 让内容区按内容宽度收缩,
-     右侧留一大片空白 */
-  .main { flex-direction: column; align-items: stretch; }
-  .sidebar-wrap {
-    position: static;
-    max-height: none;
-    flex: 1 1 auto;
-    width: 100%;
-    overflow: visible;
+  .topbar-wrap { position: static; }
+  .main {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 1.1rem 1.1rem 2.5rem;
   }
-  .cards { grid-template-columns: repeat(2, 1fr); }
-  .chart-row { flex-direction: column; }
-  .card-value { font-size: 1.4rem; }
-  .topbar .field--wide select { min-width: 11rem; }
+  .topbar-inner { padding: 0.75rem 1.1rem; }
+  .sidebar-wrap {
+    display: contents; /* 让子面板直接参与 .main 的排序 */
+  }
+  .presets { order: 0; }
+  .content { order: 1; }
+  .sidebar { order: 2; }
+  .editor { order: 3; }
   .content-bar { flex-wrap: wrap; }
 }
 
-/* 打印/存 PDF:只留结果,去掉交互控件 ---------------------------------- */
+/* 手机:模型下拉独占一行,系统 / 精度 / TP 共享一行;配置说明允许换行 */
+@media (max-width: 640px) {
+  .topbar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .topbar .field--model { grid-column: 1 / -1; }
+  .topbar .field--system { grid-column: span 2; }
+  .content-bar-note {
+    white-space: normal;
+    overflow: visible;
+  }
+}
+
+/* 最窄:指标卡单列 —— 两列时副标题会按词折成三行 */
+@media (max-width: 560px) {
+  .cards { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 打印/存 PDF:留标题与配置行,去掉交互控件 ------------------------------- */
 
 @media print {
   :root { color-scheme: light; }
@@ -702,33 +830,68 @@ a:hover { text-decoration: underline; }
     color: #111;
     background-image: none;
   }
-  .topbar-wrap,
+  .topbar-wrap {
+    position: static;
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-bottom: 1px solid #ccc;
+  }
+  .topbar-inner { padding: 0 0 0.5rem; }
+  .topbar,
+  .gh-link,
+  .brand-sub,
   .sidebar-wrap,
   .copy-btn,
-  .content-bar,
   .foot {
     display: none !important;
   }
-  .main { display: block; max-width: none; padding: 0; }
+  /* 打印走普通块级流:grid / flex 容器跨页碎片化时,面板会被拉高出一大块空白
+     (实测 KV 面板的边框一直画到页底,画布却只占顶部 300px)。块级 + break-inside 最稳。 */
+  .main { display: block; max-width: none; padding: 0.8rem 0 0; }
+  .content { display: block; }
+  .content > * + * { margin-top: 0.6rem; }
+  .chart-row { display: block; }
+  .chart-row .panel + .panel { margin-top: 0.6rem; }
+  /* 这一行是纸面上唯一的「模型 · 系统 · TP · batch」,不能跟着交互控件一起隐藏 */
+  .content-bar { padding: 0 0 0.2rem; }
+  .content-bar-note { color: #444; }
   .card,
-  .chart,
-  .op-table[open] {
+  .panel {
     background: #fff;
     border: 1px solid #ccc;
     box-shadow: none;
     break-inside: avoid;
   }
+  .card-oom { border-color: #b3261e; box-shadow: none; }
   .card-title,
   .card-sub { color: #444; }
   .card-value { color: #111; }
   .card-value.accent { color: #1a5fd0; }
+  .panel-title { color: #111; }
+  .panel-sub { color: #444; }
+  .pill { color: #1f7a6f; }
+  .pill-warn,
+  .oom-badge { color: #b3261e; }
+  .cards { gap: 0.6rem; }
+  /* 高度定在 wrap 上(画布随之填充),三张图纸上等高 */
+  .chart-wrap { height: 300px !important; }
   /* 明细表:不隐藏,但 --text 仍是深色主题的值,必须显式改黑,
      否则白底浅字等于看不见 */
+  /* 折叠着的明细没有内容:不为一根标题条多打一页(展开后才打印表格) */
+  .op-table:not([open]) { display: none; }
+  .op-table summary,
+  .op-table-body {
+    background: #fff;
+    border-color: #ccc;
+    box-shadow: none;
+  }
+  .op-table summary .panel-title { color: #111; }
+  .op-table summary .panel-sub { color: #444; }
   .op-table td { color: #111; }
-  .op-table th { color: #444; background: #fff; }
+  .op-table th { color: #444; }
   .op-table td,
   .op-table th { border-color: #ccc; }
-  .chart { height: 320px; }
 }
 
 /* 页脚:致谢来源 ----------------------------------------------------------- */
@@ -738,7 +901,7 @@ a:hover { text-decoration: underline; }
   margin: 0 auto;
   padding: 0 1.6rem 1.6rem;
   font-family: var(--font-mono);
-  font-size: 0.7rem;
+  font-size: var(--fs-label);
   letter-spacing: 0.08em;
   color: var(--text-faint);
   text-align: center;

@@ -14,8 +14,10 @@
 //!     与单卡容量比较);Rust `Report::weight_bytes` / `kv_bytes` 同为每卡口径,
 //!     故 `rust_bytes == genz_mb * 2^20`。
 //!   - KV 窗口 = input + output token(两侧一致,已用 8B/H100/2048+256 验证 288 MiB)。
-//!   - 精度覆盖 bf16 / fp8 / int8 / int4 / fp32:sub-byte 档位(int4)的每元素
-//!     字节数是 0.5,必须用有理数换算 —— bf16/fp8 的金标准测不出这类截断。
+//!   - fixture 覆盖矩阵的全部五档:bf16 / fp8 / int8 / int4 / fp32(共 28 组,含 sub-byte
+//!     的 int4 行)。fp4 / int2 不在矩阵里,它们的内存口径只有 Rust 侧的单测;
+//!     另有一条专门的 int4 用例按完整精度钉住真实 GenZ 输出
+//!     (`analyze.rs::int4_matches_live_genz_output`)。
 
 #![cfg(test)]
 

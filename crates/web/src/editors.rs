@@ -59,11 +59,6 @@ pub fn kv_heads_invalid(num_kv_heads: u64, num_heads: u64) -> bool {
     num_kv_heads > num_heads
 }
 
-/// 整数范围校验(含端点)。
-pub fn u64_in_range(v: u64, min: u64, max: u64) -> bool {
-    v >= min && v <= max
-}
-
 /// 浮点范围校验(含端点;NaN 一律不合法)。
 pub fn f64_in_range(v: f64, min: f64, max: f64) -> bool {
     v.is_finite() && v >= min && v <= max
@@ -75,9 +70,16 @@ pub fn f64_in_range(v: f64, min: f64, max: f64) -> bool {
 #[component]
 pub fn CustomEditors() -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+    // 「是否自定义」收进 Memo:值不变就不通知下游。若在闭包里直接读 custom_model,
+    // 每次提交字段(patch → set)都会重跑闭包、整块重建表单 —— 键盘焦点掉回 body,
+    // 各字段的本地态(红框/红字)也被重置。
+    let ctx_m = ctx.clone();
+    let ctx_s = ctx.clone();
+    let model_open: Memo<bool> = Memo::new(move |_| ctx_m.custom_model.with(|c| c.is_some()));
+    let system_open: Memo<bool> = Memo::new(move |_| ctx_s.custom_system.with(|c| c.is_some()));
     view! {
-        {move || ctx.custom_model.get().is_some().then(|| view! { <ModelEditor/> }.into_any())}
-        {move || ctx.custom_system.get().is_some().then(|| view! { <SystemEditor/> }.into_any())}
+        {move || model_open.get().then(|| view! { <ModelEditor/> }.into_any())}
+        {move || system_open.get().then(|| view! { <SystemEditor/> }.into_any())}
     }
 }
 
@@ -187,7 +189,8 @@ fn model_field(
             patch_model(&ctx_s, move |m| setf(m, v));
         },
         move || {
-            if kv_bad.get() {
+            // 红字只出现在 KV 头数字段自己下面(其余字段与这条校验无关)
+            if is_kv && kv_bad.get() {
                 Some("KV 头数不能超过注意力头数")
             } else {
                 None
@@ -216,22 +219,22 @@ pub fn ModelEditor() -> impl IntoView {
     });
 
     view! {
-        <div class="editor">
-            <h3>"自定义模型"</h3>
+        <section class="panel panel--side editor">
+            <h2 class="sidebar-title">"自定义模型"</h2>
             {model_field(&ctx, kv_bad, "vocab_size", 1, 1_000_000, false, |m| m.vocab_size, |m, v| m.vocab_size = v)}
             {model_field(&ctx, kv_bad, "hidden_size", 64, 131_072, false, |m| m.hidden_size, |m, v| m.hidden_size = v)}
             {model_field(&ctx, kv_bad, "intermediate_size", 1, 1_000_000, false, |m| m.intermediate_size, |m, v| m.intermediate_size = v)}
             {model_field(&ctx, kv_bad, "num_ffi", 1, 8, false, |m| m.num_ffi, |m, v| m.num_ffi = v)}
-            {model_field(&ctx, kv_bad, "num_decoder_layers", 1, 1024, false, |m| m.num_decoder_layers, |m, v| m.num_decoder_layers = v)}
+            {model_field(&ctx, kv_bad, "num_decoder_layers", 1, analyzer::MAX_DECODER_LAYERS, false, |m| m.num_decoder_layers, |m, v| m.num_decoder_layers = v)}
             {model_field(&ctx, kv_bad, "num_attention_heads", 1, 1024, false, |m| m.num_attention_heads, |m, v| m.num_attention_heads = v)}
             {model_field(&ctx, kv_bad, "num_key_value_heads", 1, 1024, true, |m| m.num_key_value_heads, |m, v| m.num_key_value_heads = v)}
             {model_field(&ctx, kv_bad, "head_dim", 1, 512, false, |m| m.head_dim, |m, v| m.head_dim = v)}
             <div class="editor-derived">
-                {move || format!("参数量: {}", fmt::params(derived.get().0 as f64))}
+                {move || format!("参数量: {}", fmt::count(derived.get().0 as f64))}
                 <br/>
                 {move || format!("KV / token: {}", fmt::bytes(derived.get().1))}
             </div>
-        </div>
+        </section>
     }
 }
 
@@ -272,8 +275,8 @@ pub fn SystemEditor() -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
 
     view! {
-        <div class="editor">
-            <h3>"自定义系统"</h3>
+        <section class="panel panel--side editor">
+            <h2 class="sidebar-title">"自定义系统"</h2>
             {system_field(&ctx, "flops_tflops", 1.0, 1e5, 1.0, |s| s.flops_tflops, |s, v| s.flops_tflops = v)}
             {system_field(&ctx, "mem_size_gb", 1.0, 1e5, 1.0, |s| s.mem_size_gb, |s, v| s.mem_size_gb = v)}
             {system_field(&ctx, "mem_bw_gib", 1.0, 1e5, 1.0, |s| s.mem_bw_gib, |s, v| s.mem_bw_gib = v)}
@@ -283,7 +286,7 @@ pub fn SystemEditor() -> impl IntoView {
             {system_field(&ctx, "eff_compute", 0.05, 1.0, 0.05, |s| s.eff_compute, |s, v| s.eff_compute = v)}
             {system_field(&ctx, "eff_mem", 0.05, 1.0, 0.05, |s| s.eff_mem, |s, v| s.eff_mem = v)}
             {system_field(&ctx, "eff_comm", 0.05, 1.0, 0.05, |s| s.eff_comm, |s, v| s.eff_comm = v)}
-        </div>
+        </section>
     }
 }
 
@@ -307,11 +310,6 @@ mod tests {
 
     #[test]
     fn range_checks() {
-        assert!(u64_in_range(5, 1, 10));
-        assert!(u64_in_range(1, 1, 10));
-        assert!(!u64_in_range(0, 1, 10));
-        assert!(!u64_in_range(11, 1, 10));
-
         assert!(f64_in_range(0.05, 0.05, 1.0));
         assert!(f64_in_range(1.0, 0.05, 1.0));
         assert!(!f64_in_range(0.04, 0.05, 1.0));

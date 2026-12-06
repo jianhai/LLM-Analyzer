@@ -38,6 +38,12 @@ fn category_color(cat: OpCategory) -> &'static str {
         .unwrap_or("#8d97a9")
 }
 
+/// 面板头副标题(HTML 渲染,不画进 canvas)。
+pub const SUBTITLE: &str = "双面板独立量程 · 悬停查看各类占比";
+
+/// 柱宽上限(px):单类目面板默认按带宽的七成画柱,整幅图只剩两块巨大的色块。
+const BAR_MAX_WIDTH: u32 = 120;
+
 /// 面板 col 的 stack id。每个面板独占一个 —— 共用会让两个面板的段叠成一根柱。
 fn stack_id(col: usize) -> String {
     format!("panel{col}")
@@ -85,6 +91,7 @@ pub fn option(report: &Report) -> Value {
                 "stack": stack_id(col),
                 "xAxisIndex": col,
                 "yAxisIndex": col,
+                "barMaxWidth": BAR_MAX_WIDTH,
                 // 不设 barMinHeight:它对 0 值也生效,TP=1 时会给恰好为 0 的
                 // 「通信」画出一条细线,图例却把它算作通信耗时。
                 "emphasis": { "focus": "series" },
@@ -105,7 +112,7 @@ pub fn option(report: &Report) -> Value {
             "barGap": "-100%",
             "itemStyle": { "color": "transparent" },
             "tooltip": { "show": false },
-            "data": [{ "value": 0, "label": { "show": true, "position": "top",
+            "data": [{ "value": 0, "label": { "show": true, "position": "top", "distance": 6,
                 "formatter": crate::fmt::ms(*total) } }],
         }));
     }
@@ -120,28 +127,25 @@ pub fn option(report: &Report) -> Value {
             "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
         })
     };
+    // 标题/副标题由 HTML 面板头渲染(见 SUBTITLE),canvas 顶部只留图例
     json!({
-        "title": {
-            "text": "逐算子耗时分解",
-            "subtext": "双面板独立量程 · 悬停查看各类占比",
-            "left": "center",
-            "textStyle": { "fontSize": 14 },
-        },
         "tooltip": {
             "trigger": "axis",
             "formatter": "fn:brkTip",
             "confine": true,
         },
-        "legend": { "top": 46, "data": CATEGORIES.iter().map(|(c, _)| c.label()).collect::<Vec<_>>() },
+        "legend": { "top": 4, "data": CATEGORIES.iter().map(|(c, _)| c.label()).collect::<Vec<_>>() },
         "grid": [
-            { "left": 72, "width": "36%", "top": 92, "bottom": 36 },
-            { "left": "57%", "width": "36%", "top": 92, "bottom": 36 },
+            { "left": 72, "width": "36%", "top": 44, "bottom": 36 },
+            { "left": "57%", "width": "36%", "top": 44, "bottom": 36 },
         ],
         "xAxis": PHASES.iter().enumerate().map(|(col, p)| json!({
             "type": "category",
             "data": [p],
             "gridIndex": col,
             "axisLine": { "show": true },
+            // 单类目面板:两端boundary 刻度只是两个孤零零的「+」,不携带信息
+            "axisTick": { "show": false },
         })).collect::<Vec<_>>(),
         "yAxis": [y_axis(0), y_axis(1)],
         "series": series,
@@ -291,6 +295,13 @@ mod tests {
             assert_eq!(*owner, panel, "stack id「{stack}」被两个面板共用");
         }
         assert_eq!(panel_of_stack.len(), 2, "两个面板各一个 stack id");
+    }
+
+    /// 面板标题/副标题由 HTML(EChart 组件的 panel-head)渲染,option 不内嵌 title。
+    #[test]
+    fn option_has_no_embedded_title() {
+        let o = option(&report(1));
+        assert!(o.get("title").is_none(), "标题应由 HTML 面板头渲染");
     }
 
     /// 回归:通信耗时恰为 0(tp=1)时,`barMinHeight` 仍把 0 值画成一条 2px 红线,

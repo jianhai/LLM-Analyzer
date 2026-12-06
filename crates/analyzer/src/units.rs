@@ -45,7 +45,7 @@ pub fn compute_multiplier(b: Bits) -> f64 {
 /// 若直接 `mem_multiplier(bits) as u64` 会截断成 0 —— 整张算子表的访存量归零,
 /// 显存报告与「访存受限」判定全部失真。有理数表是内存口径的唯一真源,
 /// [`mem_multiplier`] 由它派生。
-pub fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
+pub(crate) fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
     match b {
         Bits::Fp32 => (4, 1),
         Bits::Bf16 => (2, 1),
@@ -62,7 +62,7 @@ pub fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
 /// 整数乘数精度(fp32/bf16/fp8/int8)的结果与整数乘法逐位相同,parity 金标准不受影响;
 /// sub-byte 精度与 GenZ 的浮点字节数相对误差 < 1 B(可忽略)。
 /// 元素数过大导致字节数超出 u64 时饱和到 u64::MAX(而不是回绕)。
-pub fn mem_bytes(elems: u64, b: Bits) -> u64 {
+pub(crate) fn mem_bytes(elems: u64, b: Bits) -> u64 {
     let (num, den) = mem_bytes_ratio(b);
     let scaled = (elems as u128) * (num as u128);
     let den = den as u128;
@@ -78,17 +78,17 @@ pub fn mem_multiplier(b: Bits) -> f64 {
 pub const TERA: f64 = 1e12; // FLOP/s 的 SI 前缀
 pub const GIB: f64 = 1_073_741_824.0; // 2^30,GenZ 带宽前缀
 
-pub fn bw_gib_to_bytes(g: f64) -> f64 {
+pub(crate) fn bw_gib_to_bytes(g: f64) -> f64 {
     g * GIB
 }
 
 /// GenZ: GB→MB→B 均为二进制
-pub fn mem_gb_to_bytes(gb: f64) -> f64 {
+pub(crate) fn mem_gb_to_bytes(gb: f64) -> f64 {
     gb * 1024.0 * 1_048_576.0
 }
 
 /// MAC/s
-pub fn tflops_to_ops_per_sec(t: f64) -> f64 {
+pub(crate) fn tflops_to_ops_per_sec(t: f64) -> f64 {
     t * TERA / 2.0
 }
 

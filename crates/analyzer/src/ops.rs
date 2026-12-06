@@ -62,7 +62,7 @@ pub enum OpCategory {
 }
 
 impl OpCategory {
-    /// 类别中文名(UI 展示用)
+    /// 类别展示名(图例与明细表用;英文短名)
     pub fn label(self) -> &'static str {
         match self {
             OpCategory::Embedding => "Embedding",

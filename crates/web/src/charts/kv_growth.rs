@@ -4,7 +4,8 @@
 //! - 两条线:权重(水平)、权重+KV(线性增长)
 //! - 每卡 KV 随上下文线性增长,增长率 = `Report.kv_bytes / ctx_len`(每卡、含 batch、
 //!   GenZ 的 ceil 分片口径),与显存卡读数**同源** —— 当前工作点 == `Report.total_bytes`
-//! - 容量虚线 + 超出交点后的红色 markArea("超出"注记)
+//! - 容量虚线(独立系列,图例可点)+ 超出交点后的红色 markArea("超出"注记);
+//!   y 轴上界始终罩住容量线 —— 「离容量还有多远」正是这张图的读数价值
 //! - 当前 (ctx_len) 工作点打标记(scatter 单点)
 
 use analyzer::units::GIB;
@@ -22,6 +23,40 @@ const POINTS: usize = 64;
 /// (如 Qwen2.5-7B 的 Hkv=4 配 TP 8)会少算一倍。
 fn kv_rate(report: &Report, ctx_len: u64) -> f64 {
     report.kv_bytes as f64 / ctx_len.max(1) as f64
+}
+
+/// 权重 + rate·ctx = 容量 的交点 ctx*;rate 为 0(没有 KV)时无交点。
+fn crossing_ctx(report: &Report, rate: f64) -> Option<f64> {
+    (rate > 0.0).then(|| (report.mem_size_bytes as f64 - report.weight_bytes as f64) / rate)
+}
+
+/// 容量状态(面板头的说明行与状态标签):`(说明, 是否超出容量)`。
+///
+/// 与图上的红色 markArea 用同一个交点:说明写「超出」⇔ 图上有红色区域 ⇔ 报告判 OOM。
+pub fn status(report: &Report, ctx_len: u64) -> (String, bool) {
+    let x_max = ctx_len.max(1) as f64;
+    if report.weight_bytes > report.mem_size_bytes {
+        // 权重自己就放不下:交点是负数,不能报成「ctx≈0 token 处超出」
+        return ("权重已超出每卡容量".to_string(), true);
+    }
+    match crossing_ctx(report, kv_rate(report, ctx_len)) {
+        Some(xc) if xc < x_max => (format!("超过容量于 ctx≈{:.0} token", xc.max(0.0)), true),
+        _ => ("全区间在容量内".to_string(), false),
+    }
+}
+
+/// 横轴上界:不小于 x 的「整刻度」(步长取 1 / 2 / 2.5 / 5 × 10^k,约 5 格)。
+/// 工作点 2304 → 2500;否则 ECharts 会在 2,000 旁边再挤一个「2,304」。
+fn nice_max(x: f64) -> f64 {
+    let raw = (x / 5.0).max(0.2);
+    let mag = 10f64.powf(raw.log10().floor());
+    let norm = raw / mag;
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
+        .into_iter()
+        .find(|n| *n >= norm - 1e-9)
+        .unwrap_or(10.0)
+        * mag;
+    (x / step).ceil() * step
 }
 
 /// 每卡需求(bytes)在 ctx 处的值(kv_rate 为每 token 增长率)。
@@ -45,14 +80,12 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
         .collect();
     let weight_line: Vec<Value> = xs.iter().map(|&x| json!([x, weight_gib])).collect();
 
-    // 交点 ctx*:weight + kv_rate·ctx = cap
-    let x_cross = if rate > 0.0 {
-        Some((report.mem_size_bytes as f64 - report.weight_bytes as f64) / rate)
-    } else {
-        None
-    };
+    // 交点 ctx*:weight + kv_rate·ctx = cap(说明文案见 status(),同一交点)
+    let x_cross = crossing_ctx(report, rate);
 
-    // markArea:超出容量的区域(从交点到 x_max)标红;y 上界取曲线与容量的较大者再放余量
+    // 横轴延伸到整刻度,红色区域一直铺到轴末端
+    let x_axis_max = nice_max(x_max);
+    // y 上界:曲线末点 / 容量 / 权重取大再放 10% 余量 —— 容量线永远在图内
     let y_top = (per_card_bytes(report, rate, x_max) / GIB)
         .max(cap_gib)
         .max(weight_gib)
@@ -60,37 +93,26 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
     let mark_area = match x_cross {
         Some(xc) if xc < x_max => json!([[
             { "xAxis": xc.max(0.0), "yAxis": 0.0 },
-            { "xAxis": x_max, "yAxis": y_top },
+            { "xAxis": x_axis_max, "yAxis": y_top },
         ]]),
         _ => json!([]),
-    };
-    let over_note = match x_cross {
-        Some(xc) if xc < x_max => {
-            format!("超过容量于 ctx≈{:.0} token 处(红色区域超出)", xc.max(0.0))
-        }
-        _ => "全区间在容量内".to_string(),
     };
 
     let cur_y = per_card_bytes(report, rate, x_max) / GIB;
 
+    // 标题/状态由 HTML 面板头渲染(见 status()),canvas 顶部只留图例
     json!({
-        "title": {
-            "text": "KV 增长(每卡)",
-            "subtext": over_note,
-            "left": "center",
-            "textStyle": { "fontSize": 14 },
-        },
         "tooltip": {
             "trigger": "item",
             "confine": true,
             "valueFormatter": "fn:comma2",
         },
-        "legend": { "top": 44, "data": ["权重", "权重+KV", "容量", "当前工作点"] },
-        "grid": { "left": 64, "right": 24, "top": 78, "bottom": 44 },
+        "legend": { "top": 4, "data": ["权重", "权重+KV", "容量", "当前工作点"] },
+        "grid": { "left": 64, "right": 24, "top": 40, "bottom": 44 },
         "xAxis": {
             "type": "value",
             "min": 0.0,
-            "max": x_max,
+            "max": x_axis_max,
             "name": "上下文长度 (token)",
             "nameLocation": "middle",
             "nameGap": 28,
@@ -101,6 +123,7 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
         "yAxis": {
             "type": "value",
             "min": 0.0,
+            "max": y_top,
             "name": "显存 (GiB)",
             "nameLocation": "middle",
             "nameGap": 38,
@@ -127,18 +150,6 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
                 "itemStyle": { "color": "#f0954f" },
                 "tooltip": { "valueFormatter": "fn:comma2" },
                 "z": 2,
-                "markLine": {
-                    "silent": true,
-                    "symbol": "none",
-                    "lineStyle": { "color": "#ef5350", "type": "dashed", "width": 2 },
-                    "label": {
-                        "formatter": "容量 {c} GiB",
-                        "position": "insideEndTop",
-                        "color": "#ef5350",
-                        "fontSize": 10,
-                    },
-                    "data": [{ "yAxis": cap_gib }],
-                },
                 "markArea": {
                     "silent": true,
                     "itemStyle": { "color": "rgba(239,83,80,0.14)" },
@@ -161,6 +172,19 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
                     "formatter": "fn:kvCurTip",
                 },
                 "z": 3,
+            },
+            // 容量线是独立系列(而非挂在权重+KV 上的 markLine):图例项才有对应的系列,
+            // 点击可以单独开关。不再在线尾标数值 —— 标在轴末端会被右缘裁掉,
+            // 而虚线正好落在「80.00」刻度上,图标(红色虚线)已说明它是容量。
+            {
+                "name": "容量",
+                "type": "line",
+                "data": [[0.0, cap_gib], [x_axis_max, cap_gib]],
+                "symbol": "none",
+                "silent": true,
+                "lineStyle": { "color": "#ef5350", "type": "dashed", "width": 2 },
+                "itemStyle": { "color": "#ef5350" },
+                "z": 1,
             },
         ],
     })
@@ -276,7 +300,8 @@ mod tests {
         let (r, ctx) = case(1);
         let o = option(&r, ctx);
         let series = o["series"].as_array().unwrap();
-        assert_eq!(series.len(), 3);
+        // 权重 / 权重+KV / 当前工作点 / 容量
+        assert_eq!(series.len(), 4);
         assert_eq!(series[0]["data"].as_array().unwrap().len(), POINTS);
         assert_eq!(series[1]["data"].as_array().unwrap().len(), POINTS);
         // 当前工作点单点,且等于曲线末点
@@ -319,5 +344,126 @@ mod tests {
         let o = option(&r, ctx);
         let area = o["series"][1]["markArea"]["data"].as_array().unwrap();
         assert!(area.is_empty());
+    }
+
+    /// 容量线必须始终可见:y 轴上界不小于容量。
+    ///
+    /// 回归:yAxis 曾只设 min,量程按曲线数据自适应到 ~18 GiB,而容量线挂在 80 GiB ——
+    /// 恰恰在「放得下」的正常情形下整条跑到图外,而「离容量还有多远」正是这张图的读数价值。
+    #[test]
+    fn y_axis_always_covers_capacity() {
+        let (r, ctx) = case(1);
+        let o = option(&r, ctx);
+        let cap = r.mem_size_bytes as f64 / GIB;
+        let max = o["yAxis"]["max"].as_f64().expect("yAxis 应显式设 max");
+        assert!(max >= cap, "y 轴上界 {max} 应不小于容量 {cap}");
+    }
+
+    /// 权重单独就超过每卡容量时(70B 放在单卡 H100 上),KV 还没开始涨就已经放不下。
+    ///
+    /// 回归:交点 (容量 − 权重) ÷ 速率 是负数,被 `max(0.0)` 截断后文案成了
+    /// 「超过容量于 ctx≈0 token」—— 读起来像「上下文为 0 就超了」,其实与 KV 无关。
+    #[test]
+    fn weights_alone_over_capacity_have_their_own_note() {
+        let r = analyze(
+            models::get("meta-llama/Llama-3.1-70B").unwrap(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert!(r.weight_bytes > r.mem_size_bytes);
+        let (text, over) = status(&r, 2048 + 256);
+        assert!(over, "权重已超容量,状态必须是「超出」");
+        assert_eq!(text, "权重已超出每卡容量");
+        // 图上的红色区域与之一致:整个 x 范围都超
+        let o = option(&r, 2048 + 256);
+        assert!(!o["series"][1]["markArea"]["data"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    /// 图例的每一项都要有同名系列。
+    ///
+    /// 回归:图例里的「容量」曾是孤儿项(图例有、系列无):渲染成灰显,点了没反应,
+    /// 读者会以为容量线被关掉了。
+    #[test]
+    fn every_legend_item_has_a_series() {
+        let (r, ctx) = case(1);
+        let o = option(&r, ctx);
+        let names: Vec<&str> = o["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        for item in o["legend"]["data"].as_array().unwrap() {
+            let item = item.as_str().unwrap();
+            assert!(names.contains(&item), "图例项「{item}」没有同名系列");
+        }
+    }
+
+    /// 横轴上界取「整刻度」:工作点 2304 时在 2,000 旁边再挤一个「2,304」很难读。
+    #[test]
+    fn x_axis_max_is_a_nice_number() {
+        assert_eq!(nice_max(2304.0), 2500.0);
+        assert_eq!(nice_max(4096.0), 5000.0);
+        assert_eq!(nice_max(320.0), 400.0);
+        assert_eq!(nice_max(1.0), 1.0); // ctx_len 的最小值
+        let o = option(&case(1).0, 2304);
+        assert_eq!(o["xAxis"]["max"].as_f64().unwrap(), 2500.0);
+    }
+
+    /// 面板标题/状态由 HTML 渲染(EChart 组件的 panel-head),option 不内嵌 title。
+    #[test]
+    fn option_has_no_embedded_title() {
+        let (r, ctx) = case(1);
+        let o = option(&r, ctx);
+        assert!(o.get("title").is_none(), "标题应由 HTML 面板头渲染");
+    }
+
+    /// 容量状态(面板头右侧的状态标签 + 说明行)。
+    ///
+    /// 文案说「超出」⇔ 图上有红色 markArea ⇔ 报告判 OOM,三者必须同一步调;
+    /// 交点 ctx* 是 (容量 − 权重) ÷ 每 token KV,用独立闭式钉住。
+    #[test]
+    fn status_agrees_with_mark_area_and_reports_crossing() {
+        let (r, ctx) = case(1);
+        let (text, over) = status(&r, ctx);
+        assert!(!over, "默认配置远在容量内:{text}");
+        assert_eq!(text, "全区间在容量内");
+
+        // 8B/H100、b=8、72K 上下文:每 token 每序列 KV = 128 KiB,
+        // 8 × 73728 × 128 KiB ≈ 73.5 GiB,加权重 ≈ 15 GiB,越过 80 GiB
+        let (batch, input_tokens, output_tokens) = (8u64, 65_536u64, 8192u64);
+        let r = analyze(
+            models::get("meta-llama/Llama-3.1-8B").unwrap(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens,
+                output_tokens,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        let ctx = input_tokens + output_tokens;
+        let (text, over) = status(&r, ctx);
+        assert!(over, "{text}");
+        assert!(!r.fits_in_memory, "状态说超出时报告必须判 OOM");
+        // 闭式:Llama-3.1-8B 每 token 每序列 KV = 2 × 32 层 × 8 头 × 128 × 2 B
+        let kv_per_token = 2u64 * 32 * 8 * 128 * 2 * batch;
+        let expect = (r.mem_size_bytes - r.weight_bytes) as f64 / kv_per_token as f64;
+        assert!(
+            text.contains(&format!("ctx≈{expect:.0} token")),
+            "交点文案应给出闭式值 {expect:.0}:{text}"
+        );
     }
 }

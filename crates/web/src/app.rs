@@ -1,18 +1,13 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
 
-use analyzer::analyze::Phase;
-
-use crate::charts::{breakdown, kv_growth, roofline};
+use crate::charts::{bound_zh, breakdown, kv_growth, phase_label, roofline};
 use crate::echart::EChart;
 use crate::editors::CustomEditors;
 use crate::fmt;
 use crate::panels::{SideBar, TopBar};
 use crate::presets::PresetBar;
 use crate::state::AppCtx;
-
-/// Err 时占位卡片的标题(与 Ok 分支的卡片一一对应)。
-const EMPTY_CARD_TITLES: &[&str] = &["TTFT", "TPOT", "吞吐", "显存"];
 
 /// 复制按钮的状态。失败态单独占一态:写入被拒绝时要如实提示,不能一律报「已复制」。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +17,11 @@ enum CopyState {
     Failed,
 }
 
-/// 主应用:顶栏 + 左栏(参数)+ 右侧内容区(指标卡)。
+/// 主应用:顶栏 + 左栏(参数)+ 右侧内容区(指标卡与图表)。
+///
+/// 内容区是**静态骨架**:横幅 / 配置行 / 指标卡是响应式闭包,三张图与它们的 `EChart`
+/// 组件常驻。改参时只有 option 的 Memo 变化,glue 走增量 `setOption` —— 图表实例不重建。
+/// (以前整块内容区是一个闭包,组件函数每次改参都重跑:三个实例先 dispose 再 init。)
 #[component]
 pub fn App() -> impl IntoView {
     let ctx = AppCtx::new();
@@ -37,7 +36,12 @@ pub fn App() -> impl IntoView {
         copied.set(CopyState::Idle);
     });
 
-    // roofline option:report(含 system/bits 依赖)+ 当前生效系统/精度 → JsValue
+    // 当前工作点的上下文长度(in + out):KV 曲线与它的状态说明共用,analyzer 内部也是这个口径
+    let ctx_len = ctx.clone();
+    let ctx_len: Memo<u64> = Memo::new(move |_| ctx_len.in_len.get() + ctx_len.out_len.get());
+
+    // 三个图表的 option 与面板头文字都从同一个 report 派生;分析出错时 option 为 None
+    // (glue 清空画布,面板头下方显示空态注记)。标题类文字走 HTML,不进 canvas。
     let ctx_opt = ctx.clone();
     let report_opt = report;
     let roof_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
@@ -48,29 +52,99 @@ pub fn App() -> impl IntoView {
         }
         Err(_) => None,
     });
-
-    // KV 增长 option:依赖 report + in/out(当前工作点 ctx = in + out)。
-    // 每卡 KV 速率取自 report 本身(含 batch 与 TP 分片),不再单独读 batch/tp。
     let ctx_opt = ctx.clone();
     let report_opt = report;
-    let kv_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
-        Ok(r) => to_js(kv_growth::option(
-            &r,
-            ctx_opt.in_len.get() + ctx_opt.out_len.get(),
-        )),
-        Err(_) => None,
+    let roof_sub: Memo<String> = Memo::new(move |_| match report_opt.get() {
+        Ok(r) => roofline::subtitle(&r, &ctx_opt.system(), ctx_opt.bits.get()),
+        Err(_) => String::new(),
     });
 
-    // 逐算子分解 option:依赖 report
+    // 每卡 KV 速率取自 report 本身(含 batch 与 TP 分片),不再单独读 batch/tp。
+    let report_opt = report;
+    let kv_len = ctx_len;
+    let kv_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
+        Ok(r) => to_js(kv_growth::option(&r, kv_len.get())),
+        Err(_) => None,
+    });
+    // 容量状态:说明行 + 右侧状态标签,同一个判定(与图上的红色区域一致)。
+    // 分析出错时两者都为空串:没有报告就没有「容量内 / 超出」可说,标签不渲染。
+    let report_opt = report;
+    let kv_len = ctx_len;
+    let kv_note: Memo<(String, bool)> = Memo::new(move |_| match report_opt.get() {
+        Ok(r) => kv_growth::status(&r, kv_len.get()),
+        Err(_) => (String::new(), false),
+    });
+    let kv_sub: Memo<String> = Memo::new(move |_| kv_note.get().0);
+    let kv_pill: Memo<(String, bool)> = Memo::new(move |_| {
+        let (note, over) = kv_note.get();
+        if note.is_empty() {
+            return (String::new(), false);
+        }
+        (if over { "超出容量" } else { "容量内" }.to_string(), over)
+    });
+
+    // 逐算子分解 option:依赖 report;副标题是固定提示
     let report_opt = report;
     let brk_opt: Memo<Option<JsValue>> = Memo::new(move |_| match report_opt.get() {
         Ok(r) => to_js(breakdown::option(&r)),
         Err(_) => None,
     });
+    let brk_sub: Memo<String> = Memo::new(move |_| breakdown::SUBTITLE.to_string());
+
+    // 配置说明行(「模型 · 系统 · TP · batch」)读的是输入信号,与 report 是否出错无关
+    let ctx_note = ctx.clone();
+    let config_note = move || {
+        format!(
+            "{} · {} · TP {} · batch {}",
+            ctx_note.model().name,
+            ctx_note.system().name,
+            ctx_note.tp.get(),
+            ctx_note.batch.get()
+        )
+    };
+
+    // 指标卡:Ok / Err 两种状态共用同一套视图类型,改参时 Leptos 原地重建、不换节点
+    let ctx_cards = ctx.clone();
+    let report_cards = report;
+    let cards = move || {
+        let r = report_cards.get().ok();
+        let (in_len, out_len, batch, tp) = (
+            ctx_cards.in_len.get(),
+            ctx_cards.out_len.get(),
+            ctx_cards.batch.get(),
+            ctx_cards.tp.get(),
+        );
+        // 出错时读数显示「—」,副标题照写 —— 说明是哪组参数无效
+        let value = |f: &dyn Fn(&analyzer::Report) -> String| {
+            r.as_ref().map(f).unwrap_or_else(|| "—".to_string())
+        };
+        view! {
+            <div class="cards">
+                <MetricCard
+                    title="TTFT"
+                    value=value(&|r| fmt::ms(r.ttft_ms))
+                    sub=Some(format!("prefill {in_len} tok × {batch} seq"))
+                />
+                <MetricCard
+                    title="TPOT"
+                    value=value(&|r| fmt::ms(r.tpot_ms))
+                    sub=Some(format!("decode {out_len} tok × {batch} seq"))
+                />
+                <MetricCard
+                    title="吞吐"
+                    emph=true
+                    value=value(&|r| format!("{} tok/s", fmt::tps(r.decode_throughput_tps)))
+                    sub=Some(format!("batch {batch} · TP {tp}"))
+                />
+                <MemCard report=r.clone()/>
+            </div>
+        }
+    };
 
     view! {
         <div class="app">
             <header class="topbar-wrap">
+                <div class="topbar-inner">
                 <div class="brand">
                     <h1>"LLM Roofline Analyzer"</h1>
                     <p class="brand-sub">"LLM 推理性能建模 · 纯 Rust · 无后端"</p>
@@ -82,6 +156,7 @@ pub fn App() -> impl IntoView {
                     target="_blank"
                     rel="noopener noreferrer"
                 >"AtomGit"</a>
+                </div>
             </header>
             <div class="main">
                 <aside class="sidebar-wrap">
@@ -89,101 +164,41 @@ pub fn App() -> impl IntoView {
                     <SideBar report=report/>
                     <CustomEditors/>
                 </aside>
-                <section class="content">
-                    {move || match report.get() {
-                        Err(msg) => view! {
-                            <div class="banner error">{msg}</div>
-                            <div class="cards">
-                                {EMPTY_CARD_TITLES.iter().map(|t| {
-                                    view! { <MetricCard title=t value="—".to_string()/> }
-                                }).collect_view()}
-                            </div>
-                        }
-                        .into_any(),
-                        Ok(r) => {
-                            let in_len = ctx.in_len.get();
-                            let out_len = ctx.out_len.get();
-                            let batch = ctx.batch.get();
-                            let tp = ctx.tp.get();
-                            let summary = crate::summary::summary_text(&ctx, &r);
-                            view! {
-                            <div class="content-bar">
-                                <span class="content-bar-note">
-                                    {format!(
-                                        "{} · {} · TP {} · batch {}",
-                                        ctx.model().name,
-                                        ctx.system().name,
-                                        tp,
-                                        batch,
-                                    )}
-                                </span>
-                                <button
-                                    type="button"
-                                    class="copy-btn"
-                                    class:copy-failed=move || copied.get() == CopyState::Failed
-                                    title="把当前配置与指标复制为纯文本"
-                                    on:click=move |_| {
-                                        // 结果由 JS 侧回调告知:写入被拒绝时如实报失败
-                                        let copied = copied;
-                                        crate::clipboard::copy_text(&summary, move |ok| {
-                                            copied.set(if ok {
-                                                CopyState::Done
-                                            } else {
-                                                CopyState::Failed
-                                            });
-                                        });
-                                    }
-                                >
-                                    {move || match copied.get() {
-                                        CopyState::Idle => "复制摘要",
-                                        CopyState::Done => "已复制 ✓",
-                                        CopyState::Failed => "复制失败",
-                                    }}
-                                </button>
-                            </div>
-                            <div class="cards">
-                                <MetricCard
-                                    title="TTFT"
-                                    value=fmt::ms(r.ttft_ms)
-                                    sub=Some(format!("prefill {in_len} tok × {batch} seq"))
-                                />
-                                <MetricCard
-                                    title="TPOT"
-                                    value=fmt::ms(r.tpot_ms)
-                                    sub=Some(format!("decode {out_len} tok × {batch} seq"))
-                                />
-                                <MetricCard
-                                    title="吞吐"
-                                    value=format!("{} tok/s", fmt::tps(r.decode_throughput_tps))
-                                    sub=Some(format!("batch {batch} · TP {tp}"))
-                                    emph=true
-                                />
-                                <MemCard
-                                    total_bytes=r.total_bytes
-                                    weight_bytes=r.weight_bytes
-                                    kv_bytes=r.kv_bytes
-                                    kv_bytes_per_seq=r.kv_bytes_per_seq
-                                    mem_size_bytes=r.mem_size_bytes
-                                    fits=r.fits_in_memory
-                                />
-                            </div>
-                            <div class="chart-row">
-                                <div class="chart-main">
-                                    <EChart id="roofline".to_string() label="Roofline 图:算子强度与可达吞吐" option=roof_opt/>
-                                </div>
-                                <div class="chart-side">
-                                    <EChart id="kvgrowth".to_string() label="KV 增长曲线:每卡显存随上下文长度的变化" option=kv_opt/>
-                                </div>
-                            </div>
-                            <div class="chart-full">
-                                <EChart id="breakdown".to_string() label="逐算子耗时分解:Prefill 与 Decode 各类算子占比" option=brk_opt/>
-                            </div>
-                            <OpTable per_op=r.per_op.clone()/>
-                        }
-                        }
-                        .into_any(),
-                    }}
-                </section>
+                <main class="content">
+                    {move || report.get().err().map(|msg| view! {
+                        <div class="banner error" role="alert">{msg}</div>
+                    })}
+                    <div class="content-bar">
+                        <span class="content-bar-note">{config_note}</span>
+                        {move || report.get().is_ok().then(|| view! { <CopyButton report=report copied=copied/> })}
+                    </div>
+                    {cards}
+                    <div class="chart-row">
+                        <EChart
+                            id="roofline".to_string()
+                            label="Roofline 图:算子强度与可达吞吐"
+                            title="Roofline(每卡)"
+                            sub=roof_sub
+                            option=roof_opt
+                        />
+                        <EChart
+                            id="kvgrowth".to_string()
+                            label="KV 增长曲线:每卡显存随上下文长度的变化"
+                            title="KV 增长(每卡)"
+                            sub=kv_sub
+                            pill=Some(kv_pill)
+                            option=kv_opt
+                        />
+                    </div>
+                    <EChart
+                        id="breakdown".to_string()
+                        label="逐算子耗时分解:Prefill 与 Decode 各类算子占比"
+                        title="逐算子耗时分解"
+                        sub=brk_sub
+                        option=brk_opt
+                    />
+                    {move || report.get().ok().map(|r| view! { <OpTable per_op=r.per_op/> })}
+                </main>
             </div>
             <footer class="foot">
                 <span>"灵感来自于 "</span>
@@ -206,16 +221,57 @@ fn to_js(v: serde_json::Value) -> Option<JsValue> {
         .ok()
 }
 
+/// 复制摘要按钮。摘要文本在**点击时**才拼(以前每次改参都拼一遍)。
+#[component]
+fn CopyButton(
+    report: Memo<Result<analyzer::Report, String>>,
+    copied: RwSignal<CopyState>,
+) -> impl IntoView {
+    let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
+    view! {
+        <button
+            type="button"
+            class="copy-btn"
+            class:copy-failed=move || copied.get() == CopyState::Failed
+            title="把当前配置与指标复制为纯文本"
+            on:click=move |_| {
+                let text = report.with_untracked(|r| match r {
+                    Ok(r) => crate::summary::summary_text(&ctx, r),
+                    // 按钮只在分析成功时渲染;真到了这里,把出错原因复制出去也有用
+                    Err(msg) => msg.clone(),
+                });
+                // 结果由 JS 侧回调告知:写入被拒绝时如实报失败
+                crate::clipboard::copy_text(&text, move |ok| {
+                    copied.set(if ok {
+                        CopyState::Done
+                    } else {
+                        CopyState::Failed
+                    });
+                });
+            }
+        >
+            <span aria-live="polite">
+                {move || match copied.get() {
+                    CopyState::Idle => "复制摘要",
+                    CopyState::Done => "已复制 ✓",
+                    CopyState::Failed => "复制失败",
+                }}
+            </span>
+        </button>
+    }
+}
+
 /// 逐算子明细表(<details> 可折叠)。per_op 已按 ms 降序。
+/// 组件只在分析成功时挂载;改参时同类型原地重建,展开态不会丢。
 #[component]
 fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
     fn row(op_stat: analyzer::OpStat) -> impl IntoView {
         view! {
             <tr>
-                <td>{op_stat.name.clone()}</td>
+                <td>{op_stat.name}</td>
                 <td>{phase_label(op_stat.phase)}</td>
                 <td>{op_stat.count.to_string()}</td>
-                <td>{fmt::macs(op_stat.macs as f64)}</td>
+                <td>{fmt::count(op_stat.macs as f64)}</td>
                 <td>{fmt::bytes_short(op_stat.bytes)}</td>
                 <td>{fmt::ms(op_stat.ms)}</td>
                 <td>{bound_zh(op_stat.bound)}</td>
@@ -224,7 +280,11 @@ fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
     }
     view! {
         <details class="op-table">
-            <summary>"逐算子明细"</summary>
+            <summary>
+                <span class="panel-title">"逐算子明细"</span>
+                <span class="panel-sub">"按耗时降序 · 点击展开"</span>
+            </summary>
+            <div class="op-table-body">
             <table>
                 <thead>
                     <tr>
@@ -238,28 +298,13 @@ fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
                     </tr>
                 </thead>
                 <tbody>
-                    <For each=move || per_op.clone() key=|o| (o.name.clone(), o.phase) let(op_stat)>
+                    <For each=move || per_op.clone() key=|o| (o.name, o.phase) let(op_stat)>
                         {row(op_stat)}
                     </For>
                 </tbody>
             </table>
+            </div>
         </details>
-    }
-}
-
-fn phase_label(p: Phase) -> &'static str {
-    match p {
-        Phase::Prefill => "Prefill",
-        Phase::Decode => "Decode",
-    }
-}
-
-fn bound_zh(b: analyzer::Bound) -> &'static str {
-    use analyzer::Bound;
-    match b {
-        Bound::Compute => "计算受限",
-        Bound::Memory => "访存受限",
-        Bound::Comm => "通信",
     }
 }
 
@@ -282,41 +327,37 @@ fn MetricCard(
 }
 
 /// 显存卡:总量 + 权重/KV 拆分 + 每卡容量;OOM 时红边提示。
+/// 报告为 None(分析出错)时只显示「—」。
 #[component]
-fn MemCard(
-    total_bytes: u64,
-    weight_bytes: u64,
-    kv_bytes: u64,
-    kv_bytes_per_seq: u64,
-    mem_size_bytes: u64,
-    fits: bool,
-) -> impl IntoView {
+fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl IntoView {
+    let fits = report.as_ref().map(|r| r.fits_in_memory).unwrap_or(true);
     view! {
-        <div class=if fits { "card card-ok" } else { "card card-oom" }>
+        <div class=if fits { "card" } else { "card card-oom" }>
             <div class="card-title">"显存"</div>
-            <div class="card-value">{fmt::gb(total_bytes as f64)}</div>
-            <div class="card-sub">
-                {format!("权重 {} / KV {}", fmt::gb(weight_bytes as f64), fmt::gb(kv_bytes as f64))}
-                <br/>
-                {format!("每序列 KV(未分片) {}", fmt::bytes(kv_bytes_per_seq as f64))}
-                <br/>
-                {format!("每卡可用 {}", fmt::gb(mem_size_bytes as f64))}
+            <div class="card-value">
+                {report
+                    .as_ref()
+                    .map(|r| fmt::bytes(r.total_bytes as f64))
+                    .unwrap_or_else(|| "—".to_string())}
             </div>
-            {if fits {
-                None
-            } else {
-                Some(
-                    view! {
-                        <div class="oom-badge">
-                            {format!(
-                                "OOM:需要 {} / 可用 {}",
-                                fmt::gb(total_bytes as f64),
-                                fmt::gb(mem_size_bytes as f64),
-                            )}
-                        </div>
-                    },
-                )
-            }}
+            {report.map(|r| view! {
+                <div class="card-sub">
+                    {format!("权重 {} / KV {}", fmt::bytes(r.weight_bytes as f64), fmt::bytes(r.kv_bytes as f64))}
+                    <br/>
+                    {format!("每序列 KV(未分片) {}", fmt::bytes(r.kv_bytes_per_seq as f64))}
+                    <br/>
+                    {format!("每卡可用 {}", fmt::bytes(r.mem_size_bytes as f64))}
+                </div>
+                {(!r.fits_in_memory).then(|| view! {
+                    <div class="oom-badge">
+                        {format!(
+                            "OOM:需要 {} / 可用 {}",
+                            fmt::bytes(r.total_bytes as f64),
+                            fmt::bytes(r.mem_size_bytes as f64),
+                        )}
+                    </div>
+                })}
+            })}
         </div>
     }
 }
