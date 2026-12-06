@@ -869,3 +869,10 @@ fmt;clippy host + wasm32 零警告;120 项测试(analyzer 65 + parity 1 + catalo
   `model.rs` 重复段;CI 的若干建议;release profile;Plex Sans 500。
 - `kv_growth::option` 依赖调用方传对 ctx_len:`app.rs` 里已收口为一个 `ctx_len: Memo<u64>`
   供 KV option / status 共用,但函数签名本身没变。
+
+### 同日稍后:去掉顶栏与 README 的仓库链接
+
+用户要求去掉标题栏右侧的「AtomGit」链接,以及两份 README 徽章栏里的同一链接。
+`.topbar-inner` 从三列 grid(品牌 / 下拉 / 链接)改为两列,下拉组右缘直接对齐内容区右缘;
+删除 `.gh-link` 样式(含打印时的隐藏规则);中屏断点的两行布局改为「品牌 / 下拉」。
+验收 `[10g]` 改为量 `.topbar` 右缘并断言顶栏无链接;README 首页截图重拍(尺寸不变,2800×2452)。
