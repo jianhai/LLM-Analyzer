@@ -8,7 +8,7 @@
 //! - 算子散点:prefill/decode 两相分色,气泡大小 ∝ ms(平方根映射)
 //! - intensity==0 或 attained==0 的算子(纯通信)不画(log 轴无意义)
 
-use super::{bound_zh, phase_label};
+use super::{bound_zh, nice_log_max, phase_label};
 use analyzer::analyze::Phase;
 use analyzer::npu::NpuSpec;
 use analyzer::units::{compute_multiplier, GIB, TERA};
@@ -22,6 +22,9 @@ const ROOF_POINTS: usize = 200;
 /// 气泡太大会糊成一团,看不出是几个点。
 const BUBBLE_MIN: f64 = 6.0;
 const BUBBLE_MAX: f64 = 26.0;
+/// 轴上界的余量系数:数据最大值先乘它再取 1-2-5 上界。
+/// 1.15 足以让峰值线/最右点离开画布边,又不会多占一整格 decade。
+const AXIS_HEADROOM: f64 = 1.15;
 
 /// 当前精度下的有效峰值 FLOP/s(bf16 峰值 / compute_multiplier × eff_compute)。
 pub fn peak_flops(sys: &NpuSpec, bits: Bits) -> f64 {
@@ -83,6 +86,8 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             hi = lo * 10.0;
         }
     }
+    // 上界再按 1-2-5 外扩一档:最右的点不再贴着右缘
+    hi = nice_log_max(hi * AXIS_HEADROOM);
 
     // y 范围:散点与屋顶线 min(peak, x·bw) 的下界/上界各 pad 半格
     let roof_min_at = |x: f64| peak.min(x * bw);
@@ -92,9 +97,11 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         y_lo = y_lo.min(o.attained_flops);
         y_hi = y_hi.max(o.attained_flops);
     }
-    // 同样 decade 对齐,避免 log 轴出现 2.4169… 之类的非整刻度
+    // 下界 decade 对齐,避免 log 轴出现 2.4169… 之类的非整刻度;
+    // 上界取 1-2-5 —— peak 989 TFLOP/s 配 decade 上界 1.00P 时,屋顶平台与
+    // Prefill 点簇整排压在画布顶边(实测),读不出「离峰值还有多远」。
     y_lo = 10f64.powf((y_lo.log10() - 1.0).floor()).max(1e6);
-    y_hi = 10f64.powf(y_hi.log10().ceil());
+    y_hi = nice_log_max(y_hi * AXIS_HEADROOM);
 
     // 屋顶线:200 点
     let roof: Vec<(f64, f64)> = (0..ROOF_POINTS)
@@ -166,7 +173,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             "data": ["Prefill", "Decode", "Roofline"],
             "top": 4,
         },
-        "grid": { "left": 70, "right": 30, "top": 40, "bottom": 50 },
+        "grid": { "left": 74, "right": 30, "top": 40, "bottom": 50 },
         "xAxis": {
             "type": "log",
             "logBase": 10,
@@ -177,7 +184,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             "nameGap": 30,
             "axisLine": { "show": true },
             "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
-            "axisLabel": { "formatter": "fn:logTick" },
+            "axisLabel": { "formatter": "fn:logAxisTick" },
         },
         "yAxis": {
             "type": "log",
@@ -186,10 +193,12 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             "max": y_hi,
             "name": "可达吞吐 (FLOP/s)",
             "nameLocation": "middle",
-            "nameGap": 40,
+            // 轴名是旋转文字,占位宽度 ≈ 字号;nameGap 必须大于「刻度文字宽度 + 轴标签间距」,
+            // 否则轴名压在刻度上(KV 图曾因此遮住「40.00」)
+            "nameGap": 46,
             "axisLine": { "show": true },
             "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
-            "axisLabel": { "formatter": "fn:logTick" },
+            "axisLabel": { "formatter": "fn:logAxisTick" },
         },
         "series": [
             {
@@ -472,5 +481,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 屋顶平台与 Prefill 点簇不能贴着画布顶边。
+    ///
+    /// 回归:上界按 decade 对齐时,peak 989 TFLOP/s 配 1.00P —— 平台线正好压在顶边,
+    /// 散点也挤在最上面一行,读不出「离峰值还有多远」(实测截图)。
+    #[test]
+    fn roof_plateau_keeps_headroom_below_the_top_edge() {
+        let sys = systems::get("H100_GPU").unwrap();
+        let r = report();
+        for bits in [Bits::Bf16, Bits::Fp8, Bits::Int8] {
+            let peak = peak_flops(&sys, bits);
+            let o = option(&r, &sys, bits);
+            let y_hi = o["yAxis"]["max"].as_f64().unwrap();
+            assert!(
+                y_hi >= peak * AXIS_HEADROOM * (1.0 - 1e-9),
+                "{bits:?}:y 上界 {y_hi:e} 应 ≥ 峰值 {peak:e} × {AXIS_HEADROOM}"
+            );
+        }
+    }
+
+    /// 横轴上界同样留余量:最右的算子不贴右缘。
+    #[test]
+    fn x_axis_max_leaves_headroom_past_the_rightmost_point() {
+        let sys = systems::get("H100_GPU").unwrap();
+        let r = report();
+        let o = option(&r, &sys, Bits::Bf16);
+        let hi = o["xAxis"]["max"].as_f64().unwrap();
+        let rightmost = r
+            .per_op
+            .iter()
+            .filter(|op| op.intensity > 0.0 && op.attained_flops > 0.0)
+            .map(|op| op.intensity)
+            .fold(0.0f64, f64::max);
+        assert!(
+            hi >= rightmost * AXIS_HEADROOM * (1.0 - 1e-9),
+            "x 上界 {hi} 应 ≥ 最右点 {rightmost} × {}",
+            AXIS_HEADROOM
+        );
     }
 }

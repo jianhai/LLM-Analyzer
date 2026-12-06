@@ -36,6 +36,10 @@ pub fn App() -> impl IntoView {
         copied.set(CopyState::Idle);
     });
 
+    // 明细表的排序状态:必须活在这个组件里 —— OpTable 每次改参都会重建,
+    // 放在它内部的话用户点好的排序会跟着参数一起被重置。
+    let op_sort: RwSignal<OpSort> = RwSignal::new(None);
+
     // 当前工作点的上下文长度(in + out):KV 曲线与它的状态说明共用,analyzer 内部也是这个口径
     let ctx_len = ctx.clone();
     let ctx_len: Memo<u64> = Memo::new(move |_| ctx_len.in_len.get() + ctx_len.out_len.get());
@@ -167,13 +171,20 @@ pub fn App() -> impl IntoView {
                         {move || report.get().is_ok().then(|| view! { <CopyButton report=report copied=copied/> })}
                     </div>
                     {cards}
+                    <EChart
+                        id="roofline".to_string()
+                        label="Roofline 图:算子强度与可达吞吐"
+                        title="Roofline(每卡)"
+                        sub=roof_sub
+                        option=roof_opt
+                    />
                     <div class="chart-row">
                         <EChart
-                            id="roofline".to_string()
-                            label="Roofline 图:算子强度与可达吞吐"
-                            title="Roofline(每卡)"
-                            sub=roof_sub
-                            option=roof_opt
+                            id="breakdown".to_string()
+                            label="逐算子耗时分解:Prefill 与 Decode 各类算子占比"
+                            title="逐算子耗时分解"
+                            sub=brk_sub
+                            option=brk_opt
                         />
                         <EChart
                             id="kvgrowth".to_string()
@@ -184,14 +195,7 @@ pub fn App() -> impl IntoView {
                             option=kv_opt
                         />
                     </div>
-                    <EChart
-                        id="breakdown".to_string()
-                        label="逐算子耗时分解:Prefill 与 Decode 各类算子占比"
-                        title="逐算子耗时分解"
-                        sub=brk_sub
-                        option=brk_opt
-                    />
-                    {move || report.get().ok().map(|r| view! { <OpTable per_op=r.per_op/> })}
+                    {move || report.get().ok().map(|r| view! { <OpTable per_op=r.per_op sort=op_sort/> })}
                 </main>
             </div>
             <footer class="foot">
@@ -255,47 +259,198 @@ fn CopyButton(
     }
 }
 
+/// 明细表的排序状态:None = analyzer 给的默认顺序(耗时降序)。
+/// 放在 App 里而不是 OpTable 里:改参时 OpTable 会整个重建,组件内的信号会被重置,
+/// 用户刚点好的排序会跟着参数一起丢。
+type OpSort = Option<(usize, bool)>;
+
+/// 明细表列:(表头文字, 首次点击的排序方向)。
+/// 文本列首次升序(按字母),数值列首次降序(大的在前)。
+const OP_COLUMNS: &[(&str, bool)] = &[
+    ("名称", true),
+    ("相位", true),
+    ("次数", false),
+    ("MACs", false),
+    ("字节", false),
+    ("耗时", false),
+    ("占比", false),
+    ("受限", true),
+];
+
+/// 各相位总耗时:占比列与底部小计共用同一个口径。
+fn phase_totals(per_op: &[analyzer::OpStat]) -> Vec<(analyzer::analyze::Phase, f64)> {
+    [
+        analyzer::analyze::Phase::Prefill,
+        analyzer::analyze::Phase::Decode,
+    ]
+    .into_iter()
+    .map(|p| {
+        let total: f64 = per_op.iter().filter(|o| o.phase == p).map(|o| o.ms).sum();
+        (p, total)
+    })
+    .collect()
+}
+
+/// 某算子占**所在相位**总耗时的比例(0..1)。
+/// 分母是相位而不是全表:两个相位的量程差两个数量级(284 ms vs 4.78 ms),
+/// 按全表算的话 decode 的每一行都只有百分之几,读不出「decode 里谁最贵」。
+fn op_share(op: &analyzer::OpStat, totals: &[(analyzer::analyze::Phase, f64)]) -> f64 {
+    let total = totals
+        .iter()
+        .find(|(p, _)| *p == op.phase)
+        .map(|(_, t)| *t)
+        .unwrap_or(0.0);
+    if total > 0.0 {
+        op.ms / total
+    } else {
+        0.0
+    }
+}
+
+fn cmp_op(
+    a: &analyzer::OpStat,
+    b: &analyzer::OpStat,
+    col: usize,
+    totals: &[(analyzer::analyze::Phase, f64)],
+) -> std::cmp::Ordering {
+    match col {
+        0 => a.name.cmp(b.name),
+        1 => a.phase.cmp(&b.phase),
+        2 => a.count.cmp(&b.count),
+        3 => a.macs.cmp(&b.macs),
+        4 => a.bytes.cmp(&b.bytes),
+        5 => a.ms.total_cmp(&b.ms),
+        6 => op_share(a, totals).total_cmp(&op_share(b, totals)),
+        _ => bound_zh(a.bound).cmp(bound_zh(b.bound)),
+    }
+}
+
+/// aria-sort 取值:读屏器靠它播报当前排序,不能只靠箭头字符。
+fn aria_sort(sort: OpSort, col: usize) -> &'static str {
+    match sort {
+        Some((c, true)) if c == col => "ascending",
+        Some((c, false)) if c == col => "descending",
+        _ => "none",
+    }
+}
+
+/// 表头箭头:当前列按方向给 ↑/↓,其余列给一个淡的 ↕ 表示「可排序」。
+fn sort_arrow(sort: OpSort, col: usize) -> &'static str {
+    match sort {
+        Some((c, true)) if c == col => "↑",
+        Some((c, false)) if c == col => "↓",
+        _ => "↕",
+    }
+}
+
 /// 逐算子明细表(<details> 可折叠)。per_op 已按 ms 降序。
 /// 组件只在分析成功时挂载;改参时同类型原地重建,展开态不会丢。
 #[component]
-fn OpTable(per_op: Vec<analyzer::OpStat>) -> impl IntoView {
-    fn row(op_stat: analyzer::OpStat) -> impl IntoView {
-        view! {
-            <tr>
-                <td>{op_stat.name}</td>
-                <td>{phase_label(op_stat.phase)}</td>
-                <td>{op_stat.count.to_string()}</td>
-                <td>{fmt::count(op_stat.macs as f64)}</td>
-                <td>{fmt::bytes_short(op_stat.bytes)}</td>
-                <td>{fmt::ms(op_stat.ms)}</td>
-                <td>{bound_zh(op_stat.bound)}</td>
-            </tr>
+fn OpTable(per_op: Vec<analyzer::OpStat>, sort: RwSignal<OpSort>) -> impl IntoView {
+    let totals = phase_totals(&per_op);
+    let rows = {
+        let per_op = per_op.clone();
+        let totals = totals.clone();
+        move || {
+            let mut v = per_op.clone();
+            if let Some((col, asc)) = sort.get() {
+                // 稳定排序:同值(如同一相位的多行「访存受限」)保持耗时降序
+                v.sort_by(|a, b| {
+                    let ord = cmp_op(a, b, col, &totals);
+                    if asc {
+                        ord
+                    } else {
+                        ord.reverse()
+                    }
+                });
+            }
+            v
         }
-    }
+    };
+    let row = {
+        let totals = totals.clone();
+        move |op_stat: analyzer::OpStat| {
+            let share = op_share(&op_stat, &totals);
+            view! {
+                <tr>
+                    <td>{op_stat.name}</td>
+                    <td>{phase_label(op_stat.phase)}</td>
+                    <td>{op_stat.count.to_string()}</td>
+                    <td>{fmt::count(op_stat.macs as f64)}</td>
+                    <td>{fmt::bytes_short(op_stat.bytes)}</td>
+                    <td>{fmt::ms(op_stat.ms)}</td>
+                    <td class="share" style=format!("--w:{:.1}%", share * 100.0)>
+                        <span class="share-num">{format!("{:.1}%", share * 100.0)}</span>
+                    </td>
+                    <td>{bound_zh(op_stat.bound)}</td>
+                </tr>
+            }
+        }
+    };
     view! {
         <details class="op-table">
             <summary>
                 <span class="panel-title">"逐算子明细"</span>
-                <span class="panel-sub">"按耗时降序 · 点击展开"</span>
+                <span class="panel-sub">"按耗时降序 · 点击展开 · 点列头排序"</span>
             </summary>
             <div class="op-table-body">
             <table>
                 <thead>
                     <tr>
-                        <th>"名称"</th>
-                        <th>"相位"</th>
-                        <th>"次数"</th>
-                        <th>"MACs"</th>
-                        <th>"字节"</th>
-                        <th>"耗时"</th>
-                        <th>"受限"</th>
+                        {OP_COLUMNS.iter().enumerate().map(|(i, (label, asc_first))| {
+                            let label = *label;
+                            let asc_first = *asc_first;
+                            view! {
+                                <th scope="col" aria-sort=move || aria_sort(sort.get(), i)>
+                                    <button
+                                        type="button"
+                                        class="th-sort"
+                                        class:sorted=move || matches!(sort.get(), Some((c, _)) if c == i)
+                                        on:click=move |_| sort.update(|s| {
+                                            // 同一列再来一次就反向;换列则取该列的默认方向
+                                            *s = Some(match *s {
+                                                Some((c, asc)) if c == i => (c, !asc),
+                                                _ => (i, asc_first),
+                                            });
+                                        })
+                                    >
+                                        <span>{label}</span>
+                                        <span class="sort-arrow" aria-hidden="true">
+                                            {move || sort_arrow(sort.get(), i)}
+                                        </span>
+                                    </button>
+                                </th>
+                            }
+                        }).collect_view()}
                     </tr>
                 </thead>
                 <tbody>
-                    <For each=move || per_op.clone() key=|o| (o.name, o.phase) let(op_stat)>
+                    <For each=rows key=|o| (o.name, o.phase) let(op_stat)>
                         {row(op_stat)}
                     </For>
                 </tbody>
+                // 两行相位小计:各相位自己的次数 / MACs / 字节 / 耗时合计
+                <tfoot>
+                    {phase_totals(&per_op).into_iter().map(|(phase, ms)| {
+                        let ops: Vec<_> = per_op.iter().filter(|o| o.phase == phase).collect();
+                        let count: u64 = ops.iter().map(|o| o.count).sum();
+                        let macs: u64 = ops.iter().map(|o| o.macs).sum();
+                        let bytes: u64 = ops.iter().map(|o| o.bytes).sum();
+                        view! {
+                            <tr>
+                                <td colspan="2">{format!("{} 小计", phase_label(phase))}</td>
+                                <td>{count.to_string()}</td>
+                                <td>{fmt::count(macs as f64)}</td>
+                                <td>{fmt::bytes_short(bytes)}</td>
+                                <td>{fmt::ms(ms)}</td>
+                                <td class="share" style="--w:100%">
+                                    <span class="share-num">"100%"</span>
+                                </td>
+                                <td></td>
+                            </tr>
+                        }
+                    }).collect_view()}
+                </tfoot>
             </table>
             </div>
         </details>
@@ -320,11 +475,28 @@ fn MetricCard(
     }
 }
 
-/// 显存卡:总量 + 权重/KV 拆分 + 每卡容量;OOM 时红边提示。
+/// 显存卡:总量 + 容量条(权重 | KV | 余量)+ 图例;OOM 时红边 + 徽标。
+///
+/// 容量条把「离 OOM 还有多远」变成一眼可读的量,取代原先的三行小字;
+/// 三段的配色与 KV 图的「权重」「权重+KV」两条线同色,卡片与图能直接对上。
 /// 报告为 None(分析出错)时只显示「—」。
 #[component]
 fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl IntoView {
     let fits = report.as_ref().map(|r| r.fits_in_memory).unwrap_or(true);
+    // 两段的宽度(占每卡容量的百分比)。OOM 时权重+KV 超过容量,按比例压回 100%,
+    // 「需要多少」由 OOM 徽标说明 —— 条本身只表达「装满了」。
+    let segs = report.as_ref().map(|r| {
+        let cap = r.mem_size_bytes as f64;
+        if cap <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let used = (r.weight_bytes + r.kv_bytes) as f64;
+        let scale = if used > cap { cap / used } else { 1.0 };
+        (
+            r.weight_bytes as f64 / cap * scale * 100.0,
+            r.kv_bytes as f64 / cap * scale * 100.0,
+        )
+    });
     view! {
         <div class=if fits { "card" } else { "card card-oom" }>
             <div class="card-title">"显存"</div>
@@ -334,13 +506,41 @@ fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl Int
                     .map(|r| fmt::bytes(r.total_bytes as f64))
                     .unwrap_or_else(|| "—".to_string())}
             </div>
-            {report.map(|r| view! {
+            {report.zip(segs).map(|(r, (w, kv))| view! {
+                // 条是装饰:数值在下面的图例里,读屏器读图例即可
+                <div class="mem-bar" aria-hidden="true">
+                    <span class="mem-seg mem-seg--weight" style=format!("width:{w:.2}%")></span>
+                    <span class="mem-seg mem-seg--kv" style=format!("width:{kv:.2}%")></span>
+                </div>
+                <div class="mem-legend">
+                    <span class="mem-key mem-key--weight">
+                        {format!("权重 {}", fmt::bytes(r.weight_bytes as f64))}
+                    </span>
+                    <span class="mem-key mem-key--kv">
+                        {format!("KV {}", fmt::bytes(r.kv_bytes as f64))}
+                    </span>
+                    {if r.fits_in_memory {
+                        view! {
+                            <span class="mem-key mem-key--free">
+                                {format!(
+                                    "余量 {}",
+                                    fmt::bytes((r.mem_size_bytes - r.total_bytes) as f64)
+                                )}
+                            </span>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <span class="mem-key mem-key--over">
+                                {format!(
+                                    "超出 {}",
+                                    fmt::bytes((r.total_bytes - r.mem_size_bytes) as f64)
+                                )}
+                            </span>
+                        }.into_any()
+                    }}
+                </div>
                 <div class="card-sub">
-                    {format!("权重 {} / KV {}", fmt::bytes(r.weight_bytes as f64), fmt::bytes(r.kv_bytes as f64))}
-                    <br/>
                     {format!("每序列 KV(未分片) {}", fmt::bytes(r.kv_bytes_per_seq as f64))}
-                    <br/>
-                    {format!("每卡可用 {}", fmt::bytes(r.mem_size_bytes as f64))}
                 </div>
                 {(!r.fits_in_memory).then(|| view! {
                     <div class="oom-badge">

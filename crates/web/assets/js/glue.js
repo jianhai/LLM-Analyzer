@@ -15,6 +15,19 @@ const FNS = {
   },
   // 千分位整数(Task 13:y 轴 ms / x 轴 token 数)
   commaTick: (v) => Number(v).toLocaleString("en-US"),
+  // 千分位 + 最多 2 位小数,去掉尾零:88.00 → "88",0.2 → "0.2",1024 → "1,024"。
+  // GiB 量程的刻度用它:整数量程不显示 ".00" 噪声,小容量(自定义系统)仍保留小数。
+  numTick: (v) =>
+    Number(Array.isArray(v) ? v[1] : v).toLocaleString("en-US", {
+      maximumFractionDigits: 2,
+    }),
+  // log 轴刻度:只在 10^k 上出标签。轴上界取 1-2-5 留余量后(如 2P / 20K),
+  // 末端那个非 decade 刻度会和相邻的 1P / 10K 挤在一起,读起来像两个刻度(实测)。
+  // tooltip 仍用 logTick(那里要的是真实数值的可读形式)。
+  logAxisTick: (v) => {
+    const l = Math.log10(v);
+    return Math.abs(l - Math.round(l)) < 1e-6 ? FNS.logTick(v) : "";
+  },
   // 千分位 + 2 位小数(GiB 数值)。折线系列的数据是 [x, y],item 触发时可能整个数组传进来,
   // 直接 Number(数组) 会得到 NaN —— 取 y。
   comma2: (v) =>
@@ -136,14 +149,27 @@ function withMotion(option) {
   return option;
 }
 
-function hydrate(o) {
-  if (typeof o === "string" && o.startsWith("fn:")) {
-    return FNS[o.slice(3)] || o;
+// 主题具名色:Rust 侧写 "theme:NAME",由 hydrate 按当前主题替换。
+// canvas 里的字与底色 CSS 管不到,需要跟随主题的东西(标签底色、描边)必须走这里,
+// 不能在 option 里写死深色值 —— 打印时面板是白底,写死的深色会变成一块黑斑。
+const THEME_COLORS = {
+  dark: { panel: "#12151d", text: "#e8ebf2" },
+  light: { panel: "#ffffff", text: "#111418" },
+};
+const themeColors = () => (printMode ? THEME_COLORS.light : THEME_COLORS.dark);
+
+function hydrate(o, colors) {
+  if (typeof o === "string") {
+    if (o.startsWith("fn:")) return FNS[o.slice(3)] || o;
+    if (o.startsWith("theme:")) {
+      const k = o.slice(6);
+      return k in colors ? colors[k] : o;
+    }
   }
-  if (Array.isArray(o)) return o.map(hydrate);
+  if (Array.isArray(o)) return o.map((item) => hydrate(item, colors));
   if (o && typeof o === "object") {
     const r = {};
-    for (const k in o) r[k] = hydrate(o[k]);
+    for (const k in o) r[k] = hydrate(o[k], colors);
     return r;
   }
   return o;
@@ -205,7 +231,7 @@ function hydrate(o) {
     if (!raw) return null;
     const chart = getChart(id);
     if (!chart) return null;
-    const option = applyDefaults(base, hydrate(raw));
+    const option = applyDefaults(base, hydrate(raw, themeColors()));
     // 重放不做动画:打印快照不该截到「长到一半」的柱子;切回深色也没必要再演一遍入场动画
     option.animation = false;
     chart.setOption(option, true);
@@ -227,7 +253,7 @@ function hydrate(o) {
     LAST_RAW.set(id, option);
     const chart = echarts.getInstanceByDom(el) || echarts.init(el);
     if (resizeObserver) resizeObserver.observe(el);
-    chart.setOption(withMotion(applyDefaults(themeBase(), hydrate(option))));
+    chart.setOption(withMotion(applyDefaults(themeBase(), hydrate(option, themeColors()))));
     scheduleBoot();
     return true;
   };
@@ -236,7 +262,7 @@ function hydrate(o) {
     LAST_RAW.set(id, option);
     const chart = getChart(id);
     if (chart) {
-      chart.setOption(withMotion(applyDefaults(themeBase(), hydrate(option))), true);
+      chart.setOption(withMotion(applyDefaults(themeBase(), hydrate(option, themeColors()))), true);
       return true;
     }
     return false;

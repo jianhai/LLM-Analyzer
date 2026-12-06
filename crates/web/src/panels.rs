@@ -141,28 +141,39 @@ fn SelectSignal(
 }
 
 /// 左栏:batch / in_len / out_len(数字输入 + range 滑块双向绑定)+ 模型概要。
+///
+/// 窄屏(≤900px)下这一栏折叠成一条标题,默认收起:纯 CSS 的 checkbox 开关,
+/// 不引入 JS 状态 —— 桌面端恒展开,规则见 style.css 的 `.fold-body`。
 #[component]
 pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
     view! {
         <section class="panel panel--side sidebar">
-            <h2 class="sidebar-title">"规模参数"</h2>
-            <NumField
-                label="Batch"
-                value=ctx.batch
-                min=1 max=256 step=1
-            />
-            <NumField
-                label="输入长度 (tokens)"
-                value=ctx.in_len
-                min=256 max=32768 step=256
-            />
-            <NumField
-                label="输出长度 (tokens)"
-                value=ctx.out_len
-                min=64 max=4096 step=64
-            />
-            <ModelSummary report=report/>
+            <input type="checkbox" id="params-fold" class="fold-toggle" />
+            <h2 class="sidebar-title">
+                <label for="params-fold" class="fold-label">
+                    <span>"规模参数"</span>
+                    <span class="fold-arrow" aria-hidden="true"></span>
+                </label>
+            </h2>
+            <div class="fold-body">
+                <NumField
+                    label="Batch"
+                    value=ctx.batch
+                    min=1 max=256 step=1
+                />
+                <NumField
+                    label="输入长度 (tokens)"
+                    value=ctx.in_len
+                    min=256 max=32768 step=256
+                />
+                <NumField
+                    label="输出长度 (tokens)"
+                    value=ctx.out_len
+                    min=64 max=4096 step=64
+                />
+                <ModelSummary report=report/>
+            </div>
         </section>
     }
 }
@@ -198,7 +209,45 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
     }
 }
 
-/// 数字字段:`<input type="number">` + `<input type="range">` 双向绑定。
+/// 滑块刻度总数。滑块本身只认 0..=SLIDER_POS 的位置,真正的数值按对数换算:
+/// 线性刻度下 batch 8 / 输入 2048 / 输出 256 的滑块全都挤在轨道最左边(实测),
+/// 而这几个值正是常用区间 —— 轨道右半边对应的量级平时根本用不到。
+const SLIDER_POS: f64 = 1000.0;
+
+/// 数值 → 滑块位置(0..=SLIDER_POS,等比即等距)。
+pub fn value_to_pos(v: u64, min: u64, max: u64) -> f64 {
+    if max <= min || min == 0 {
+        return 0.0;
+    }
+    let v = v.clamp(min, max) as f64;
+    (v / min as f64).ln() / (max as f64 / min as f64).ln() * SLIDER_POS
+}
+
+/// 滑块位置 → 数值,取整到 step 的倍数并夹在 [min, max]。
+pub fn pos_to_value(pos: f64, min: u64, max: u64, step: u64) -> u64 {
+    if max <= min || min == 0 {
+        return min;
+    }
+    let t = (pos / SLIDER_POS).clamp(0.0, 1.0);
+    let raw = min as f64 * (max as f64 / min as f64).powf(t);
+    let snapped = (raw / step as f64).round() * step as f64;
+    (snapped as u64).clamp(min, max)
+}
+
+/// 千分位整数(滑块两端的量程标注)。
+fn grouped(v: u64) -> String {
+    let s = v.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 数字字段:`<input type="number">` + 对数刻度 `<input type="range">` 双向绑定。
 #[component]
 fn NumField(
     label: &'static str,
@@ -229,14 +278,86 @@ fn NumField(
                     }
                 />
             </label>
-            <input type="range"
-                aria-label=label
-                min=min.to_string() max=max.to_string() step=step.to_string()
-                prop:value=move || value.get().to_string()
-                on:input=move |ev| {
-                    if let Ok(v) = event_target_value(&ev).parse::<u64>() { set(v); }
-                }
-            />
+            // 两端标量程:对数刻度上「一半」不等于中点,不标出来没人知道右端是 256 还是 32K
+            <div class="numrange">
+                <span class="numrange-end">{grouped(min)}</span>
+                <input type="range"
+                    aria-label=label
+                    min="0" max=SLIDER_POS.to_string() step="1"
+                    // 已选段填充:轨道用 --pct 画渐变(见 style.css)
+                    style=move || format!(
+                        "--pct:{:.2}%",
+                        value_to_pos(value.get(), min, max) / SLIDER_POS * 100.0
+                    )
+                    prop:value=move || format!("{:.0}", value_to_pos(value.get(), min, max))
+                    on:input=move |ev| {
+                        if let Ok(p) = event_target_value(&ev).parse::<f64>() {
+                            set(pos_to_value(p, min, max, step));
+                        }
+                    }
+                />
+                <span class="numrange-end">{grouped(max)}</span>
+            </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归:线性滑块下三个规模参数的滑块全部贴左(实测 batch 8 / in 2048 / out 256
+    /// 分别落在 3% / 6% / 6% 的位置)。对数刻度下它们应该在轨道中段。
+    #[test]
+    fn common_values_sit_mid_track_on_a_log_slider() {
+        for (v, min, max) in [(8u64, 1u64, 256u64), (2048, 256, 32768), (256, 64, 4096)] {
+            let pct = value_to_pos(v, min, max) / SLIDER_POS * 100.0;
+            assert!(
+                (15.0..85.0).contains(&pct),
+                "{v} 落在 {pct:.1}%,仍贴着轨道一端"
+            );
+        }
+    }
+
+    #[test]
+    fn log_slider_round_trips_through_the_step_grid() {
+        for (min, max, step) in [(1u64, 256u64, 1u64), (256, 32768, 256), (64, 4096, 64)] {
+            // 值 → 位置 → 值 必须回到原值:拖动滑块到某数值所在的位置,读数不能变成别的数
+            let mut v = min;
+            while v <= max {
+                assert_eq!(
+                    pos_to_value(value_to_pos(v, min, max), min, max, step),
+                    v,
+                    "{v} 经过滑块往返后变了"
+                );
+                v += step * ((v / step).max(1) * 3).max(1);
+            }
+            // 任意位置都落在 step 网格上且不越界
+            for pos in [0.0, 1.0, 250.0, 500.0, 750.0, 999.0, 1000.0] {
+                let got = pos_to_value(pos, min, max, step);
+                assert!((min..=max).contains(&got), "{got} 越界");
+                assert_eq!(got % step, 0, "{got} 不是 step 的倍数");
+            }
+        }
+    }
+
+    #[test]
+    fn slider_ends_are_the_range_ends() {
+        assert_eq!(pos_to_value(0.0, 256, 32768, 256), 256);
+        assert_eq!(pos_to_value(SLIDER_POS, 256, 32768, 256), 32768);
+        assert_eq!(value_to_pos(256, 256, 32768), 0.0);
+        assert_eq!(value_to_pos(32768, 256, 32768), SLIDER_POS);
+        // 退化区间(min == max)不 panic
+        assert_eq!(pos_to_value(500.0, 8, 8, 1), 8);
+        assert_eq!(value_to_pos(8, 8, 8), 0.0);
+    }
+
+    #[test]
+    fn grouped_adds_thousands_separators() {
+        assert_eq!(grouped(1), "1");
+        assert_eq!(grouped(256), "256");
+        assert_eq!(grouped(1000), "1,000");
+        assert_eq!(grouped(32768), "32,768");
+        assert_eq!(grouped(1234567), "1,234,567");
     }
 }

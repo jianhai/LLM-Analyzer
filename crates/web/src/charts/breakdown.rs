@@ -6,6 +6,7 @@
 //! - y 轴线性 + 千分位刻度(glue.js `fn:commaTick`);tooltip 为
 //!   `fn:brkTip`(各类 ms 与占柱内百分比)
 
+use super::nice_max;
 use analyzer::{OpCategory, Report};
 use serde_json::{json, Value};
 
@@ -39,10 +40,18 @@ fn category_color(cat: OpCategory) -> &'static str {
 }
 
 /// 面板头副标题(HTML 渲染,不画进 canvas)。
-pub const SUBTITLE: &str = "双面板独立量程 · 悬停查看各类占比";
+pub const SUBTITLE: &str = "双面板独立量程 · 段内标注为各类占比";
 
 /// 柱宽上限(px):单类目面板默认按带宽的七成画柱,整幅图只剩两块巨大的色块。
-const BAR_MAX_WIDTH: u32 = 120;
+const BAR_MAX_WIDTH: u32 = 140;
+
+/// 段内百分比标签的最小占比。低于它不标:10px 的字塞进几像素高的段里会糊成一团,
+/// 而悬停 tooltip 仍然给出精确值。
+const LABEL_MIN_SHARE: f64 = 0.06;
+
+/// y 轴上界相对柱高的余量系数:柱顶的「合计」标注要落在最高刻度线之下,
+/// 否则标注正好压在刻度线上,像被网格线划穿(实测 284 ms 压在 300 上)。
+const Y_HEADROOM: f64 = 1.1;
 
 /// 面板 col 的 stack id。每个面板独占一个 —— 共用会让两个面板的段叠成一根柱。
 fn stack_id(col: usize) -> String {
@@ -82,6 +91,29 @@ pub fn option(report: &Report) -> Value {
     let mut series: Vec<Value> = Vec::with_capacity(CATEGORIES.len() * 2 + 2);
     for (cat, v) in &data {
         for (col, value) in v.iter().enumerate() {
+            // 段内标签:占比够大才标(占比在 Rust 侧算好写进 item,
+            // 不用跨语言 formatter —— tooltip 的 fn:brkTip 仍给精确值)
+            let share = if col_totals[col] > 0.0 {
+                value / col_totals[col]
+            } else {
+                0.0
+            };
+            let item = if share >= LABEL_MIN_SHARE {
+                json!({
+                    "value": value,
+                    "label": {
+                        "show": true,
+                        "position": "inside",
+                        "formatter": format!("{:.0}%", share * 100.0),
+                        // 段内是亮色块,字用近黑;打印主题下段色不变,同样成立
+                        "color": "#0b0d12",
+                        "fontSize": 10,
+                        "fontWeight": 500,
+                    },
+                })
+            } else {
+                json!(value)
+            };
             series.push(json!({
                 "name": cat.label(),
                 "type": "bar",
@@ -96,7 +128,7 @@ pub fn option(report: &Report) -> Value {
                 // 「通信」画出一条细线,图例却把它算作通信耗时。
                 "emphasis": { "focus": "series" },
                 "itemStyle": { "color": category_color(*cat) },
-                "data": [value],
+                "data": [item],
             }));
         }
     }
@@ -112,17 +144,28 @@ pub fn option(report: &Report) -> Value {
             "barGap": "-100%",
             "itemStyle": { "color": "transparent" },
             "tooltip": { "show": false },
+            // 底色走 theme: 令牌:canvas 里的字与底色 CSS 管不到,写死深色值的话
+            // 打印(白底)时会在标注处留下一块黑斑。glue.js 按当前主题替换。
+            // 文字色同理:默认继承系列的透明色,实际渲染出来是一段灰字(实测),
+            // 合计是这一栏最该被看到的数,必须用正文色。
             "data": [{ "value": 0, "label": { "show": true, "position": "top", "distance": 6,
-                "formatter": crate::fmt::ms(*total) } }],
+                "formatter": crate::fmt::ms(*total),
+                "color": "theme:text",
+                "backgroundColor": "theme:panel",
+                "padding": [2, 5],
+                "borderRadius": 3 } }],
         }));
     }
     let y_axis = |col: usize| {
+        // 上界取整刻度并留余量:柱顶的合计标注落在最高刻度线之下,不被网格线划穿
+        let max = (col_totals[col] > 0.0).then(|| nice_max(col_totals[col] * Y_HEADROOM));
         json!({
             "type": "value",
             "gridIndex": col,
             "name": if col == 0 { "耗时 (ms)" } else { "" },
             "nameLocation": "middle",
-            "nameGap": 42,
+            "nameGap": 46,
+            "max": max,
             "axisLabel": { "formatter": "fn:commaTick" },
             "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
         })
@@ -172,6 +215,15 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// `data[0]` 可能是裸数值(占比 < 6%、不标标签的段)或带 label 的对象。
+    fn item_value(s: &Value) -> f64 {
+        let d = &s["data"][0];
+        d.get("value")
+            .and_then(Value::as_f64)
+            .or_else(|| d.as_f64())
+            .expect("data[0] 应是数值或带 value 的对象")
     }
 
     /// 类别由 analyzer 标注,每个算子都必须落在已定义的类别里 ——
@@ -233,7 +285,7 @@ mod tests {
                     s["name"].as_str().unwrap() != "合计"
                         && s["xAxisIndex"].as_u64().unwrap() as usize == grid
                 })
-                .map(|s| s["data"][0].as_f64().unwrap())
+                .map(item_value)
                 .sum()
         };
         assert!((sum_grid(0) - prefill).abs() < 1e-6);
@@ -245,7 +297,7 @@ mod tests {
                 s["name"].as_str().unwrap() == OpCategory::Comm.label()
                     && s["xAxisIndex"].as_u64().unwrap() == 0
             })
-            .map(|s| s["data"][0].as_f64().unwrap())
+            .map(item_value)
             .sum();
         assert!(comm_prefill > 0.0);
         // 合计伪系列:透明、不出现在图例
@@ -272,7 +324,7 @@ mod tests {
             .iter()
             .filter(|s| s["name"].as_str().unwrap() == OpCategory::Comm.label())
         {
-            assert_eq!(s["data"][0].as_f64().unwrap(), 0.0);
+            assert_eq!(item_value(s), 0.0);
         }
     }
 
@@ -314,6 +366,74 @@ mod tests {
                 s.get("barMinHeight").is_none(),
                 "{} 不应设置 barMinHeight",
                 s["name"].as_str().unwrap()
+            );
+        }
+    }
+
+    /// 段内百分比标签:占比 ≥ 6% 才标,文字是四舍五入的整数百分比。
+    ///
+    /// 回归风险:标签若交给 ECharts 自己算(series 级 formatter),跨语言契约多一处;
+    /// 这里在 Rust 侧算好写进 item,单测能直接钉住「标了谁、标的是什么」。
+    #[test]
+    fn in_segment_labels_only_for_large_shares() {
+        let r = report(8);
+        let o = option(&r);
+        // 面板合计:与 stack_totals_match_phase_sums 同一口径
+        let mut totals = [0.0f64; 2];
+        for s in o["series"].as_array().unwrap() {
+            if s["name"].as_str().unwrap() == "合计" {
+                continue;
+            }
+            totals[s["xAxisIndex"].as_u64().unwrap() as usize] += item_value(s);
+        }
+        let mut labelled = 0;
+        for s in o["series"].as_array().unwrap() {
+            if s["name"].as_str().unwrap() == "合计" {
+                continue;
+            }
+            let col = s["xAxisIndex"].as_u64().unwrap() as usize;
+            let share = item_value(s) / totals[col];
+            let item = &s["data"][0];
+            match item.get("label") {
+                Some(label) => {
+                    labelled += 1;
+                    assert!(share >= LABEL_MIN_SHARE, "占比 {share:.4} 不该标标签");
+                    assert_eq!(
+                        label["formatter"].as_str().unwrap(),
+                        format!("{:.0}%", share * 100.0),
+                        "标签文字应是四舍五入的百分比"
+                    );
+                    assert_eq!(label["position"].as_str().unwrap(), "inside");
+                }
+                None => assert!(share < LABEL_MIN_SHARE, "占比 {share:.4} 应该标标签"),
+            }
+        }
+        assert!(labelled > 0, "默认场景应有带标签的段");
+    }
+
+    /// 柱顶合计标注不能压在最高刻度线上:y 上界 ≥ 合计 × 余量系数。
+    ///
+    /// 回归:量程自适应时 Prefill 面板上界正好是 300,柱高 284 ——
+    /// 柱顶的「284 ms」与 300 刻度线齐平,像被网格线划穿(实测截图)。
+    #[test]
+    fn y_axis_max_leaves_headroom_above_the_bar() {
+        let o = option(&report(1));
+        let series = o["series"].as_array().unwrap();
+        for col in 0..2usize {
+            let total: f64 = series
+                .iter()
+                .filter(|s| {
+                    s["name"].as_str().unwrap() != "合计"
+                        && s["xAxisIndex"].as_u64().unwrap() as usize == col
+                })
+                .map(item_value)
+                .sum();
+            let max = o["yAxis"][col]["max"]
+                .as_f64()
+                .expect("有量的面板必须显式设 y 上界");
+            assert!(
+                max >= total * Y_HEADROOM * (1.0 - 1e-9),
+                "面板 {col}:y 上界 {max} 应 ≥ 合计 {total} × {Y_HEADROOM}"
             );
         }
     }

@@ -8,6 +8,7 @@
 //!   y 轴上界始终罩住容量线 —— 「离容量还有多远」正是这张图的读数价值
 //! - 当前 (ctx_len) 工作点打标记(scatter 单点)
 
+use super::nice_max;
 use analyzer::units::GIB;
 use analyzer::Report;
 use serde_json::{json, Value};
@@ -45,20 +46,6 @@ pub fn status(report: &Report, ctx_len: u64) -> (String, bool) {
     }
 }
 
-/// 横轴上界:不小于 x 的「整刻度」(步长取 1 / 2 / 2.5 / 5 × 10^k,约 5 格)。
-/// 工作点 2304 → 2500;否则 ECharts 会在 2,000 旁边再挤一个「2,304」。
-fn nice_max(x: f64) -> f64 {
-    let raw = (x / 5.0).max(0.2);
-    let mag = 10f64.powf(raw.log10().floor());
-    let norm = raw / mag;
-    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
-        .into_iter()
-        .find(|n| *n >= norm - 1e-9)
-        .unwrap_or(10.0)
-        * mag;
-    (x / step).ceil() * step
-}
-
 /// 每卡需求(bytes)在 ctx 处的值(kv_rate 为每 token 增长率)。
 pub fn per_card_bytes(report: &Report, rate: f64, ctx: f64) -> f64 {
     report.weight_bytes as f64 + rate * ctx
@@ -83,13 +70,18 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
     // 交点 ctx*:weight + kv_rate·ctx = cap(说明文案见 status(),同一交点)
     let x_cross = crossing_ctx(report, rate);
 
-    // 横轴延伸到整刻度,红色区域一直铺到轴末端
-    let x_axis_max = nice_max(x_max);
-    // y 上界:曲线末点 / 容量 / 权重取大再放 10% 余量 —— 容量线永远在图内
-    let y_top = (per_card_bytes(report, rate, x_max) / GIB)
-        .max(cap_gib)
-        .max(weight_gib)
-        * 1.1;
+    // 横轴延伸到整刻度,红色区域一直铺到轴末端。多放的 8% 是给「当前工作点」
+    // 那个居中标签留的位置:x_max 恰好等于整刻度时(如 ctx=2500),散点贴着右缘,
+    // 标签一半在画布外(实测被裁)。
+    let x_axis_max = nice_max(x_max * 1.08);
+    // y 上界:曲线末点 / 容量 / 权重取大,放 10% 余量后再取整刻度 —— 容量线永远在图内。
+    // 不取整刻度时上界是 88.00 这种数,和 80.00 刻度挤在一起(实测),读起来像两个刻度。
+    let y_top = nice_max(
+        (per_card_bytes(report, rate, x_max) / GIB)
+            .max(cap_gib)
+            .max(weight_gib)
+            * 1.1,
+    );
     let mark_area = match x_cross {
         Some(xc) if xc < x_max => json!([[
             { "xAxis": xc.max(0.0), "yAxis": 0.0 },
@@ -108,7 +100,7 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
             "valueFormatter": "fn:comma2",
         },
         "legend": { "top": 4, "data": ["权重", "权重+KV", "容量", "当前工作点"] },
-        "grid": { "left": 64, "right": 24, "top": 40, "bottom": 44 },
+        "grid": { "left": 78, "right": 24, "top": 40, "bottom": 44 },
         "xAxis": {
             "type": "value",
             "min": 0.0,
@@ -126,8 +118,10 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
             "max": y_top,
             "name": "显存 (GiB)",
             "nameLocation": "middle",
-            "nameGap": 38,
-            "axisLabel": { "formatter": "fn:comma2" },
+            // 轴名是旋转文字,占位宽度 ≈ 字号;nameGap 必须大于「刻度文字宽度 + 轴标签间距」。
+            // 38 时轴名压住「40.00」刻度(实测),窄面板里尤其明显。
+            "nameGap": 50,
+            "axisLabel": { "formatter": "fn:numTick" },
             "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
         },
         "series": [
@@ -168,6 +162,13 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
                 "data": [[x_max, cur_y]],
                 "symbolSize": 10,
                 "itemStyle": { "color": "#f0954f", "borderColor": "#fff", "borderWidth": 1 },
+                // 工作点数值直接标出来,不必悬停;颜色不写死,跟随主题(打印时自动换深色)
+                "label": {
+                    "show": true,
+                    "position": "top",
+                    "distance": 6,
+                    "formatter": format!("{:.1} GiB", cur_y),
+                },
                 "tooltip": {
                     "formatter": "fn:kvCurTip",
                 },
@@ -357,6 +358,15 @@ mod tests {
         let cap = r.mem_size_bytes as f64 / GIB;
         let max = o["yAxis"]["max"].as_f64().expect("yAxis 应显式设 max");
         assert!(max >= cap, "y 轴上界 {max} 应不小于容量 {cap}");
+    }
+
+    /// y 上界取整刻度:不取整时是 88.00,和容量线压着的 80.00 刻度挤在一起(实测)。
+    #[test]
+    fn y_axis_max_is_a_whole_tick() {
+        let (r, ctx) = case(1);
+        let o = option(&r, ctx);
+        // 容量 80 GiB、曲线末点 ~17 GiB:放 10% 余量后是 88,取整刻度 → 100
+        assert_eq!(o["yAxis"]["max"].as_f64().unwrap(), 100.0);
     }
 
     /// 权重单独就超过每卡容量时(70B 放在单卡 H100 上),KV 还没开始涨就已经放不下。
