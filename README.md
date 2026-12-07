@@ -17,7 +17,7 @@
 <img src="docs/images/screenshot.png" alt="LLM Roofline Analyzer screenshot" width="880">
 
 *Given a model, a chip and a parallel strategy — TTFT, TPOT, throughput, memory,
-and a roofline view of where the time goes. Recomputed on every keystroke, in microseconds,
+and a roofline view of where the time goes. Recomputed on every change, in microseconds,
 with zero servers involved.*
 
 </div>
@@ -30,7 +30,8 @@ with zero servers involved.*
 - [How it works](#how-it-works) · [Accuracy](#accuracy--genz-parity)
 - [Built-in catalog](#built-in-catalog) · [Precision](#precision) · [Presets](#presets)
 - [Modeling assumptions](#modeling-assumptions) · [Getting started](#getting-started)
-- [Limitations](#honest-limitations) · [FAQ](#faq) · [Roadmap](#roadmap) · [Contributing](#contributing)
+- [Limitations](#honest-limitations) · [FAQ](#faq) · [Roadmap](#roadmap)
+- [Contributing](#contributing) · [License](#license--acknowledgements)
 
 ## Why
 
@@ -69,8 +70,9 @@ Two crates, no framework between them and the math:
   8×B100, int4 quantization, 32K long context, batch 64, …) in a single click.
 - **Copy a summary** — one button turns the current configuration and its metrics into
   plain text you can paste into an issue or a chat window.
-- **Instant everything** — no buttons, no requests, no loading states; the model
-  rebuilds on each keystroke in microseconds.
+- **Instant everything** — no requests, no loading states; the model rebuilds in
+  microseconds on every change (sliders and selects immediately, number fields when
+  you leave them or press Enter).
 
 ## Architecture
 
@@ -332,10 +334,11 @@ any static host works, and the WASM must be served with `Content-Type: applicati
 `instantiate` path).
 
 A release build is **≈400 KB** of WASM plus ~33 KB of JS; the whole `dist/` (fonts and
-the vendored ECharts included) is about 1.5 MB. A debug build is roughly 20× larger —
+the vendored ECharts included) is about 1.5 MB. A debug build is roughly 25× larger —
 always pass `--release` when you deploy.
 
-CI runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, a WASM build
+CI runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test`, a WASM build
 and a release Trunk build on every push to `main` and every pull request — plus a
 bundle-size gate that fails if the release WASM exceeds 1 MB.
 
@@ -372,7 +375,7 @@ bandwidth and efficiency factors.
 
 **Why Rust and not Python?** The modeling core is a pure function with no dependencies,
 which makes it testable on the host, portable to WASM, and fast enough to recompute the
-whole model on every keystroke.
+whole model on every change.
 
 ## Roadmap
 
@@ -397,7 +400,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 [MIT](LICENSE). The modeling formulas, efficiency factors and precision-multiplier
 tables are ported from [GenZ-LLM-Analyzer](https://github.com/astra-sim/GenZ-LLM-Analyzer)
-(MIT, ICCAD'26, now named ECHELON). `crates/web/assets/js/echarts.min.js` is a vendored,
+(MIT, ICCAD'26, now named ECHELON). `crates/analyzer` is a derivative work, so the
+upstream copyright notice and MIT text are kept verbatim in [`LICENSE-GenZ`](LICENSE-GenZ);
+`index.html` copies it into every build, and a test fails if it goes missing.
+`crates/web/assets/js/echarts.min.js` is a vendored,
 byte-identical copy of `dist/echarts.min.js` from the npm package
 [ECharts 5.6.0](https://echarts.apache.org/) (Apache-2.0, © The Apache Software Foundation).
 Its license texts are mirrored from the same package — with the package's layout intact —

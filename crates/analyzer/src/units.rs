@@ -60,7 +60,9 @@ pub(crate) fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
 /// 元素数 → 字节数(四舍五入到整字节)。
 ///
 /// 整数乘数精度(fp32/bf16/fp8/int8)的结果与整数乘法逐位相同,parity 金标准不受影响;
-/// sub-byte 精度与 GenZ 的浮点字节数相对误差 < 1 B(可忽略)。
+/// sub-byte 精度与 GenZ 的浮点字节数**绝对**误差 < 1 B(每张量四舍五入一次):
+/// 相对误差在真实规模的模型上 < 1e-6,极小的自定义模型(编辑器允许的最小维度)上可达 ~0.8%,
+/// 仍在 parity 的 1% 容差内。
 /// 元素数过大导致字节数超出 u64 时饱和到 u64::MAX(而不是回绕)。
 pub(crate) fn mem_bytes(elems: u64, b: Bits) -> u64 {
     let (num, den) = mem_bytes_ratio(b);

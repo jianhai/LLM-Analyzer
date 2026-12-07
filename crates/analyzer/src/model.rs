@@ -191,12 +191,30 @@ impl ModelConfig {
 ///
 /// `tp` 为 0 时 panic(分片要按 tp 取整除)。[`analyze`](crate::analyze) 会先校验 tp,
 /// 直接调用本函数的库使用者需自行保证 `tp >= 1`。
+/// debug 下的维度守卫:八个字段必须都 ≥ 1。
+///
+/// `h` / `v` 的分片没有 `.max(1)` 兜底 —— H=0 或 V=0 会静默产出退化算子图
+/// (注意力被整体抹掉),既不 panic 也不报错。[`analyze`](crate::analyze) 会先校验,
+/// 直接调用 [`prefill_ops`] / [`decode_ops`] 的库使用者靠这个断言发现问题。
+/// (早先的断言只查 hkv / df,而那两个字段本就带 `.max(1)`。)
+fn debug_assert_dims(m: &ModelConfig) {
+    debug_assert!(
+        m.vocab_size >= 1
+            && m.hidden_size >= 1
+            && m.intermediate_size >= 1
+            && m.num_ffi >= 1
+            && m.num_decoder_layers >= 1
+            && m.num_attention_heads >= 1
+            && m.num_key_value_heads >= 1
+            && m.head_dim >= 1,
+        "all model dimensions must be >= 1: {:?}",
+        m
+    );
+}
+
 pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
     assert!(tp >= 1, "tp must be >= 1, got {tp}");
-    debug_assert!(
-        m.num_key_value_heads >= 1 && m.intermediate_size >= 1,
-        "num_key_value_heads and intermediate_size must be >= 1"
-    );
+    debug_assert_dims(m);
 
     let (tp, s, d, dq, fi) = (tp as u64, seq_len, m.hidden_size, m.head_dim, m.num_ffi);
     let (h, hkv) = (
@@ -323,10 +341,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
 /// 直接调用本函数的库使用者需自行保证 `tp >= 1`。
 pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> Vec<Op> {
     assert!(tp >= 1, "tp must be >= 1, got {tp}");
-    debug_assert!(
-        m.num_key_value_heads >= 1 && m.intermediate_size >= 1,
-        "num_key_value_heads and intermediate_size must be >= 1"
-    );
+    debug_assert_dims(m);
 
     let (tp, d, dq, fi) = (tp as u64, m.hidden_size, m.head_dim, m.num_ffi);
     let (h, hkv) = (

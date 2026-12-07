@@ -167,4 +167,40 @@ mod tests {
             );
         }
     }
+
+    /// 上游 GenZ-LLM-Analyzer 的 MIT 声明必须随源码树与构建产物一起分发。
+    ///
+    /// `crates/analyzer` 是 GenZ 的移植(衍生作品):MIT 要求副本附带版权声明与许可原文。
+    /// 仓库根的 LICENSE-GenZ 是唯一真源(逐字拷贝自上游),`index.html` 用 `rel="copy-file"`
+    /// 把它拷进 dist;两份 README 的「许可与致谢」指向它。少任何一环这里都会失败。
+    #[test]
+    fn upstream_genz_license_ships_with_source_and_dist() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("LICENSE-GenZ")).expect("LICENSE-GenZ");
+        assert!(
+            text.starts_with("MIT License\n"),
+            "LICENSE-GenZ 应是上游 MIT 原文"
+        );
+        assert!(
+            text.contains("Copyright (c) 2024 Multifidelity Roofline Analysis"),
+            "应保留上游的版权行"
+        );
+        assert!(text.contains("Permission is hereby granted, free of charge"));
+
+        let html = include_str!("../index.html");
+        assert!(
+            html.contains("rel=\"copy-file\"") && html.contains("LICENSE-GenZ"),
+            "index.html 应把 LICENSE-GenZ 拷进构建产物"
+        );
+        let readmes = [
+            ("README.md", include_str!("../../../README.md")),
+            ("README.zh-CN.md", include_str!("../../../README.zh-CN.md")),
+        ];
+        for (name, readme) in readmes {
+            assert!(
+                readme.contains("LICENSE-GenZ"),
+                "{name} 的许可一节应指向 LICENSE-GenZ"
+            );
+        }
+    }
 }

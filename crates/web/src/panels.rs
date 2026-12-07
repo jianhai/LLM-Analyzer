@@ -144,13 +144,15 @@ fn SelectSignal(
 ///
 /// 窄屏(≤900px)下这一栏折叠成一条标题,默认收起:纯 CSS 的 checkbox 开关,
 /// 不引入 JS 状态 —— 桌面端恒展开,规则见 style.css 的 `.fold-body`。
+/// 标题带 `--fold` 修饰类:节标题右侧那条延展线画在 label 里(夹在文字与折叠箭头之间),
+/// 而不是像其他节标题那样画在 h2 的 ::after 上。
 #[component]
 pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
     view! {
         <section class="panel panel--side sidebar">
             <input type="checkbox" id="params-fold" class="fold-toggle" />
-            <h2 class="sidebar-title">
+            <h2 class="sidebar-title sidebar-title--fold">
                 <label for="params-fold" class="fold-label">
                     <span>"规模参数"</span>
                     <span class="fold-arrow" aria-hidden="true"></span>
@@ -212,7 +214,9 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
 /// 滑块刻度总数。滑块本身只认 0..=SLIDER_POS 的位置,真正的数值按对数换算:
 /// 线性刻度下 batch 8 / 输入 2048 / 输出 256 的滑块全都挤在轨道最左边(实测),
 /// 而这几个值正是常用区间 —— 轨道右半边对应的量级平时根本用不到。
-const SLIDER_POS: f64 = 1000.0;
+/// 10000 而不是 1000:batch 1..=256 的对数刻度在高端很密(254→255 只差 0.7 个千分位),
+/// 1000 个位置里有 12 个整数取不到(200 / 208 / 215 … 254);万分之一的位置全部够用。
+const SLIDER_POS: f64 = 10_000.0;
 
 /// 数值 → 滑块位置(0..=SLIDER_POS,等比即等距)。
 pub fn value_to_pos(v: u64, min: u64, max: u64) -> f64 {
@@ -333,12 +337,24 @@ mod tests {
                 v += step * ((v / step).max(1) * 3).max(1);
             }
             // 任意位置都落在 step 网格上且不越界
-            for pos in [0.0, 1.0, 250.0, 500.0, 750.0, 999.0, 1000.0] {
+            for pos in [0.0, 1.0, 250.0, 2500.0, 5000.0, 7500.0, 9999.0, SLIDER_POS] {
                 let got = pos_to_value(pos, min, max, step);
                 assert!((min..=max).contains(&got), "{got} 越界");
                 assert_eq!(got % step, 0, "{got} 不是 step 的倍数");
             }
         }
+    }
+
+    /// 回归:1000 个位置时 batch 的高端有 12 个整数滑不到(200 / 208 / 215 … 254),
+    /// 数字框填 254 后滑块被摆到 255 的位置。每个整数都必须有至少一个位置能命中。
+    #[test]
+    fn every_batch_value_is_reachable_from_the_slider() {
+        let mut reached = vec![false; 257];
+        for p in 0..=(SLIDER_POS as u64) {
+            reached[pos_to_value(p as f64, 1, 256, 1) as usize] = true;
+        }
+        let missing: Vec<u64> = (1u64..=256).filter(|v| !reached[*v as usize]).collect();
+        assert!(missing.is_empty(), "滑块取不到的 batch 值:{missing:?}");
     }
 
     #[test]

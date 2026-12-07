@@ -64,8 +64,12 @@ pub fn bytes(v: f64) -> String {
 }
 
 /// 字节自适应的紧凑版(明细表与 tooltip 用):B / KiB / MiB(1 位小数),GiB 2 位。
-pub fn bytes_short(bytes: u64) -> String {
-    bytes_units(bytes as f64, |i| match i {
+/// 收 f64:明细表的相位小计是 f64 累加(各算子的 u64 相加可能超出 u64)。非有限值 → "—"。
+pub fn bytes_short(bytes: f64) -> String {
+    if !bytes.is_finite() {
+        return "—".to_string();
+    }
+    bytes_units(bytes, |i| match i {
         0 => 0,
         3 => 2,
         _ => 1,
@@ -178,11 +182,17 @@ mod tests {
     #[test]
     fn bytes_have_a_byte_unit_and_carry_at_boundaries() {
         const GIB: u64 = 1_073_741_824;
-        assert_eq!(bytes_short(0), "0 B");
-        assert_eq!(bytes_short(1), "1 B");
-        assert_eq!(bytes_short(1023), "1023 B");
-        assert_eq!(bytes_short(1024), "1.0 KiB");
-        assert_eq!(bytes_short(GIB - 1), "1.00 GiB");
+        assert_eq!(bytes_short(0.0), "0 B");
+        assert_eq!(bytes_short(1.0), "1 B");
+        assert_eq!(bytes_short(1023.0), "1023 B");
+        assert_eq!(bytes_short(1024.0), "1.0 KiB");
+        assert_eq!(bytes_short((GIB - 1) as f64), "1.00 GiB");
+        // 相位小计的 f64 累加可能超出 u64:仍按字节档格式化,不回绕(2^64 B = 2^34 GiB)
+        assert_eq!(
+            bytes_short(18_446_744_073_709_551_616.0),
+            "17179869184.00 GiB"
+        );
+        assert_eq!(bytes_short(f64::NAN), "—");
         assert_eq!(bytes(1.0), "1 B");
         assert_eq!(bytes(1024.0 * 1024.0 - 0.4), "1.00 MiB");
         assert_eq!(bytes(1024.0 * 1024.0 * 1024.0 - 1.0), "1.00 GiB");

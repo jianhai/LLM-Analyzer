@@ -17,7 +17,7 @@
 <img src="docs/images/screenshot.png" alt="LLM Roofline Analyzer 截图" width="880">
 
 *选定模型、芯片与并行策略——即刻得到 TTFT、TPOT、吞吐、显存,以及时间花在哪里的
-屋顶线视角。每次按键微秒级全量重算,零服务器。*
+屋顶线视角。每次改动微秒级全量重算,零服务器。*
 
 </div>
 
@@ -29,7 +29,8 @@
 - [建模原理](#建模原理) · [精度](#精度--genz-parity)
 - [内置目录](#内置目录) · [精度档位](#精度档位) · [预设场景](#预设场景)
 - [建模假设](#建模假设) · [快速开始](#快速开始)
-- [诚实的局限](#诚实的局限) · [FAQ](#faq) · [Roadmap](#roadmap) · [贡献](#贡献指南)
+- [诚实的局限](#诚实的局限) · [FAQ](#faq) · [Roadmap](#roadmap)
+- [贡献](#贡献指南) · [许可与致谢](#许可与致谢)
 
 ## 为什么做这个
 
@@ -60,7 +61,8 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 - **一键预设**:八种真实部署形态(70B 8×H100、405B 8×B100、int4 量化、
   32K 长上下文、batch 64……)一次点击切换
 - **复制摘要**:一个按钮把当前配置与指标变成纯文本,直接粘进 issue 或聊天窗口
-- **即时一切**:无按钮、无请求、无 loading;每次按键微秒级重建模型
+- **即时一切**:无请求、无 loading;每次改动微秒级重建模型(滑块 / 下拉即时,
+  数字框在失焦或回车时提交)
 
 ## 架构
 
@@ -309,10 +311,10 @@ cd crates/web && trunk build --release --public-url /Analyzer/
 退回较慢的 `instantiate` 路径并在控制台警告)。
 
 release 构建的 WASM 是 **≈400 KB**,JS 约 33 KB;整个 `dist/`(含字体与 vendored 的
-ECharts)约 1.5 MB。debug 构建大约是它的 20 倍 —— 部署时务必带 `--release`。
+ECharts)约 1.5 MB。debug 构建大约是它的 25 倍 —— 部署时务必带 `--release`。
 
 CI 在每次推送到 `main` 与每个 PR 上跑 `cargo fmt --check`、
-`cargo clippy -- -D warnings`、`cargo test`、WASM 构建与 release Trunk 构建 ——
+`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test`、WASM 构建与 release Trunk 构建 ——
 外加一道体积闸门:release WASM 超过 1 MB 即失败。
 
 ## 诚实的局限
@@ -342,7 +344,7 @@ TP」:70B 在 H100 上 TP 8 时,权重从约 141 GB(约 131 GiB)降到每卡约 
 包括自定义片上带宽与效率因子。
 
 **为什么用 Rust 而不是 Python?** 建模核心是一个零依赖的纯函数,因而可以在 host
-上直接测试、能编到 WASM、也快到可以在每次按键时重算整个模型。
+上直接测试、能编到 WASM、也快到可以在每次改动时重算整个模型。
 
 ## Roadmap
 
@@ -366,7 +368,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 [MIT](LICENSE)。建模公式、效率系数与精度乘数表移植自
 [GenZ-LLM-Analyzer](https://github.com/astra-sim/GenZ-LLM-Analyzer)(MIT,
-ICCAD'26 论文工具,现名 ECHELON)。`crates/web/assets/js/echarts.min.js` 是 npm 包
+ICCAD'26 论文工具,现名 ECHELON)。`crates/analyzer` 是它的移植(衍生作品),上游的
+版权声明与 MIT 许可原文逐字保留在 [`LICENSE-GenZ`](LICENSE-GenZ);`index.html` 把它
+拷进每次构建产物,文件缺失时会有测试失败。`crates/web/assets/js/echarts.min.js` 是 npm 包
 [ECharts 5.6.0](https://echarts.apache.org/) 里 `dist/echarts.min.js` 的逐字节相同副本
 (Apache-2.0,© The Apache Software Foundation)。许可原文镜像自同一个 npm 包、保持包内
 的目录布局,放在 `crates/web/assets/js/echarts-license/`(`LICENSE`、`NOTICE`,以及内嵌

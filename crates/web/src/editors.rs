@@ -34,12 +34,16 @@ pub fn enter_custom_system(ctx: &AppCtx) {
 }
 
 /// 下拉变更分发:v 为哨兵 → 进入自定义;否则回到内置。
+///
+/// 回到内置时**先设 key 再清 custom**:反过来会有「custom 已是 None、key 仍是哨兵」的
+/// 中间态,那一拍里 `AppCtx::model()` 会去静态表查哨兵而 panic。现在没触发只是因为
+/// Effect 走微任务、两次写入都完成后才重算;这个顺序下两种中间态都合法(自定义优先)。
 pub fn on_model_change(ctx: &AppCtx, v: &'static str) {
     if v == CUSTOM_SENTINEL {
         enter_custom_model(ctx);
     } else {
-        ctx.custom_model.set(None);
         ctx.model_key.set(v);
+        ctx.custom_model.set(None);
     }
 }
 
@@ -47,8 +51,8 @@ pub fn on_system_change(ctx: &AppCtx, v: &'static str) {
     if v == CUSTOM_SENTINEL {
         enter_custom_system(ctx);
     } else {
-        ctx.custom_system.set(None);
         ctx.system_key.set(v);
+        ctx.custom_system.set(None);
     }
 }
 

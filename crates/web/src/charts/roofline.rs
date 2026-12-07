@@ -25,6 +25,11 @@ const BUBBLE_MAX: f64 = 26.0;
 /// 轴上界的余量系数:数据最大值先乘它再取 1-2-5 上界。
 /// 1.15 足以让峰值线/最右点离开画布边,又不会多占一整格 decade。
 const AXIS_HEADROOM: f64 = 1.15;
+/// 轴下界的余量(decade):最小值先减它再向下取整到 decade。
+/// 只垫 0.15 格 —— 以前垫整整一格,最左/最下的点离画布边还有一个 decade 的空白,
+/// 屋顶线只占画布的上半截(实测 8B/H100:y 轴 100G..2P 共 4.3 格,数据全在顶部 1.3 格)。
+/// 0.15 格在 400px 高的图上约 18px,仍大于最大气泡的半径(13px),点不会被裁。
+const AXIS_PAD: f64 = 0.15;
 
 /// 当前精度下的有效峰值 FLOP/s(bf16 峰值 / compute_multiplier × eff_compute)。
 pub fn peak_flops(sys: &NpuSpec, bits: Bits) -> f64 {
@@ -71,7 +76,9 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         .filter(|o| o.intensity > 0.0 && o.attained_flops > 0.0)
         .collect();
 
-    // x 范围:按数据 decade 对齐(pad 整格),保证 log 轴刻度落在 10^k 上。
+    // x 范围:下界按数据 decade 对齐(垫 AXIS_PAD),保证 log 轴刻度落在 10^k 上;
+    // 上界直接对数据最大值取 1-2-5(不再先 ceil 到 decade —— 那会与余量系数叠加,
+    // 最右点右边空出整整一格)。
     // 纯按数据定,不设写死的上下限 —— 上限曾是 1e4 且只会收窄,
     // 405B 的 FFN(片外强度 ≈1.2e4)就被静默裁到图外。
     let (mut lo, mut hi) = (1.0, 1e3);
@@ -79,17 +86,12 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         let d: Vec<_> = plottable.iter().map(|o| o.intensity.log10()).collect();
         let dmin = d.iter().cloned().fold(f64::INFINITY, f64::min);
         let dmax = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        lo = 10f64.powf(dmin.floor());
-        hi = 10f64.powf(dmax.ceil());
-        // 所有点挤在同一个 decade(log 轴 min == max 画不出来)
-        if hi <= lo {
-            hi = lo * 10.0;
-        }
+        lo = 10f64.powf((dmin - AXIS_PAD).floor());
+        hi = 10f64.powf(dmax);
     }
-    // 上界再按 1-2-5 外扩一档:最右的点不再贴着右缘
     hi = nice_log_max(hi * AXIS_HEADROOM);
 
-    // y 范围:散点与屋顶线 min(peak, x·bw) 的下界/上界各 pad 半格
+    // y 范围:散点与屋顶线 min(peak, x·bw) 的下界/上界各留余量
     let roof_min_at = |x: f64| peak.min(x * bw);
     let mut y_lo = roof_min_at(lo);
     let mut y_hi = peak;
@@ -97,10 +99,10 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         y_lo = y_lo.min(o.attained_flops);
         y_hi = y_hi.max(o.attained_flops);
     }
-    // 下界 decade 对齐,避免 log 轴出现 2.4169… 之类的非整刻度;
+    // 下界 decade 对齐(垫 AXIS_PAD),避免 log 轴出现 2.4169… 之类的非整刻度;
     // 上界取 1-2-5 —— peak 989 TFLOP/s 配 decade 上界 1.00P 时,屋顶平台与
     // Prefill 点簇整排压在画布顶边(实测),读不出「离峰值还有多远」。
-    y_lo = 10f64.powf((y_lo.log10() - 1.0).floor()).max(1e6);
+    y_lo = 10f64.powf((y_lo.log10() - AXIS_PAD).floor()).max(1e6);
     y_hi = nice_log_max(y_hi * AXIS_HEADROOM);
 
     // 屋顶线:200 点
@@ -134,8 +136,8 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
                     phase_label(phase),
                     crate::fmt::ms(o.ms),
                     crate::fmt::count(o.macs as f64),
-                    crate::fmt::bytes_short(o.offchip_bytes),
-                    crate::fmt::bytes_short(o.bytes),
+                    crate::fmt::bytes_short(o.offchip_bytes as f64),
+                    crate::fmt::bytes_short(o.bytes as f64),
                     o.intensity,
                     bound_zh(o.bound),
                 );
@@ -207,8 +209,11 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
                 "data": roof_data,
                 "symbol": "none",
                 "smooth": false,
-                "lineStyle": { "color": "#7a8291", "width": 2 },
-                "itemStyle": { "color": "#7a8291" },
+                // 屋顶线用标签灰(theme:roof 令牌:深色画布上与 C_MUTE 同值,打印时换更深的一档,
+                // 否则白纸上这条线太淡):比系列色暗一档,不与两相散点抢眼,
+                // 但在透明画布(蓝图网格透出)上仍要读得清
+                "lineStyle": { "color": "theme:roof", "width": 2 },
+                "itemStyle": { "color": "theme:roof" },
                 // 字符串模板 "{c}" 对二维数据输出的是原始数值对(「63.09,1.2e+12」),没有单位
                 "tooltip": { "formatter": "fn:roofTip" },
                 "z": 1,
@@ -272,6 +277,26 @@ mod tests {
     fn fp8_peak_is_2x_bf16() {
         let sys = systems::get("H100_GPU").unwrap();
         assert!((peak_flops(&sys, Bits::Fp8) / peak_flops(&sys, Bits::Bf16) - 2.0).abs() < 1e-9);
+    }
+
+    /// 轴量程贴着数据:下界只垫 AXIS_PAD,上界只乘余量再取 1-2-5。
+    /// 回归:x 上界曾先 ceil 到 decade 再乘 1.15(8B/H100 下是 20K,最右点 ≈2.5K,
+    /// 右边空出一整格),y 下界曾垫整整一格(100G,屋顶线只占画布上半截)。
+    #[test]
+    fn axis_bounds_hug_the_data() {
+        let sys = systems::get("H100_GPU").unwrap();
+        let o = option(&report(), &sys, Bits::Bf16);
+        let x_max = o["xAxis"]["max"].as_f64().unwrap();
+        let y_min = o["yAxis"]["min"].as_f64().unwrap();
+        assert_eq!(x_max, 5e3, "x 上界应是不小于最右点 × 1.15 的最小 1-2-5 值");
+        assert_eq!(y_min, 1e12, "y 下界应比最低点低不到一格 decade");
+        // 所有可画算子都在量程内
+        let r = report();
+        for op in &r.per_op {
+            if op.intensity > 0.0 && op.attained_flops > 0.0 {
+                assert!(op.intensity <= x_max && op.attained_flops >= y_min);
+            }
+        }
     }
 
     /// 面板标题/副标题由 HTML(EChart 组件的 panel-head)渲染,不画进 canvas:

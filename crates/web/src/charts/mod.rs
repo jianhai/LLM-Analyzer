@@ -23,8 +23,14 @@ pub fn bound_zh(b: Bound) -> &'static str {
 
 /// 线性轴上界:不小于 x 的「整刻度」(步长取 1 / 2 / 2.5 / 5 × 10^k,约 5 格)。
 /// 工作点 2304 → 2500;否则 ECharts 会在 2,000 旁边再挤一个「2,304」。
+/// 量程完全按 x 取:以前有个 0.2 的下限,极小量程(编辑器极值下 decode 相位
+/// 总耗时 2.2e-8 ms)的柱子只占轴的千万分之一,画出来是空的。
 pub fn nice_max(x: f64) -> f64 {
-    let raw = (x / 5.0).max(0.2);
+    // 非正 / NaN 一并挡掉:0 的 log10 是 -inf,会一路算出 NaN 轴
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    let raw = x / 5.0;
     let mag = 10f64.powf(raw.log10().floor());
     let norm = raw / mag;
     let step = [1.0, 2.0, 2.5, 5.0, 10.0]
@@ -134,6 +140,20 @@ mod tests {
         assert_eq!(nice_max(4096.0), 5000.0);
         assert_eq!(nice_max(320.0), 400.0);
         assert_eq!(nice_max(1.0), 1.0);
+    }
+
+    /// 回归:量程曾有不小于 0.2 的下限,极小的相位总耗时在轴上只占千万分之一(柱子不可见)。
+    #[test]
+    fn nice_max_follows_tiny_ranges() {
+        let m = nice_max(2.43e-8);
+        assert!((2.43e-8..0.2).contains(&m), "nice_max(2.43e-8) = {m}");
+        // 非正 / NaN 不 panic、不产出 NaN 轴
+        for x in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                nice_max(x).is_finite() && nice_max(x) > 0.0,
+                "nice_max({x})"
+            );
+        }
     }
 
     /// log 轴上界:必须 ≥ 输入,且只在 1-2-5 序列里取。

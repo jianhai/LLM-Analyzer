@@ -38,7 +38,9 @@ pub fn App() -> impl IntoView {
 
     // 明细表的排序状态:必须活在这个组件里 —— OpTable 每次改参都会重建,
     // 放在它内部的话用户点好的排序会跟着参数一起被重置。
-    let op_sort: RwSignal<OpSort> = RwSignal::new(None);
+    // 初值就是「耗时降序」(与 analyzer 给的顺序逐行相同):显式写成排序态,
+    // 列头的 aria-sort 与面板副标题才说的是真话(以前初始态所有列都是 aria-sort="none")。
+    let op_sort: RwSignal<OpSort> = RwSignal::new(Some((OP_COL_MS, false)));
 
     // 当前工作点的上下文长度(in + out):KV 曲线与它的状态说明共用,analyzer 内部也是这个口径
     let ctx_len = ctx.clone();
@@ -107,7 +109,7 @@ pub fn App() -> impl IntoView {
         )
     };
 
-    // 指标卡:Ok / Err 两种状态共用同一套视图类型,改参时 Leptos 原地重建、不换节点
+    // 读数条:Ok / Err 两种状态共用同一套视图类型,改参时 Leptos 原地重建、不换节点
     let ctx_cards = ctx.clone();
     let report_cards = report;
     let cards = move || {
@@ -122,25 +124,27 @@ pub fn App() -> impl IntoView {
         let value = |f: &dyn Fn(&analyzer::Report) -> String| {
             r.as_ref().map(f).unwrap_or_else(|| "—".to_string())
         };
+        // 装不下时整条边框转红:OOM 是这一组读数里最需要被看见的事实
+        let oom = r.as_ref().is_some_and(|r| !r.fits_in_memory);
         view! {
-            <div class="cards">
-                <MetricCard
+            <div class="readout" class:oom=oom>
+                <MetricCell
                     title="TTFT"
                     value=value(&|r| fmt::ms(r.ttft_ms))
                     sub=Some(format!("prefill {in_len} tok × {batch} seq"))
                 />
-                <MetricCard
+                <MetricCell
                     title="TPOT"
                     value=value(&|r| fmt::ms(r.tpot_ms))
                     sub=Some(format!("decode {out_len} tok × {batch} seq"))
                 />
-                <MetricCard
+                <MetricCell
                     title="吞吐"
                     emph=true
                     value=value(&|r| format!("{} tok/s", fmt::tps(r.decode_throughput_tps)))
                     sub=Some(format!("batch {batch} · TP {tp}"))
                 />
-                <MemCard report=r.clone()/>
+                <MemCell report=r.clone()/>
             </div>
         }
     };
@@ -150,8 +154,14 @@ pub fn App() -> impl IntoView {
             <header class="topbar-wrap">
                 <div class="topbar-inner">
                 <div class="brand">
+                // 品牌标记与 favicon 同一条屋顶折线(index.html 内联的 SVG)
+                <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+                    <path d="M5 24 L13 12 L19 19 L27 7"/>
+                </svg>
+                <div class="brand-text">
                     <h1>"LLM Roofline Analyzer"</h1>
                     <p class="brand-sub">"LLM 推理性能建模 · 纯 Rust · 无后端"</p>
+                </div>
                 </div>
                 <TopBar/>
                 </div>
@@ -276,17 +286,47 @@ const OP_COLUMNS: &[(&str, bool)] = &[
     ("占比", false),
     ("受限", true),
 ];
+/// 「耗时」列的下标:analyzer 给的默认顺序就是按它降序,排序态的初值指向它。
+const OP_COL_MS: usize = 5;
+/// 「占比」列的下标:分母是所在相位而不是全表,列头要能悬停说明。
+const OP_COL_SHARE: usize = 6;
 
-/// 各相位总耗时:占比列与底部小计共用同一个口径。
-fn phase_totals(per_op: &[analyzer::OpStat]) -> Vec<(analyzer::analyze::Phase, f64)> {
+/// 各相位的合计:占比列与底部小计共用同一个口径。
+///
+/// 次数 / MACs / 字节按 f64 累加:相位内各算子的 u64 相加可能超出 u64
+/// (较大的自定义模型 + 满 batch 时 prefill 相位 ≈ 2.3e19 > u64::MAX),
+/// `.sum::<u64>()` 在 release 下静默回绕成小 5 倍的数、在 debug 下直接 panic
+/// (CSR 没有 panic hook,整条响应式链就此死掉)。显示只要 3 位有效数字,f64 足够。
+#[derive(Clone)]
+struct PhaseTotal {
+    phase: analyzer::analyze::Phase,
+    ms: f64,
+    count: f64,
+    macs: f64,
+    bytes: f64,
+}
+
+fn phase_totals(per_op: &[analyzer::OpStat]) -> Vec<PhaseTotal> {
     [
         analyzer::analyze::Phase::Prefill,
         analyzer::analyze::Phase::Decode,
     ]
     .into_iter()
-    .map(|p| {
-        let total: f64 = per_op.iter().filter(|o| o.phase == p).map(|o| o.ms).sum();
-        (p, total)
+    .map(|phase| {
+        let mut t = PhaseTotal {
+            phase,
+            ms: 0.0,
+            count: 0.0,
+            macs: 0.0,
+            bytes: 0.0,
+        };
+        for o in per_op.iter().filter(|o| o.phase == phase) {
+            t.ms += o.ms;
+            t.count += o.count as f64;
+            t.macs += o.macs as f64;
+            t.bytes += o.bytes as f64;
+        }
+        t
     })
     .collect()
 }
@@ -294,11 +334,11 @@ fn phase_totals(per_op: &[analyzer::OpStat]) -> Vec<(analyzer::analyze::Phase, f
 /// 某算子占**所在相位**总耗时的比例(0..1)。
 /// 分母是相位而不是全表:两个相位的量程差两个数量级(284 ms vs 4.78 ms),
 /// 按全表算的话 decode 的每一行都只有百分之几,读不出「decode 里谁最贵」。
-fn op_share(op: &analyzer::OpStat, totals: &[(analyzer::analyze::Phase, f64)]) -> f64 {
+fn op_share(op: &analyzer::OpStat, totals: &[PhaseTotal]) -> f64 {
     let total = totals
         .iter()
-        .find(|(p, _)| *p == op.phase)
-        .map(|(_, t)| *t)
+        .find(|t| t.phase == op.phase)
+        .map(|t| t.ms)
         .unwrap_or(0.0);
     if total > 0.0 {
         op.ms / total
@@ -311,7 +351,7 @@ fn cmp_op(
     a: &analyzer::OpStat,
     b: &analyzer::OpStat,
     col: usize,
-    totals: &[(analyzer::analyze::Phase, f64)],
+    totals: &[PhaseTotal],
 ) -> std::cmp::Ordering {
     match col {
         0 => a.name.cmp(b.name),
@@ -377,7 +417,7 @@ fn OpTable(per_op: Vec<analyzer::OpStat>, sort: RwSignal<OpSort>) -> impl IntoVi
                     <td>{phase_label(op_stat.phase)}</td>
                     <td>{op_stat.count.to_string()}</td>
                     <td>{fmt::count(op_stat.macs as f64)}</td>
-                    <td>{fmt::bytes_short(op_stat.bytes)}</td>
+                    <td>{fmt::bytes_short(op_stat.bytes as f64)}</td>
                     <td>{fmt::ms(op_stat.ms)}</td>
                     <td class="share" style=format!("--w:{:.1}%", share * 100.0)>
                         <span class="share-num">{format!("{:.1}%", share * 100.0)}</span>
@@ -391,7 +431,18 @@ fn OpTable(per_op: Vec<analyzer::OpStat>, sort: RwSignal<OpSort>) -> impl IntoVi
         <details class="op-table">
             <summary>
                 <span class="panel-title">"逐算子明细"</span>
-                <span class="panel-sub">"按耗时降序 · 点击展开 · 点列头排序"</span>
+                // 排序说明跟着排序态走:点了「名称」之后还写「按耗时降序」就是错的
+                <span class="panel-sub">
+                    {move || match sort.get() {
+                        None => "按耗时降序".to_string(),
+                        Some((c, asc)) => format!(
+                            "按{}{}",
+                            OP_COLUMNS[c].0,
+                            if asc { "升序" } else { "降序" }
+                        ),
+                    }}
+                    " · 占比按所在相位 · 点击展开 · 点列头排序"
+                </span>
             </summary>
             <div class="op-table-body">
             <table>
@@ -401,7 +452,11 @@ fn OpTable(per_op: Vec<analyzer::OpStat>, sort: RwSignal<OpSort>) -> impl IntoVi
                             let label = *label;
                             let asc_first = *asc_first;
                             view! {
-                                <th scope="col" aria-sort=move || aria_sort(sort.get(), i)>
+                                <th
+                                    scope="col"
+                                    aria-sort=move || aria_sort(sort.get(), i)
+                                    title=if i == OP_COL_SHARE { Some("占所在相位总耗时的比例") } else { None }
+                                >
                                     <button
                                         type="button"
                                         class="th-sort"
@@ -429,20 +484,16 @@ fn OpTable(per_op: Vec<analyzer::OpStat>, sort: RwSignal<OpSort>) -> impl IntoVi
                         {row(op_stat)}
                     </For>
                 </tbody>
-                // 两行相位小计:各相位自己的次数 / MACs / 字节 / 耗时合计
+                // 两行相位小计:各相位自己的次数 / MACs / 字节 / 耗时合计(与占比列同一组数)
                 <tfoot>
-                    {phase_totals(&per_op).into_iter().map(|(phase, ms)| {
-                        let ops: Vec<_> = per_op.iter().filter(|o| o.phase == phase).collect();
-                        let count: u64 = ops.iter().map(|o| o.count).sum();
-                        let macs: u64 = ops.iter().map(|o| o.macs).sum();
-                        let bytes: u64 = ops.iter().map(|o| o.bytes).sum();
+                    {totals.iter().map(|t| {
                         view! {
                             <tr>
-                                <td colspan="2">{format!("{} 小计", phase_label(phase))}</td>
-                                <td>{count.to_string()}</td>
-                                <td>{fmt::count(macs as f64)}</td>
-                                <td>{fmt::bytes_short(bytes)}</td>
-                                <td>{fmt::ms(ms)}</td>
+                                <td colspan="2">{format!("{} 小计", phase_label(t.phase))}</td>
+                                <td>{fmt::count(t.count)}</td>
+                                <td>{fmt::count(t.macs)}</td>
+                                <td>{fmt::bytes_short(t.bytes)}</td>
+                                <td>{fmt::ms(t.ms)}</td>
                                 <td class="share" style="--w:100%">
                                     <span class="share-num">"100%"</span>
                                 </td>
@@ -457,32 +508,44 @@ fn OpTable(per_op: Vec<analyzer::OpStat>, sort: RwSignal<OpSort>) -> impl IntoVi
     }
 }
 
-/// 普通指标卡。emph=true 时读数用强调色(主指标:吞吐)。
-/// sub 为副标题:说明这个读数是在什么条件下算出来的。
+/// 把 fmt 的读数拆成「数字」与「单位」:在最后一个空格处切。
+/// 读数条里数字放大、单位缩小("284 ms" → "284" + "ms"),没有空格的("—")整段当数字。
+fn split_unit(s: &str) -> (&str, Option<&str>) {
+    match s.rsplit_once(' ') {
+        Some((num, unit)) if !num.is_empty() && !unit.is_empty() => (num, Some(unit)),
+        _ => (s, None),
+    }
+}
+
+/// 读数条的一格。emph=true 时读数用强调色并在格顶给一条强调色短线(主指标:吞吐)。
+/// sub 为说明行:说明这个读数是在什么条件下算出来的。
 #[component]
-fn MetricCard(
+fn MetricCell(
     title: &'static str,
     value: String,
     #[prop(default = false)] emph: bool,
     #[prop(default = None)] sub: Option<String>,
 ) -> impl IntoView {
+    let (num, unit) = split_unit(&value);
     view! {
-        <div class="card">
-            <div class="card-title">{title}</div>
-            <div class="card-value" class:accent=emph>{value}</div>
-            {sub.map(|s| view! { <div class="card-sub">{s}</div> })}
+        <div class="readout-cell" class:readout-cell--emph=emph>
+            <div class="readout-label">{title}</div>
+            <div class="readout-value">
+                {num.to_string()}
+                {unit.map(|u| view! { <span class="readout-unit">{u.to_string()}</span> })}
+            </div>
+            {sub.map(|s| view! { <div class="readout-sub">{s}</div> })}
         </div>
     }
 }
 
-/// 显存卡:总量 + 容量条(权重 | KV | 余量)+ 图例;OOM 时红边 + 徽标。
+/// 显存格:总量 + 容量条(权重 | KV | 余量)+ 图例;OOM 时红字 + 徽标(整条的红边在 App 里给)。
 ///
 /// 容量条把「离 OOM 还有多远」变成一眼可读的量,取代原先的三行小字;
-/// 三段的配色与 KV 图的「权重」「权重+KV」两条线同色,卡片与图能直接对上。
+/// 三段的配色与 KV 图的「权重」「权重+KV」两条线同色,读数条与图能直接对上。
 /// 报告为 None(分析出错)时只显示「—」。
 #[component]
-fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl IntoView {
-    let fits = report.as_ref().map(|r| r.fits_in_memory).unwrap_or(true);
+fn MemCell(#[prop(default = None)] report: Option<analyzer::Report>) -> impl IntoView {
     // 两段的宽度(占每卡容量的百分比)。OOM 时权重+KV 超过容量,按比例压回 100%,
     // 「需要多少」由 OOM 徽标说明 —— 条本身只表达「装满了」。
     let segs = report.as_ref().map(|r| {
@@ -497,14 +560,17 @@ fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl Int
             r.kv_bytes as f64 / cap * scale * 100.0,
         )
     });
+    let total = report
+        .as_ref()
+        .map(|r| fmt::bytes(r.total_bytes as f64))
+        .unwrap_or_else(|| "—".to_string());
+    let (num, unit) = split_unit(&total);
     view! {
-        <div class=if fits { "card" } else { "card card-oom" }>
-            <div class="card-title">"显存"</div>
-            <div class="card-value">
-                {report
-                    .as_ref()
-                    .map(|r| fmt::bytes(r.total_bytes as f64))
-                    .unwrap_or_else(|| "—".to_string())}
+        <div class="readout-cell readout-cell--mem">
+            <div class="readout-label">"显存"</div>
+            <div class="readout-value">
+                {num.to_string()}
+                {unit.map(|u| view! { <span class="readout-unit">{u.to_string()}</span> })}
             </div>
             {report.zip(segs).map(|(r, (w, kv))| view! {
                 // 条是装饰:数值在下面的图例里,读屏器读图例即可
@@ -539,7 +605,7 @@ fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl Int
                         }.into_any()
                     }}
                 </div>
-                <div class="card-sub">
+                <div class="readout-sub">
                     {format!("每序列 KV(未分片) {}", fmt::bytes(r.kv_bytes_per_seq as f64))}
                 </div>
                 {(!r.fits_in_memory).then(|| view! {
@@ -553,5 +619,65 @@ fn MemCard(#[prop(default = None)] report: Option<analyzer::Report>) -> impl Int
                 })}
             })}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer::analyze::Phase;
+    use analyzer::{Bound, OpCategory, OpStat};
+
+    fn op(name: &'static str, phase: Phase, macs: u64, ms: f64) -> OpStat {
+        OpStat {
+            name,
+            phase,
+            category: OpCategory::FFN,
+            count: 1,
+            macs,
+            bytes: macs,
+            offchip_bytes: 0,
+            ms,
+            bound: Bound::Compute,
+            attained_flops: 1.0,
+            intensity: 1.0,
+        }
+    }
+
+    /// 回归:相位小计曾用 `.sum::<u64>()` —— 两个各 1.2e19 MACs 的算子相加就超出 u64,
+    /// release 下回绕成一个小得多的数(显示「2300.00 T」变成「4600.00 T」量级的错数),
+    /// debug 下直接 panic。
+    #[test]
+    fn phase_totals_do_not_wrap_around_u64() {
+        let per_op = vec![
+            op("up+gate", Phase::Prefill, 12_000_000_000_000_000_000, 1.0),
+            op("QKV", Phase::Prefill, 11_000_000_000_000_000_000, 0.5),
+            op("up+gate", Phase::Decode, 10, 0.1),
+        ];
+        let totals = phase_totals(&per_op);
+        let prefill = &totals[0];
+        assert_eq!(prefill.phase, Phase::Prefill);
+        assert_eq!(prefill.macs, 2.3e19);
+        assert_eq!(prefill.bytes, 2.3e19);
+        assert_eq!(prefill.ms, 1.5);
+        assert!(prefill.macs > u64::MAX as f64, "应超出 u64 才算覆盖回归");
+        // 回绕时的值是 4.5e18(「4500577.77 T」)
+        assert_eq!(fmt::count(prefill.macs), "23000000.00 T");
+        // 占比的分母仍是相位总耗时
+        assert_eq!(op_share(&per_op[1], &totals), 1.0 / 3.0);
+    }
+
+    /// 读数条的数字 / 单位拆分:fmt 的四个读数都是「数字 空格 单位」,
+    /// 出错态的「—」没有空格,必须整段当数字(否则 rsplit 会切出空串)。
+    #[test]
+    fn split_unit_cuts_at_the_last_space() {
+        assert_eq!(split_unit("284 ms"), ("284", Some("ms")));
+        assert_eq!(split_unit("500 µs"), ("500", Some("µs")));
+        assert_eq!(split_unit("1,674 tok/s"), ("1,674", Some("tok/s")));
+        assert_eq!(split_unit("17.21 GiB"), ("17.21", Some("GiB")));
+        assert_eq!(split_unit("—"), ("—", None));
+        assert_eq!(split_unit(""), ("", None));
+        // 尾随空格切出空单位:不拆,整段当数字
+        assert_eq!(split_unit("1 024 B "), ("1 024 B ", None));
     }
 }

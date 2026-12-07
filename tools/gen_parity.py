@@ -150,7 +150,8 @@ RUST_SYSTEM = {
 }
 
 
-def emit_rust(cases, path: Path):
+def emit_rust(cases) -> str:
+    """渲染 parity_data.rs 的全文(不落盘;名字映射缺失时 SystemExit)。"""
     lines = [
         "// 本文件由 tools/gen_parity.py 自动生成,请勿手改。",
         "// 口径:ttft_ms/tpot_ms 为 GenZ(system_eff=1, decode Bb=1)的 Latency;",
@@ -191,16 +192,21 @@ def emit_rust(cases, path: Path):
             f"weights_mb: {c['weights_mb']!r}, kv_mb: {c['kv_mb']!r} }},"
         )
     lines += ["];", ""]
-    path.write_text("\n".join(lines))
+    return "\n".join(lines)
 
 
 def write_fixtures(cases):
-    """把采集结果落盘:parity.json(审计用)+ parity_data.rs(测试 include!)。"""
+    """把采集结果落盘:parity.json(审计用)+ parity_data.rs(测试 include!)。
+
+    两份内容都先在内存里生成完再一起写:render_rust 会在名字映射缺失时 SystemExit,
+    若先写了 parity.json 再渲染,失败时就留下「json 新、.rs 旧」的半成品
+    (collect 的约定是「采集失败不落盘任何 fixture」,这里同样适用)。
+    """
+    rust = emit_rust(cases)
+    js = json.dumps({"cases": cases}, indent=2) + "\n"
     FIXDIR.mkdir(parents=True, exist_ok=True)
-    (FIXDIR / "parity.json").write_text(
-        json.dumps({"cases": cases}, indent=2) + "\n"
-    )
-    emit_rust(cases, FIXDIR / "parity_data.rs")
+    (FIXDIR / "parity.json").write_text(js, encoding="utf-8")
+    (FIXDIR / "parity_data.rs").write_text(rust, encoding="utf-8")
     print(f"wrote {len(cases)} cases -> {FIXDIR}/parity.json, parity_data.rs")
 
 

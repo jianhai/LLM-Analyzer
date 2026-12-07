@@ -168,7 +168,7 @@ def patch_readmes(cases, parity_line, dry_run=False):
     cov_en, cov_zh = coverage_paragraph(cases)
     for name in READMES:
         path = REPO / name
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         orig = text
 
         # parity 输出行(两份 README 都原样引用);dry-run 时还没有新的实测值,保留原行
@@ -200,7 +200,7 @@ def patch_readmes(cases, parity_line, dry_run=False):
                     flush=True,
                 )
             else:
-                path.write_text(text)
+                path.write_text(text, encoding="utf-8")
                 print(f"   {name}: 已更新", flush=True)
         else:
             print(f"   {name}: 无变化", flush=True)

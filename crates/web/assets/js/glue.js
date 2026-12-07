@@ -51,12 +51,17 @@ const FNS = {
     return "<b>" + head + "</b><br>" + lines.join("<br>") + "<br>合计: " + tot + " ms";
   },
   // KV 增长当前工作点 tooltip(params 为单点 [ctx, GiB])
-  kvCurTip: (p) =>
-    "<b>当前工作点</b><br>ctx = " +
-    Number(p.value[0]).toLocaleString("en-US") +
-    " token<br>每卡需求 " +
-    Number(p.value[1]).toLocaleString("en-US", { maximumFractionDigits: 2 }) +
-    " GiB",
+  kvCurTip: (p) => {
+    const v = p && p.value;
+    if (!Array.isArray(v)) return "";
+    return (
+      "<b>当前工作点</b><br>ctx = " +
+      Number(v[0]).toLocaleString("en-US") +
+      " token<br>每卡需求 " +
+      Number(v[1]).toLocaleString("en-US", { maximumFractionDigits: 2 }) +
+      " GiB"
+    );
+  },
   // 屋顶线 tooltip:数据是 [强度, 可达吞吐],按散点同样的口径给出单位
   roofTip: (p) => {
     const v = p && p.value;
@@ -73,33 +78,38 @@ const FNS = {
 
 // 深色主题默认值:Rust 侧 option 只写系列色,文字/轴线基色在这里统一注入。
 // applyDefaults(base, o):叶子以 o 为准,o 未指定的键由 base 补齐。
-// 字体与 style.css 同体系:轴刻度/数字等宽,标题等宽小字(仪器风),正文 Plex Sans。
+// 字体与 style.css 同体系:轴刻度/数字等宽,图例与轴名走 Plex Sans(标签)。
 // 文字色与字体栈必须与 style.css 的令牌同步(--text / --text-dim / --text-faint /
 // --border-strong / --font-body / --font-mono):canvas 里的字 CSS 管不到。
 // C_FAINT 曾漂成 #5c6675,在面板底色上只有 3.1:1,低于 12px 小字的 4.5:1。
 const C_TEXT = "#e8ebf2";
-const C_MUTE = "#8d97a9";
-const C_FAINT = "#758092";
-const C_LINE = "#323949";
+const C_MUTE = "#9aa4b6";
+const C_FAINT = "#7d8899";
+const C_LINE = "#3a4254";
 const F_SANS = '"IBM Plex Sans", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
 // 中文标签(轴名、图例)也走等宽栈,必须带 CJK 回退,否则落到系统默认等宽字体
 const F_MONO = '"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, "PingFang SC", "Microsoft YaHei", monospace';
 const DARK_BASE = {
   backgroundColor: "transparent",
+  // ECharts 默认 aria.label.enabled = true,会把自动生成的描述写到容器的 aria-label 上,
+  // 覆盖 Rust 侧手写的可访问名称(EChart 组件的 label 属性)。关掉它,读屏器读手写的那条。
+  aria: { label: { enabled: false } },
   textStyle: { color: C_MUTE, fontFamily: F_SANS },
-  legend: { textStyle: { color: C_MUTE, fontFamily: F_MONO } },
+  // 图例是标签(中英混排):走 Plex Sans,与 HTML 面板头的标签同一款字
+  legend: { textStyle: { color: C_MUTE, fontFamily: F_SANS } },
   xAxis: {
     axisLabel: { color: C_MUTE, fontFamily: F_MONO },
     axisLine: { lineStyle: { color: C_LINE } },
     axisTick: { lineStyle: { color: C_LINE } },
-    nameTextStyle: { color: C_FAINT, fontFamily: F_MONO },
+    // 轴名是标签(「算子强度 (FLOP / 片外 Byte)」):走 Plex Sans
+    nameTextStyle: { color: C_FAINT, fontFamily: F_SANS },
     splitLine: { lineStyle: { color: "#222734" } },
   },
   yAxis: {
     axisLabel: { color: C_MUTE, fontFamily: F_MONO },
     axisLine: { lineStyle: { color: C_LINE } },
     axisTick: { lineStyle: { color: C_LINE } },
-    nameTextStyle: { color: C_FAINT, fontFamily: F_MONO },
+    nameTextStyle: { color: C_FAINT, fontFamily: F_SANS },
     splitLine: { lineStyle: { color: "#222734" } },
   },
 };
@@ -116,19 +126,19 @@ const LIGHT_BASE = {
   // 打印用不透明白底:透明 canvas 在导出 PDF 时有合成风险(透明区可能被涂黑)
   backgroundColor: "#ffffff",
   textStyle: { color: P_TEXT, fontFamily: F_SANS },
-  legend: { textStyle: { color: P_MUTE, fontFamily: F_MONO } },
+  legend: { textStyle: { color: P_MUTE, fontFamily: F_SANS } },
   xAxis: {
     axisLabel: { color: P_MUTE, fontFamily: F_MONO },
     axisLine: { lineStyle: { color: P_LINE } },
     axisTick: { lineStyle: { color: P_LINE } },
-    nameTextStyle: { color: P_FAINT, fontFamily: F_MONO },
+    nameTextStyle: { color: P_FAINT, fontFamily: F_SANS },
     splitLine: { lineStyle: { color: "#e3e6ec" } },
   },
   yAxis: {
     axisLabel: { color: P_MUTE, fontFamily: F_MONO },
     axisLine: { lineStyle: { color: P_LINE } },
     axisTick: { lineStyle: { color: P_LINE } },
-    nameTextStyle: { color: P_FAINT, fontFamily: F_MONO },
+    nameTextStyle: { color: P_FAINT, fontFamily: F_SANS },
     splitLine: { lineStyle: { color: "#e3e6ec" } },
   },
 };
@@ -136,6 +146,8 @@ const LIGHT_BASE = {
 // 叶子以 o 为准,o 未指定的键由 base 补齐。
 // 数组逐项处理:多轴图的 xAxis/yAxis 是数组,不展开的话这些轴拿不到主题色。
 function applyDefaults(base, o) {
+  // base 的叶子是原始值而 o 是对象 / 数组时,下面的 `k in base` 会抛 TypeError
+  if (base === null || typeof base !== "object") return o;
   if (Array.isArray(o)) return o.map((item) => applyDefaults(base, item));
   if (o === null || typeof o !== "object") return o;
   const r = {};
@@ -153,8 +165,9 @@ function withMotion(option) {
 // canvas 里的字与底色 CSS 管不到,需要跟随主题的东西(标签底色、描边)必须走这里,
 // 不能在 option 里写死深色值 —— 打印时面板是白底,写死的深色会变成一块黑斑。
 const THEME_COLORS = {
-  dark: { panel: "#12151d", text: "#e8ebf2" },
-  light: { panel: "#ffffff", text: "#111418" },
+  // roof:屋顶线的颜色。深色画布上要偏亮才读得清,白纸上同一条线会太淡,两边各给一档
+  dark: { panel: "#12151d", text: "#e8ebf2", roof: "#9aa4b6" },
+  light: { panel: "#ffffff", text: "#111418", roof: "#6b7280" },
 };
 const themeColors = () => (printMode ? THEME_COLORS.light : THEME_COLORS.dark);
 
@@ -270,7 +283,8 @@ function hydrate(o, colors) {
 
   window.rfChartResize = (id) => {
     const chart = getChart(id);
-    if (chart) chart.resize();
+    if (!chart) return false;
+    chart.resize();
     return true;
   };
 

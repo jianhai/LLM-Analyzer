@@ -62,7 +62,8 @@ impl fmt::Display for AnalysisError {
                 write!(f, "配置无效:字段 {field}:{reason}")
             }
             AnalysisError::Overflow { field } => {
-                write!(f, "算术溢出:字段 {field} 超出 u64 范围")
+                // 不写「超出 u64 范围」:ttft_ms / tpot_ms / per_op 三档是 f64 溢出
+                write!(f, "数值溢出:字段 {field} 超出可表示范围")
             }
         }
     }
@@ -184,7 +185,11 @@ impl Analysis {
             );
         }
         if m.num_decoder_layers > MAX_DECODER_LAYERS {
-            return invalid("num_decoder_layers", "超过支持的上限");
+            // 与其他上限一样带上数字:UI 原样显示这条 reason
+            return invalid(
+                "num_decoder_layers",
+                &format!("不得超过 {MAX_DECODER_LAYERS}"),
+            );
         }
 
         // 系统规格:带宽/算力为 0 会让 roofline 除零(产出 inf),效率因子为 0 同理
@@ -335,7 +340,16 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         .ok_or(AnalysisError::Overflow {
             field: "total_bytes",
         })?;
-    let mem_size_bytes = mem_gb_to_bytes(s.mem_size_gb) as u64;
+    // 四舍五入而不是截断:非整数 GiB 的自定义系统(如 79.5)不该平白少算半字节。
+    // 超出 u64 时按溢出报错,而不是 `as u64` 饱和到 u64::MAX ——
+    // 那正好是 unsaturated 的饱和哨兵,却没人检查它,fits_in_memory 会恒真。
+    let mem_size_f = mem_gb_to_bytes(s.mem_size_gb).round();
+    if !(mem_size_f.is_finite() && mem_size_f >= 0.0 && mem_size_f <= u64::MAX as f64) {
+        return Err(AnalysisError::Overflow {
+            field: "mem_size_gb",
+        });
+    }
+    let mem_size_bytes = mem_size_f as u64;
     // GenZ 口径:prefill_ops/decode_ops 已按 tp 分片生成算子,weight/kv 字节即每卡需求,
     // 直接与单卡容量比较
     let fits_in_memory = total_bytes <= mem_size_bytes;
@@ -393,22 +407,9 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
     // 输出侧兜底:validate 只能穷举输入下界,追不完 —— flops_tflops = 1e-307 这种正规数
     // 就能让 compute_s 溢出成 inf(吞吐另有守卫会归 0,但相位时长与 per_op 不会)。
     // 约定:Ok 的报告里所有 f64 都是有限值。
-    let overflow = |field: &'static str| -> Result<Report, AnalysisError> {
-        Err(AnalysisError::Overflow { field })
-    };
-    if !ttft_s.is_finite() {
-        return overflow("ttft_ms");
-    }
-    if !tpot_s.is_finite() {
-        return overflow("tpot_ms");
-    }
-    if per_op
-        .iter()
-        .any(|o| !o.ms.is_finite() || !o.intensity.is_finite() || !o.attained_flops.is_finite())
-    {
-        return overflow("per_op");
-    }
-    Ok(Report {
+    // 检查做在**换算后的报告**上,而不是换算前的秒上:秒 → 毫秒的 ×1000 本身也会溢出
+    // (eff_compute = 1e-307 时 ttft_s ≈ 3.5e302 有限,ttft_ms 却是 inf —— 曾从这个缝里漏出 Ok)。
+    let report = Report {
         ttft_ms: ttft_s * 1000.0,
         tpot_ms: tpot_s * 1000.0,
         decode_throughput_tps: per_second(tpot_s),
@@ -419,7 +420,27 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         mem_size_bytes,
         fits_in_memory,
         per_op,
-    })
+    };
+    let overflow = |field: &'static str| -> Result<Report, AnalysisError> {
+        Err(AnalysisError::Overflow { field })
+    };
+    if !report.ttft_ms.is_finite() {
+        return overflow("ttft_ms");
+    }
+    if !report.tpot_ms.is_finite() {
+        return overflow("tpot_ms");
+    }
+    if !report.decode_throughput_tps.is_finite() {
+        return overflow("decode_throughput_tps");
+    }
+    if report
+        .per_op
+        .iter()
+        .any(|o| !o.ms.is_finite() || !o.intensity.is_finite() || !o.attained_flops.is_finite())
+    {
+        return overflow("per_op");
+    }
+    Ok(report)
 }
 
 /// checked 累加:溢出即报错(裸 `.sum()` 在 release 下会静默回绕)
@@ -1061,6 +1082,64 @@ mod tests {
                 }
             ),
             "{err:?}"
+        );
+    }
+
+    /// 回归:有限性检查曾做在换算前的**秒**上,`×1000` 这一步的溢出没人管 ——
+    /// `eff_compute = 1e-307` 或 `flops_tflops = 1e-303` 时 ttft_s 有限、ttft_ms = inf,
+    /// analyze 照样返回 Ok(上面那条测试只测了 1e-307 / 1e-308 两档,恰好错过这条缝)。
+    #[test]
+    fn ms_conversion_overflow_is_caught_after_the_fact() {
+        let a = Analysis {
+            batch_size: 8,
+            input_tokens: 2048,
+            output_tokens: 256,
+            tp: 1,
+            bits: Bits::Bf16,
+        };
+        let mut s = h100();
+        s.eff_compute = 1e-307;
+        let err = analyze(llama8b(), &s, &a).unwrap_err();
+        assert_eq!(err, AnalysisError::Overflow { field: "ttft_ms" });
+
+        let mut s = h100();
+        s.flops_tflops = 1e-303;
+        let err = analyze(llama8b(), &s, &a).unwrap_err();
+        assert_eq!(err, AnalysisError::Overflow { field: "ttft_ms" });
+
+        // 刚好不溢出的档位仍是 Ok,且报告里每个 f64 都有限
+        let mut s = h100();
+        s.flops_tflops = 1e-302;
+        let r = analyze(llama8b(), &s, &a).unwrap();
+        assert!(r.ttft_ms.is_finite());
+        assert!(r.tpot_ms.is_finite());
+        assert!(r.decode_throughput_tps.is_finite());
+    }
+
+    /// mem_size_bytes 四舍五入,且超出 u64 时报错而不是饱和
+    /// (`as u64` 饱和到 u64::MAX —— 那正好是饱和哨兵,fits_in_memory 会恒真)。
+    #[test]
+    fn mem_size_bytes_rounds_and_reports_overflow() {
+        let a = Analysis {
+            batch_size: 1,
+            input_tokens: 2048,
+            output_tokens: 256,
+            tp: 1,
+            bits: Bits::Bf16,
+        };
+        let mut s = h100();
+        s.mem_size_gb = 79.5;
+        let r = analyze(llama8b(), &s, &a).unwrap();
+        assert_eq!(
+            r.mem_size_bytes,
+            (79.5f64 * 1024.0 * 1_048_576.0).round() as u64
+        );
+        s.mem_size_gb = 1e11;
+        assert_eq!(
+            analyze(llama8b(), &s, &a).unwrap_err(),
+            AnalysisError::Overflow {
+                field: "mem_size_gb"
+            }
         );
     }
 

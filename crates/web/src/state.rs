@@ -98,7 +98,8 @@ fn err_zh(e: &AnalysisError) -> String {
             format!("参数无效:字段「{field}」— {reason}")
         }
         AnalysisError::Overflow { field } => {
-            format!("计算溢出:字段「{field}」的数值过大,请减小规模")
+            // 不只说「过大」:溢出也可能来自算力 / 效率过小(耗时被除成 inf)
+            format!("计算溢出:字段「{field}」超出可表示范围,请减小规模或调高芯片算力 / 效率")
         }
     }
 }

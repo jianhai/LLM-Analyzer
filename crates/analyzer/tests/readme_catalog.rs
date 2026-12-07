@@ -134,6 +134,21 @@ fn readme_system_table_matches_code() {
                 .find(|l| l.starts_with(&format!("| {shown} |")))
                 .unwrap_or_else(|| panic!("{readme}: 找不到「{shown}」那一行"));
 
+            // 按单元格比较,允许前后缀(「128 GiB · HiBL」「HCCS 392 GiB/s」「900 GiB/s³」),
+            // 但前缀 / 后缀必须以非字母数字字符与规格隔开。不用子串匹配:
+            // 那会把 "1600 GiB/s" 当成含 "600 GiB/s"(Ascend 910B 那一行写错也测不出)。
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let has = |want: &str| {
+                cells.iter().any(|c| {
+                    *c == want
+                        || c.strip_prefix(want).is_some_and(|rest| {
+                            rest.starts_with(|ch: char| !ch.is_ascii_alphanumeric())
+                        })
+                        || c.strip_suffix(want).is_some_and(|rest| {
+                            rest.ends_with(|ch: char| !ch.is_ascii_alphanumeric())
+                        })
+                })
+            };
             for (what, expect) in [
                 ("峰值算力", peak_text(s.flops_tflops)),
                 ("显存", format!("{} GiB", s.mem_size_gb)),
@@ -141,8 +156,8 @@ fn readme_system_table_matches_code() {
                 ("片间互联", format!("{} GiB/s", s.icn_bw_gib)),
             ] {
                 assert!(
-                    row.contains(&expect),
-                    "{readme}「{shown}」:{what} 应含「{expect}」,实际行 = {row}"
+                    has(&expect),
+                    "{readme}「{shown}」:{what} 应有单元格为「{expect}」,实际行 = {row}"
                 );
             }
             // 链路延迟不是 1 µs 的芯片,行尾用脚注 ³ 标注
