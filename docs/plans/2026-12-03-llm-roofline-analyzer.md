@@ -997,3 +997,33 @@ QSA 预算 2048 token、indexer 4 查询头 / 1 键头 × 128、压缩比 4;门�
   32K → TPOT 4.25 ms(几乎不涨),256K → 5.05 s 里 indexer 占 59%;batch 128 → 4,921 tok/s;
   对照 SGLang cookbook(8×H200 FP8 + MTP)每步快 1.9–2.0×,roofline 是上界。
 
+## 2026-12-08 GLM-5.3-Flash:KDA + NoPE-MLA/DSA 混合排布 + 键池 indexer + mHC 残差
+
+用户「继续增加Zai/GLM5.3-flash 模型」。查到是 `zai-org/GLM-5.3-Flash`(`model_type glm5_next`,FP8 块量化 checkpoint,
+官方口径 320B 总 / 18B 激活;其中 MTP 草稿层 7.4B、视觉塔 0.56B 不计 → 文本模型 313.3B):45 层按 3 : 1 排列 ——
+34 层 KDA(Kimi Delta Attention:逐通道门控的 delta 规则,门控走秩 128 的低秩投影)+ 11 层 MLA(`qk_rope_head_dim 0`,
+NoPE;Q 秩 1536、KV 秩 512、nope / v 各 256、64 头)带 DSA(indexer 32 头 × 128、top-2048、键池压缩 4、每层自带);
+前 3 层稠密 FFN(12288),后 42 层 MoE(288 专家 top-8 + 1 共享,中间维 2048);mHC 4 条残差流
+(注意力块与 MLP 块各一个 `fn [24,16384]` 投影)。按 safetensors 形状逐项求和 = 313,322,766,336,
+与 checkpoint 文本模型只差 0.007%(FP8 块 scale、卷积核与小向量)。
+用户选「完整建模」+「H100 8 卡一对」。设计文档 `docs/plans/2026-12-08-glm53-flash-design.md`
+(§7.1 公开实测锚点、§7.2 分析结论、§8 实施偏差),分支 `feat/glm53-flash`(基于 `feat/glm53-mla-dsa`)。
+
+- analyzer:`ModelConfig.mhc`(`ManifoldHyperConnections`,与门控残差互斥);`LinearAttn.gate_rank`
+  (> 0 = KDA:`GDN in` 少一份整份输出门、多一个 `GDN gate`);`Indexer.kpool`(键 + 池化门各 dim 维 / token,
+  `Indexer` 算子按池读入);`MlaAttn.qk_rope_dim` 允许为 0;MLA 可以进混合排布(全注意力层 `LayerShape::Mla`、
+  线性层 `LayerShape::Gdn`);新算子 `HC attn` / `HC ffn`(类别 Residual、每卡复制)与 `GDN gate`;
+  `Op::Attn.kv_dim`(每个键读入的缓存元素数,通常 = d)。
+- 模型表加 `zai-org/GLM-5.3-Flash`(313,322,766,336 参数、16,738,287,616 激活、16.5 KiB KV/token bf16、
+  140.8 MiB 状态/序列 bf16)。
+- UI:概要的「注意力」title 写明 NoPE、「层排布」title 写明 KDA、「稀疏注意力」title 补键池,新增「残差 mHC 4 流」;
+  预设「GLM-Flash 8卡」「GLM-Flash 32K」(8×H100 · fp8 · TP 8,共 16);自定义编辑器提示 KDA / NoPE / 键池 / mHC。
+- README(两份):目录 14 行、脚注 ⁶、预设 16 个、建模假设加 3 行(KDA / NoPE MLA 与键池 indexer / mHC);
+  Qwen4 行的 KV 改成 20.6 KiB(目录守卫改为一位小数)。
+- 验证:workspace 测试 197 项(parity 28 组不动);clippy host + wasm32 零警告;浏览器验收新增 Flash 46/46
+  (根路径与 `/Analyzer/`),GLM 32 / Qwen4 24 / 混合 32 / 原有 37 + 18 项不回归。
+- 分析结论(8×H100 fp8 TP8):8K/1K、batch 1 → TTFT 50.2 ms、TPOT 2.39 ms、418 tok/s、36.81 GiB;
+  decode 里通信 72%(90 次 AR),prefill 里路由专家 33%、通信 30%、mHC 6.6%;256K → TPOT 2.59 ms
+  (indexer 占 prefill 39%);batch 256 → 13,633 tok/s;bf16 TP 8 刚好放下(73.43 GiB);
+  对照 SGLang cookbook(8×H100 TP8/EP8 + MTP)每步 13.1 ms,是本工具的 5.5 倍。
+
