@@ -876,3 +876,59 @@ fmt;clippy host + wasm32 零警告;120 项测试(analyzer 65 + parity 1 + catalo
 `.topbar-inner` 从三列 grid(品牌 / 下拉 / 链接)改为两列,下拉组右缘直接对齐内容区右缘;
 删除 `.gh-link` 样式(含打印时的隐藏规则);中屏断点的两行布局改为「品牌 / 下拉」。
 验收 `[10g]` 改为量 `.topbar` 右缘并断言顶栏无链接;README 首页截图重拍(尺寸不变,2800×2452)。
+
+## 2026-12-07 第五轮审查 + 界面美化(仪器面板精修)
+
+用户要求「重新 review 一下当前的代码,美化一下主界面」。审查走三路并行只读代理
+(analyzer / web Rust / 资源与工具链),界面美化按 [设计文档](2026-12-07-ui-instrument-polish-design.md)
+逐节确认后实施。分支 `ui/instrument-polish`。
+
+### 一、审查结论与修掉的缺陷
+
+公式层与 parity 口径第五次复核依然干净(28 组逐值、u64 加法层、40 万组极值 fuzz 零 panic)。
+这一轮真正的问题集中在**输出侧兜底**、**web 层的 u64 累加**与**许可合规**:
+
+| 级别 | 位置 | 问题 | 修法 |
+|---|---|---|---|
+| Critical | `LICENSE-GenZ`(新) | `crates/analyzer` 是 GenZ(MIT)的移植,仓库没有保留上游版权与许可声明 | 逐字拷贝上游 LICENSE;`index.html` 用 `rel="copy-file"` 带进 dist;两份 README 指向它;守卫测试 |
+| Critical | `app.rs` 明细表 tfoot | 相位小计 `.sum::<u64>()`:较大自定义模型 + 满 batch 时 prefill 相位 ≈2.3e19 > u64::MAX,release 回绕成小 5 倍的数、debug panic | `PhaseTotal` 按 f64 累加;`fmt::bytes_short` 收 f64;回归测试 |
+| Important | `analyze.rs` 有限性守卫 | 检查做在换算前的秒上,`×1000` 溢出没人管:`eff_compute=1e-307` / `flops=1e-303` 返回 `ttft_ms = inf` 的 `Ok`(旧测试只测 1e-307 / 1e-308 两档) | 先构造 `Report` 再检查 `ttft_ms / tpot_ms / decode_throughput_tps`;补 `1e-303` 档的回归 |
+| Important | `app.rs` 明细表副标题 | 写死「按耗时降序」,点列头后文案是错的;默认排序态没有体现在 `aria-sort` | 副标题跟排序态走;初值 `Some((耗时, 降序))` |
+| Important | `style.css` 打印 | `.mem-legend` / `.banner.error` / `.th-sort.sorted` 在白底上是深色主题的浅色(2.9–3.5:1) | 打印改为覆盖 `:root` 令牌,所有规则自动换墨色 |
+| Important | `style.css` 折叠开关 | 桌面端 `.fold-toggle` 可聚焦、无焦点环、按了没反应(WCAG 2.4.7) | `@media (min-width: 901px) { display: none }` |
+| Important | README ×2 | 六处「每次按键重算」与代码不符(数字框是 change 提交);「no buttons」与同列两个按钮矛盾 | 改为「每次改动重算(数字框失焦 / 回车提交)」 |
+| Minor | `readme_catalog.rs` 系统表 | 子串匹配:`"1600 GiB/s".contains("600 GiB/s")` 为真 | 单元格比较,允许以非字母数字隔开的前后缀 |
+| Minor | `nice_max` | 0.2 的下限让极小量程的柱子不可见 | 去掉下限;非正 / NaN 返回 1 |
+| Minor | 对数滑块 | 1000 个位置下 batch 高端 12 个整数取不到 | `SLIDER_POS` 10000;穷举测试 |
+| Minor | `glue.js` | `applyDefaults` 对原始值 base 抛 TypeError;`kvCurTip` 缺判空;ECharts 自动 aria 覆盖手写 `aria-label`;`rfChartResize` 无实例也返回 true | 四处补齐 |
+| Minor | `editors.rs` | 清 custom 与设 key 的顺序有「哨兵查静态表」的中间态 | 先设 key 再清 custom |
+| Minor | `analyze.rs` | `mem_size_bytes` 截断且 `as u64` 饱和到哨兵值;`Overflow` 文案写「超出 u64 范围」;层数上限的 reason 不带数字;`debug_assert` 查错字段 | 四处补齐 |
+| Minor | `tools/gen_parity.py` | 先写 parity.json 再做名字映射校验,失败留半成品;无 `encoding` | 两份内容先生成完再一起落盘 |
+
+### 二、界面:仪器面板精修
+
+- 全页只有读数条是一块带框的面(四格、发丝线分隔、数字 2.2rem 单位缩小、吞吐格强调色 +
+  格顶短线);图表段落与侧栏小节去掉盒子,改为「标题 + 主线 + 内容」,画布透明、蓝图网格透出。
+- 字体分工:Chakra Petch 只做品牌与段落标题,标签走 Plex Sans(去掉全大写 + 字距),数字走 Plex Mono。
+  Chakra Petch 的数字是比例宽的(实测 1111 vs 8888 差 68%),不能做读数。
+- 顶栏 76 → 61px:品牌加屋顶折线 SVG 标记,下拉标签行内;≤640px 标签回到控件上方
+  (行内会把「精度」挤成一个字母),七列网格让 bf16 在 320px 也放得下。
+- Roofline 轴量程贴数据:下界只垫 0.15 格、上界直接对数据取 1-2-5(以前两端各空一格);
+  屋顶线颜色走新的 `theme:roof` 令牌(深色 `#9aa4b6` / 打印 `#6b7280`)。
+- 预设网格:平板四列、手机两列;`--topbar-h` 按实测校准(61px / 103px)。
+
+### 验证
+
+fmt 干净;clippy host + wasm32 零警告;**139 项测试**(analyzer 67 + parity 1 + catalog 4,web 67);
+浏览器验收原 **37/37**(`[5g]` 的「打印布局」代理改为直接断言语义,`[10h]` 的顺序按 IA 重排后修正)
++ 新增 **18/18**(读数条结构 / 字体分工 / 对比度 ≥ 4.5:1 / 十个宽度下拉不截断 / 顶栏校准 /
+折叠开关 / 预设列数 / 排序文案与 aria / ECharts aria / Roofline 量程 / OOM 红边 / 打印令牌 /
+出错态);canvas 标签无重叠;`refresh_parity.py --dry-run` 真跑 GenZ 28 组、README 无变化;
+README 首页截图重拍。
+
+### 未做(留给后续)
+
+- 审查提到但没动:sub-byte 精度下 `Tensors::total_bytes` 的饱和哨兵失效(需要 heads≈3e18,仅库使用者)、
+  `bytes < offchip_bytes` 倒挂与 Int2 极小模型算子从 roofline 消失(Genz 口径问题)、编辑器红框不随值复位、
+  KV 头数校验只在 KV 字段下显示、parity 矩阵缺 Df/V 的 ceil 分片与 out=0 行、CI 的若干建议。
+- 仓库 origin 仍指 AtomGit,远端已提示迁往 GitCode。
