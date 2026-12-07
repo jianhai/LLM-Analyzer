@@ -81,6 +81,18 @@ ModelConfig {
   `E_eff` 在 batch·n = 1 时 = k、随 batch 单调趋近 E、算子序列计数、稀疏预算封顶、validate 拒绝路径、现有 parity 不动。
 - fmt / clippy(host + wasm32)零警告;Playwright:Qwen4 预设的概要行、图例 6 类、显存、32K 预设;原有验收不回归。
 
+## 7.1 公开实测锚点(SGLang cookbook,2026-12-07)
+
+SGLang 的 Qwen4-35B-A3B cookbook 给了唯一的公开数字(RTX PRO 6000 96 GB,Blackwell,NVFP4 权重,
+8K 输入 + 1K 输出,c = 1,带 MTP 投机解码,每步接受 3.49 个 token):中位 decode 401 tok/s、TTFT 2.1 s、
+峰值显存 46.9 GiB(表在 GPU)/ 27.9 GiB(表在主机);RTX 5090 每输出 token 2.25 ms。
+checkpoint 体积 BF16 106 GiB(含 PLE 表 ~38 GiB)、FP8 56 GiB、NVFP4 44 GiB —— 我们的 n-gram 表 38.15 GiB(bf16)与之吻合。
+
+对照我们的 roofline(H100 bf16 TP1,batch 1,无投机):每步 1.87 ms = 536 tok/s。实测每步 ≈ 8.7 ms
+(3.49 token / 401 tok/s),慢 4–5×:40 层混合结构每步几百个小 kernel 的发射开销、投机解码的额外验证流量,
+都是 roofline 不建模的 —— 与 Qwen3.8 的结论一致,roofline 是上界。SGLang 默认 `--mamba-ssm-dtype bfloat16`
+(状态减半)、可选把 n-gram 表留在 GPU(`--no-ple-offload-embedding`),README 脚注已注明。
+
 ## 8. 实施中与设计不同的地方
 
 - **KV cache 改为闭式计算**:设计稿只写了「稀疏注意力下窗口封顶」,实施时发现封顶后 decode 算子的

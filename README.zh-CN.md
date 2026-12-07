@@ -230,6 +230,9 @@ Qwen3.8-27B 与 Qwen4-35B-A3B 因此没有 GenZ parity;公式由闭式单测钉�
    解码步读到的权重(`active_weight_bytes`)。20.5B 的 n-gram 嵌入表放在**主机内存**
    (官方口径:不占加速器显存),单独报告;2B 的 MTP 头与视觉塔不计。
    KV/token 含 indexer 的压缩键(每层 32 个元素)。
+   会改变这些数字的部署开关:SGLang 可以把 n-gram 表**留在 GPU 上**
+   (`--no-ple-offload-embedding`:bf16 下多 38.1 GiB),默认还把 GDN 状态存成 bf16
+   (`--mamba-ssm-dtype bfloat16`:每序列 30.7 MiB 而不是 61.4 MiB)。
 
 **17 款加速器**:
 

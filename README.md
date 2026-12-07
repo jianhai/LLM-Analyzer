@@ -257,6 +257,9 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
    in **host memory** (official statement: no accelerator memory overhead) and is
    reported separately; the 2B MTP head and the vision tower are not modeled.
    KV/token includes the indexer's compressed keys (32 elements per layer).
+   Deployment knobs that change these numbers: SGLang can keep the n-gram table **on
+   the GPU** (`--no-ple-offload-embedding`: +38.1 GiB at bf16) and keeps the GDN
+   state in bf16 (`--mamba-ssm-dtype bfloat16`: 30.7 MiB/seq instead of 61.4).
 
 **17 accelerators**:
 
