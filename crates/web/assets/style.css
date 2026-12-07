@@ -639,9 +639,10 @@ input[type="range"]::-moz-range-thumb {
 }
 /* 显存格的说明紧跟图例(上面还有容量条与图例,不贴底) */
 .readout-cell--mem .readout-sub { margin-top: 0.3rem; }
+.readout-sub-line { display: block; }
 
-/* 显存容量条:权重 | KV | 余量。三段宽度由内联 style 给出(占每卡容量的百分比),
-   配色与 KV 图的「权重」「权重+KV」两条线同色,读数条与图能直接对上。 */
+/* 显存容量条:权重 | 状态(仅混合注意力模型)| KV | 余量。段宽由内联 style 给出(占每卡容量的百分比),
+   配色与 KV 图的「权重(+状态)」「权重+KV」两条线同色,读数条与图能直接对上。 */
 .mem-bar {
   display: flex;
   height: 6px;
@@ -653,6 +654,7 @@ input[type="range"]::-moz-range-thumb {
 }
 .mem-seg { display: block; height: 100%; min-width: 1px; }
 .mem-seg--weight { background: #4f8ef7; }
+.mem-seg--state { background: #3aa89b; }
 .mem-seg--kv { background: #f0954f; }
 
 .mem-legend {
@@ -679,6 +681,7 @@ input[type="range"]::-moz-range-thumb {
   background: var(--border-strong);
 }
 .mem-key--weight::before { background: #4f8ef7; }
+.mem-key--state::before { background: #3aa89b; }
 .mem-key--kv::before { background: #f0954f; }
 .mem-key--over { color: var(--oom); }
 .mem-key--over::before { background: var(--oom); }
@@ -889,6 +892,7 @@ input[type="range"]::-moz-range-thumb {
   border-top: 1px dashed var(--border-strong);
   padding-top: 0.5rem;
 }
+.editor-note { color: var(--text-faint); }
 
 /* 页面载入动画:只在首屏演一次 --------------------------------------------
    动画若常驻在节点上,改参时重建的读数条会不停从透明淡入。

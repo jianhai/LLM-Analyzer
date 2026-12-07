@@ -47,12 +47,12 @@ Two crates, no framework between them and the math:
 
 - `crates/analyzer` — the modeling core. **Zero dependencies.** Pure functions over
   `ModelConfig` × `NpuSpec` × `Analysis` → `Report`. Runs and tests on the host.
-- `crates/web` — a Leptos 0.8 CSR app that renders it. Ships as **≈400 KB** of WASM.
+- `crates/web` — a Leptos 0.8 CSR app that renders it. Ships as **≈480 KB** of WASM.
 
 ## Features
 
 - **Headline metrics** — TTFT, TPOT (per-token decode latency), decode throughput,
-  memory per card (weights / KV split, OOM detection against capacity).
+  memory per card (weights / KV / recurrent-state split, OOM detection against capacity).
 - **Roofline chart** (log-log) — operator intensity (FLOP per **off-chip** byte) vs.
   attained throughput; every operator plotted as a bubble sized by its latency, colored
   by prefill/decode phase, against a roof computed live from the selected chip and
@@ -61,13 +61,18 @@ Two crates, no framework between them and the math:
 - **Per-operator breakdown** — dual-panel stacked bars with independent scales
   (prefill and decode differ by orders of magnitude), plus a collapsible table of
   MACs / bytes / latency / bound-type per operator.
-- **KV growth curve** — per-card demand (weights + KV) across context lengths, with
-  the capacity line and an over-capacity region marked in red.
+- **KV growth curve** — per-card demand (weights + KV, plus the fixed recurrent
+  state of hybrid models) across context lengths, with the capacity line and an
+  over-capacity region marked in red.
+- **Hybrid attention (Gated DeltaNet + attention)** — Qwen3.8-27B is modeled layer
+  by layer: KV cache only for its 16 full-attention layers, a fixed fp32 recurrent
+  state for its 48 GDN layers, and `GDN in / core / out` as operators in every chart.
 - **Full what-if editing** — any model architecture, any hardware spec, any
   precision (fp32 → int2), TP 1 / 2 / 4 / 8. Built-in tables never get polluted by
   your edits.
-- **One-click presets** — eight realistic deployment shapes (70B on 8×H100, 405B on
-  8×B100, int4 quantization, 32K long context, batch 64, …) in a single click.
+- **One-click presets** — ten realistic deployment shapes (70B on 8×H100, 405B on
+  8×B100, Qwen3.8-27B hybrid attention, int4 quantization, 32K long context,
+  batch 64, …) in a single click.
 - **Copy a summary** — one button turns the current configuration and its metrics into
   plain text you can paste into an issue or a chat window.
 - **Instant everything** — no requests, no loading states; the model rebuilds in
@@ -95,7 +100,7 @@ Two crates, no framework between them and the math:
 └────────────────────────────────┬─────────────────────────────────────┘
                                  │  trunk build --release
 ┌────────────────────────────────┴─────────────────────────────────────┐
-│   crates/web/dist/ — index.html + wasm (≈400 KB) + js + css + fonts   │
+│   crates/web/dist/ — index.html + wasm (≈480 KB) + js + css + fonts   │
 │   Pure static files: deploy anywhere, compute in the browser.        │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -116,7 +121,8 @@ ModelConfig + NpuSpec + Analysis
           │
           ▼
   Report { ttft_ms, tpot_ms, decode_throughput_tps, weight_bytes, kv_bytes,
-           kv_bytes_per_seq, total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
+           kv_bytes_per_seq, state_bytes, state_bytes_per_seq,
+           total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
           │
           ├──▶ fmt::*           → metric cards
           ├──▶ charts/roofline  → log-log scatter against the roof
@@ -184,6 +190,12 @@ Regenerate the fixtures yourself (needs the GenZ package installed):
 GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 ```
 
+**The hybrid-attention model is outside this set.** GenZ has no linear-attention
+operator, so Qwen3.8-27B has no GenZ parity; its formulas are pinned by closed-form
+unit tests instead (parameter count 26,893,352,960 against the official
+`config.json`, KV and state bytes equal to the per-operator sums, GDN state traffic
+per decode step and per prefill chunk). See [Modeling assumptions](#modeling-assumptions).
+
 `tools/gen_parity.py` does the generation alone; `tools/refresh_parity.py` wraps it and
 also refreshes the numbers quoted in this section, so the docs cannot drift away from
 the fixtures.
@@ -196,7 +208,7 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 
 ## Built-in catalog
 
-**10 dense/GQA models** — plus fully custom architectures via the editor:
+**10 dense/GQA models + 1 hybrid-attention model** — plus fully custom architectures via the editor:
 
 | Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -213,11 +225,20 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 | Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 56 KiB |
 | Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 192 KiB |
 | Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 256 KiB |
+| **Alibaba · Qwen 3.8** | | | | | | |
+| Qwen 3.8 27B (hybrid)³ | 26.9 B | 64 (48 GDN + 16 attn) | 5120 | 24 / 4 | 17408 | 64 KiB |
 
 ¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
-² Full KV cache per token at bf16 — K and V, all layers, before TP sharding.
+² KV cache per token at bf16 — K and V over the **full-attention layers**, before TP
+   sharding (all layers for the dense/GQA models; 16 of 64 for Qwen3.8-27B).
    (Llama-3.1-8B: 128 KiB/token × 2304 tokens = 288 MiB, exactly the per-card
    figure the GenZ parity fixtures report.)
+³ Hybrid attention (`model_type = qwen3_5`): 48 Gated DeltaNet layers
+   (16 key heads × 128, 48 value heads × 128, conv kernel 4) + 16 gated
+   full-attention layers, one every 4 layers. The GDN layers keep a **fixed**
+   fp32 state of 146.8 MiB per sequence (144 MiB state matrices + 2.8 MiB conv
+   windows) that does not grow with context — the memory readout shows it as
+   its own segment. Vision tower and MTP draft head are not modeled; no GenZ parity.
 
 **17 accelerators**:
 
@@ -275,7 +296,7 @@ would silently zero out the whole memory model.
 
 ## Presets
 
-Eight one-click configurations, each a shape you would actually deploy:
+Ten one-click configurations, each a shape you would actually deploy:
 
 | Preset | Configuration |
 |---|---|
@@ -283,6 +304,8 @@ Eight one-click configurations, each a shape you would actually deploy:
 | 70B 8卡 | Llama-3.1-70B · 8×H100 (TP 8) · bf16 · 2K context |
 | 70B 昇腾 | Llama-3.1-70B · 8×Ascend 910C (TP 8) · bf16 · 2K context |
 | Qwen 32B | Qwen2.5-32B · 4×H100 (TP 4) · bf16 · 2K context |
+| Qwen3.8 27B | Qwen3.8-27B (hybrid GDN + attention) · 1×H100 · bf16 · 2K context |
+| Qwen3.8 32K | Qwen3.8-27B · 1×H100 · bf16 · 32K input + 1K output |
 | 405B 8卡 | Llama-3.1-405B · 8×B100 (TP 8) · bf16 · 2K context |
 | int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K context |
 | 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K input + 1K output |
@@ -301,6 +324,10 @@ from GenZ so that the outputs stay comparable, but they are worth stating plainl
 | Weights / KV capacity | **per card, after TP sharding** | Same convention GenZ uses for its own memory check |
 | `lm_head` accounting | Rust counts the untied V×D head weights | GenZ's summary table uses tied-embedding accounting and excludes it; the parity test compensates for the difference |
 | Decode KV window | `input + output` tokens | The decode attention ops read KV across the whole context; matches GenZ on both sides |
+| Hybrid attention | Qwen3.8-27B: KV only for the 16 full-attention layers; GDN state fp32, 146.8 MiB per sequence, constant in context; TP shards it by value heads | Official `config.json` (`layer_types`, `full_attention_interval`, `attn_output_gate`, `mamba_ssm_dtype: float32`) and the safetensors names `in_proj_qkv / in_proj_z / in_proj_a / in_proj_b` |
+| GDN prefill chunk | C = 64; the state is read and written once per chunk; intra-chunk matrices stay on-chip (not counted as off-chip traffic) | Common chunk size of the FLA / vLLM kernels |
+| GDN compute | decode: `3·Dk + 2·Dv + 3·Dk·Dv` MACs per head per token; prefill: `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6` per token, `c = min(S, C)`; counted at the **model precision's** peak — the kernels do the state math in fp32, so this op's time is a lower bound (≈5 % of prefill) | Chunked gated delta rule (WY representation) matrix count |
+| GDN decode state traffic | state read + written from HBM every decode step, i.e. `2 × Hv · Dk · Dv × 4 B` per layer per sequence per step — scales with batch | vLLM `fused_recurrent_gated_delta_rule` kernels |
 
 The `onchip_bw = 18000` assumption is the one to be most aware of: it materially affects
 decode-phase rooflines (decode puts activations and outputs on-chip), and no public
@@ -333,7 +360,7 @@ any static host works, and the WASM must be served with `Content-Type: applicati
 (most hosts and `trunk serve` already do; otherwise the browser falls back to a slower
 `instantiate` path).
 
-A release build is **≈400 KB** of WASM plus ~33 KB of JS; the whole `dist/` (fonts and
+A release build is **≈480 KB** of WASM plus ~35 KB of JS; the whole `dist/` (fonts and
 the vendored ECharts included) is about 1.5 MB. A debug build is roughly 25× larger —
 always pass `--release` when you deploy.
 

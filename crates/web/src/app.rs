@@ -539,24 +539,27 @@ fn MetricCell(
     }
 }
 
-/// 显存格:总量 + 容量条(权重 | KV | 余量)+ 图例;OOM 时红字 + 徽标(整条的红边在 App 里给)。
+/// 显存格:总量 + 容量条(权重 | 状态 | KV | 余量)+ 图例;OOM 时红字 + 徽标(整条的红边在 App 里给)。
 ///
 /// 容量条把「离 OOM 还有多远」变成一眼可读的量,取代原先的三行小字;
-/// 三段的配色与 KV 图的「权重」「权重+KV」两条线同色,读数条与图能直接对上。
+/// 权重 / KV 两段的配色与 KV 图的「权重」「权重+KV」两条线同色,读数条与图能直接对上;
+/// 「状态」段只在混合注意力模型(Qwen3.8-27B)下出现 —— 它是 GDN 层的固定 fp32 循环状态,
+/// 不随上下文增长(与 Attention 类别同色:读写它的正是 GDN core 算子)。
 /// 报告为 None(分析出错)时只显示「—」。
 #[component]
 fn MemCell(#[prop(default = None)] report: Option<analyzer::Report>) -> impl IntoView {
-    // 两段的宽度(占每卡容量的百分比)。OOM 时权重+KV 超过容量,按比例压回 100%,
-    // 「需要多少」由 OOM 徽标说明 —— 条本身只表达「装满了」。
+    // 三段的宽度(占每卡容量的百分比;状态段为 0 时不渲染)。OOM 时总量超过容量,
+    // 按比例压回 100%,「需要多少」由 OOM 徽标说明 —— 条本身只表达「装满了」。
     let segs = report.as_ref().map(|r| {
         let cap = r.mem_size_bytes as f64;
         if cap <= 0.0 {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
-        let used = (r.weight_bytes + r.kv_bytes) as f64;
+        let used = r.total_bytes as f64;
         let scale = if used > cap { cap / used } else { 1.0 };
         (
             r.weight_bytes as f64 / cap * scale * 100.0,
+            r.state_bytes as f64 / cap * scale * 100.0,
             r.kv_bytes as f64 / cap * scale * 100.0,
         )
     });
@@ -572,16 +575,24 @@ fn MemCell(#[prop(default = None)] report: Option<analyzer::Report>) -> impl Int
                 {num.to_string()}
                 {unit.map(|u| view! { <span class="readout-unit">{u.to_string()}</span> })}
             </div>
-            {report.zip(segs).map(|(r, (w, kv))| view! {
+            {report.zip(segs).map(|(r, (w, state, kv))| view! {
                 // 条是装饰:数值在下面的图例里,读屏器读图例即可
                 <div class="mem-bar" aria-hidden="true">
                     <span class="mem-seg mem-seg--weight" style=format!("width:{w:.2}%")></span>
+                    {(r.state_bytes > 0).then(|| view! {
+                        <span class="mem-seg mem-seg--state" style=format!("width:{state:.2}%")></span>
+                    })}
                     <span class="mem-seg mem-seg--kv" style=format!("width:{kv:.2}%")></span>
                 </div>
                 <div class="mem-legend">
                     <span class="mem-key mem-key--weight">
                         {format!("权重 {}", fmt::bytes(r.weight_bytes as f64))}
                     </span>
+                    {(r.state_bytes > 0).then(|| view! {
+                        <span class="mem-key mem-key--state">
+                            {format!("状态 {}", fmt::bytes(r.state_bytes as f64))}
+                        </span>
+                    })}
                     <span class="mem-key mem-key--kv">
                         {format!("KV {}", fmt::bytes(r.kv_bytes as f64))}
                     </span>
@@ -607,6 +618,15 @@ fn MemCell(#[prop(default = None)] report: Option<analyzer::Report>) -> impl Int
                 </div>
                 <div class="readout-sub">
                     {format!("每序列 KV(未分片) {}", fmt::bytes(r.kv_bytes_per_seq as f64))}
+                    {(r.state_bytes > 0).then(|| view! {
+                        // 单独一行:接在 KV 后面会把「状态」两个字从中间折断(实测)
+                        <span class="readout-sub-line">
+                            {format!(
+                                "每序列状态 {}(固定)",
+                                fmt::bytes(r.state_bytes_per_seq as f64)
+                            )}
+                        </span>
+                    })}
                 </div>
                 {(!r.fits_in_memory).then(|| view! {
                     <div class="oom-badge">

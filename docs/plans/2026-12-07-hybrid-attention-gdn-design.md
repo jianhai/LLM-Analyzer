@@ -1,7 +1,7 @@
 # 混合注意力建模(Gated DeltaNet + 全注意力)与 Qwen3.8-27B — 设计文档
 
 日期:2026-12-07
-状态:已与用户确认(建模方式 → 公式与预设),实施中
+状态:已与用户确认(建模方式 → 公式与预设),已实施
 范围:`analyzer`(`model.rs` / `ops.rs` / `roofline.rs` / `analyze.rs` / `lib.rs`)、
 `web`(`app.rs` 显存格、`panels.rs` 模型概要、`charts/kv_growth.rs`、`summary.rs`、`presets.rs`、`style.css`)、两份 README
 
@@ -69,7 +69,7 @@ Qwen/Qwen3.8-27B:`(V, D, Df, fi, L, H, Hkv, Dq) = (248320, 5120, 17408, 2, 64, 2
 - 新增 `Report.state_bytes`(**每卡**,含 batch,TP 按 value 头分片)与 `state_bytes_per_seq`(整机口径):
   `Σ_线性层 Hv·Dk·Dv × 4 B + 卷积状态`,Qwen3.8 为 144 MiB + 2.8 MiB = **146.8 MiB / 序列**,不随上下文增长。
 - `total_bytes = weight + state + kv`,`fits_in_memory` 据此判断。
-- `total_params` 按层型分别累加:26,901,217,280(≈ 26.9 B,与「27B」相符)。
+- `total_params` 按层型分别累加:26,893,352,960(≈ 26.9 B,与「27B」相符)。
 - `validate` 增加 interval / Hk / Dk / Hv / Dv / kernel ≥ 1 的检查。
 
 ## 5. 假设与边界(写进 README)
@@ -99,4 +99,19 @@ Qwen/Qwen3.8-27B:`(V, D, Df, fi, L, H, Hkv, Dq) = (248320, 5120, 17408, 2, 64, 2
 
 ## 8. 实施中与设计不同的地方
 
-(实施后补)
+- **参数量修正**:设计稿手算的 26,901,217,280 是笔误(16,480 × 5120 算错),
+  按 config 精确求值是 26,893,352,960;单测钉的是后者。
+- **GDN 核心的 MACs 计入卷积**:`m × conv_channels × kernel` 与 delta 规则合并成一个算子,
+  不再单列卷积算子(它的 MACs 只有 FFN 的 1/2000,单列没有信息量)。
+- **`Tensors.s` 是字节数**(不是元素数):状态元素字节数独立于模型精度(fp32),
+  塞进 `mem_bytes(elems, bits)` 的换算路径反而要特判。
+- **常驻状态从算子图聚合**:`Op::state_bytes(batch, bits)` 新方法(decode 的每个 GDN core 带一层),
+  `Report.state_bytes` 由它求和得到(每卡、含 batch),与闭式 `ModelConfig::state_bytes_per_seq`
+  在 tp=1、batch=1 时相等 —— 和 KV 的「闭式 = 逐算子求和」是同一套约束。
+- **KV 增长图的图例**:混合模型的增长线叫「总需求」而不是「权重+状态+KV」——
+  后者在 ~300px 宽的面板里折成两行、压住图区(实测)。
+- **显存格的状态说明另起一行**:接在「每序列 KV」后面会把「状态」两个字从中间折断(实测)。
+- **自定义模型编辑器加了一行提示**:混合参数没有表单字段,从 Qwen3.8 进入自定义时
+  写明「沿用起点模型,不可编辑」,免得用户改了层数以后以为 KV 该按全部层算。
+- **算子生成重构成共享前导**:`Shards` 把两个相位重复的分片代码收成一处(顺带消掉了
+  第三轮审查提到的「两段分片前导重复」)。

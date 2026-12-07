@@ -53,7 +53,7 @@ pub enum OpCategory {
     Embedding,
     /// QKV 投影与输出投影
     QKVO,
-    /// 注意力(Q·Kᵀ 与 P·V)
+    /// 注意力(Q·Kᵀ、P·V 与线性注意力核心)
     Attention,
     /// FFN(up+gate 与 down)
     FFN,
@@ -101,6 +101,28 @@ pub enum Op {
         elems: u64,
         nodes: u32,
     },
+    /// 线性注意力(Gated DeltaNet)核心:因果卷积 + 门控 delta 规则的状态读写。
+    ///
+    /// 状态矩阵 S(每序列、每 value 头 Dk × Dv)**恒在片外**:每步 / 每块从 HBM 读一遍、
+    /// 写一遍,按 `state_elem_bytes` 换算(官方配置 fp32 = 4),**不随模型精度缩放**。
+    /// 没有 GenZ parity(上游没有这个算子);公式与依据见 `model.rs` 与 README。
+    Gdn {
+        name: &'static str,
+        /// 每卡 value 头数(query 头按 GQA 分组复用 key 头,不单列)
+        hv: u64,
+        dk: u64,
+        dv: u64,
+        /// 本次调用处理的 token 数:decode 为 1,prefill 为序列长度
+        m: u64,
+        /// prefill 分块大小 C(decode 传任意 ≥ 1 的值,块长按 min(m, C) 退化)
+        chunk: u64,
+        /// 卷积通道数 = 2·Hk·Dk + Hv·Dv(q、k、v 共用一个因果卷积)
+        conv_channels: u64,
+        conv_kernel: u64,
+        /// 状态元素字节数(fp32 = 4)
+        state_elem_bytes: u64,
+        res: Residency,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,12 +131,14 @@ pub enum Collective {
     AllGather,
 }
 
-/// 三张量的元素数(a=输入激活, w=权重/KV, o=输出),均含 batch 维
+/// 张量流量:a / w / o 为元素数(含 batch 维,按模型精度换算字节),
+/// s 为**状态读 + 写的字节数**(含 batch 维,已按 `state_elem_bytes` 换算,恒在片外)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tensors {
     pub a: u64,
     pub w: u64,
     pub o: u64,
+    pub s: u64,
 }
 
 impl Tensors {
@@ -129,7 +153,7 @@ impl Tensors {
     }
     pub fn total_bytes(self, b: Bits) -> u64 {
         let elems = self.a.saturating_add(self.w).saturating_add(self.o);
-        mem_bytes(elems, b)
+        mem_bytes(elems, b).saturating_add(self.s)
     }
 }
 
@@ -149,6 +173,34 @@ impl Op {
                 .saturating_mul(*m)
                 .saturating_mul(*n)
                 .saturating_mul(*d),
+            // GDN 核心:每 token 每头 c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6,c = min(m, C)
+            // (块内 K·Kᵀ / 三角求逆 / T·Kβ / T·U / Q·Kᵀ·U 五类矩阵乘 + 块间状态读写;
+            //  decode 时 c = 1,退化为 3·Dk + 2·Dv + 3·Dk·Dv)
+            // + 卷积 m·通道·核宽。块长不足 C 的尾块按 C 计(误差 < 1/C)。
+            Op::Gdn {
+                hv,
+                dk,
+                dv,
+                m,
+                chunk,
+                conv_channels,
+                conv_kernel,
+                ..
+            } => {
+                let c = (*m).min(*chunk);
+                let per_head = c
+                    .saturating_mul(dk.saturating_mul(3).saturating_add(dv.saturating_mul(2)))
+                    .saturating_add(dk.saturating_mul(*dv).saturating_mul(3))
+                    .saturating_add(c.saturating_mul(c) / 6);
+                let seq = hv
+                    .saturating_mul(*m)
+                    .saturating_mul(per_head)
+                    .saturating_add(
+                        m.saturating_mul(*conv_channels)
+                            .saturating_mul(*conv_kernel),
+                    );
+                batch.saturating_mul(seq)
+            }
             Op::Sync { .. } => 0,
         }
     }
@@ -157,6 +209,7 @@ impl Op {
     /// Gemm:   a=(B,n,k) w=(m,k)        o=(B,n,m)
     /// Logit:  a=(B,h,m,d) w=(B,hkv,n,d) o=(B,h,m,n)
     /// Attend: a=(B,h,m,n) w=(B,hkv,n,d) o=(B,h,m,d)
+    /// Gdn:    a=(B,m,通道+Hv·Dv)+卷积窗口 w=0 o=(B,m,Hv·Dv) s=状态读+写(字节)
     /// Sync:   0,0,0
     pub fn tensors(&self, batch: u64) -> Tensors {
         match self {
@@ -164,6 +217,7 @@ impl Op {
                 a: batch.saturating_mul(*n).saturating_mul(*k),
                 w: m.saturating_mul(*k),
                 o: batch.saturating_mul(*n).saturating_mul(*m),
+                s: 0,
             },
             Op::Attn {
                 kind,
@@ -188,6 +242,7 @@ impl Op {
                             .saturating_mul(*h)
                             .saturating_mul(*m)
                             .saturating_mul(*n),
+                        s: 0,
                     }
                 } else {
                     Tensors {
@@ -203,10 +258,51 @@ impl Op {
                             .saturating_mul(*h)
                             .saturating_mul(*m)
                             .saturating_mul(*d),
+                        s: 0,
                     }
                 }
             }
-            Op::Sync { .. } => Tensors { a: 0, w: 0, o: 0 },
+            Op::Gdn {
+                hv,
+                dk,
+                dv,
+                m,
+                chunk,
+                conv_channels,
+                conv_kernel,
+                state_elem_bytes,
+                ..
+            } => {
+                // 输入:q/k/v/z 激活 + 卷积窗口(前 kernel−1 个 token 的 q/k/v)
+                let window = conv_kernel.saturating_sub(1);
+                let a = m
+                    .saturating_mul(conv_channels.saturating_add(hv.saturating_mul(*dv)))
+                    .saturating_add(window.saturating_mul(*conv_channels));
+                // 状态每块读 + 写一次;decode(m=1)只有一块
+                let chunks = m.div_ceil((*chunk).max(1));
+                let s = batch
+                    .saturating_mul(chunks)
+                    .saturating_mul(*hv)
+                    .saturating_mul(*dk)
+                    .saturating_mul(*dv)
+                    .saturating_mul(*state_elem_bytes)
+                    .saturating_mul(2);
+                Tensors {
+                    a: batch.saturating_mul(a),
+                    w: 0,
+                    o: batch
+                        .saturating_mul(*m)
+                        .saturating_mul(*hv)
+                        .saturating_mul(*dv),
+                    s,
+                }
+            }
+            Op::Sync { .. } => Tensors {
+                a: 0,
+                w: 0,
+                o: 0,
+                s: 0,
+            },
         }
     }
 
@@ -229,14 +325,45 @@ impl Op {
         }
     }
 
-    /// 片外流量(字节,含 batch):按驻留规则,只有**不在片上**的张量才经过片外带宽。
+    /// 常驻状态字节(含 batch):GDN 每层每序列的状态矩阵(fp32,不随精度缩放)
+    /// + 卷积窗口(按模型精度);其余算子为 0。与 token 数无关 —— 调用 decode 的算子。
+    pub fn state_bytes(&self, batch: u64, b: Bits) -> u64 {
+        match self {
+            Op::Gdn {
+                hv,
+                dk,
+                dv,
+                conv_channels,
+                conv_kernel,
+                state_elem_bytes,
+                ..
+            } => {
+                let ssm = batch
+                    .saturating_mul(*hv)
+                    .saturating_mul(*dk)
+                    .saturating_mul(*dv)
+                    .saturating_mul(*state_elem_bytes);
+                let conv = mem_bytes(
+                    batch
+                        .saturating_mul(conv_kernel.saturating_sub(1))
+                        .saturating_mul(*conv_channels),
+                    b,
+                );
+                ssm.saturating_add(conv)
+            }
+            _ => 0,
+        }
+    }
+
+    /// 片外流量(字节,含 batch):按驻留规则,只有**不在片上**的张量才经过片外带宽;
+    /// 状态流量(`Tensors::s`)恒在片外。
     ///
     /// roofline 的横轴(算子强度 = FLOP / 片外字节)用它做分母 —— 驻留片上的激活
     /// 不过片外带宽,计入分母会让算子在图上「跑赢」屋顶线。Sync 没有张量,恒为 0。
     /// 逐张量取整字节再相加,与 `roofline::tensor_time` 的计时口径一致。
     pub fn offchip_bytes(&self, batch: u64, b: Bits) -> u64 {
         let res = match self {
-            Op::Gemm { res, .. } | Op::Attn { res, .. } => *res,
+            Op::Gemm { res, .. } | Op::Attn { res, .. } | Op::Gdn { res, .. } => *res,
             Op::Sync { .. } => return 0,
         };
         let t = self.tensors(batch);
@@ -244,21 +371,24 @@ impl Op {
             .into_iter()
             .filter(|(_, on_chip)| !on_chip)
             .map(|(elems, _)| mem_bytes(elems, b))
-            .fold(0u64, u64::saturating_add)
+            .fold(t.s, u64::saturating_add)
     }
 
     pub fn name(&self) -> &'static str {
         match self {
-            Op::Gemm { name, .. } | Op::Attn { name, .. } | Op::Sync { name, .. } => name,
+            Op::Gemm { name, .. }
+            | Op::Attn { name, .. }
+            | Op::Sync { name, .. }
+            | Op::Gdn { name, .. } => name,
         }
     }
 
-    /// 算子类别。Attn 恒为 Attention、Sync 恒为 Comm —— 类别由变体本身决定,
+    /// 算子类别。Attn / Gdn 恒为 Attention、Sync 恒为 Comm —— 类别由变体本身决定,
     /// 不可能与算子名对不上。
     pub fn category(&self) -> OpCategory {
         match self {
             Op::Gemm { cat, .. } => *cat,
-            Op::Attn { .. } => OpCategory::Attention,
+            Op::Attn { .. } | Op::Gdn { .. } => OpCategory::Attention,
             Op::Sync { .. } => OpCategory::Comm,
         }
     }
@@ -477,5 +607,99 @@ mod tests {
         };
         assert_eq!(op.macs(1), u64::MAX);
         assert_eq!(op.weight_elems(), u64::MAX);
+    }
+
+    /// Qwen3.8-27B 的线性注意力层(TP=1):Hv=48、Dk=Dv=128、卷积通道 2·16·128 + 48·128 = 10,240、核宽 4、fp32 状态。
+    fn gdn(m: u64, res: Residency) -> Op {
+        Op::Gdn {
+            name: "GDN core",
+            hv: 48,
+            dk: 128,
+            dv: 128,
+            m,
+            chunk: 64,
+            conv_channels: 10_240,
+            conv_kernel: 4,
+            state_elem_bytes: 4,
+            res,
+        }
+    }
+
+    /// GDN decode(每步 1 token):每头 MACs = 3·Dk + 2·Dv + 3·Dk·Dv = 49,792;
+    /// 状态读 + 写 = 48 头 × 128 × 128 × 4 B × 2 = 6,291,456 B,恒在片外。
+    #[test]
+    fn gdn_decode_state_traffic_dominates() {
+        let op = gdn(1, Residency::DECODE);
+        // 卷积:1 token × 10,240 通道 × 核宽 4 = 40,960;48 × 49,792 + 40,960 = 2,430,976
+        assert_eq!(48 * (3 * 128 + 2 * 128 + 3 * 128 * 128), 49_792 * 48);
+        assert_eq!(op.macs(1), 2_430_976);
+        assert_eq!(op.macs(8), 8 * 2_430_976);
+        let t = op.tensors(1);
+        assert_eq!(t.s, 6_291_456);
+        assert_eq!(t.w, 0); // 状态不是权重
+                            // 片外 = 状态 + 卷积窗口(a 在片上)+ 0 … 驻留只管 a/o,状态恒出芯片
+        assert_eq!(op.offchip_bytes(1, Bits::Bf16), t.s);
+        // ALL_OFF 时激活也出芯片
+        let off = gdn(1, Residency::ALL_OFF);
+        assert_eq!(
+            off.offchip_bytes(1, Bits::Bf16),
+            t.s + t.a_bytes(Bits::Bf16) + t.o_bytes(Bits::Bf16)
+        );
+        assert_eq!(
+            off.tensors(1).total_bytes(Bits::Bf16),
+            t.s + t.a_bytes(Bits::Bf16) + t.o_bytes(Bits::Bf16)
+        );
+        // 状态字节不随精度缩放:fp32 状态在 int4 模型里仍是 4 B/元素
+        assert_eq!(op.tensors(1).s, op.offchip_bytes(1, Bits::Int4));
+        assert_eq!(op.weight_elems(), 0);
+        assert_eq!(op.kv_elems(1), 0);
+        assert_eq!(op.category(), OpCategory::Attention);
+        assert_eq!(op.name(), "GDN core");
+    }
+
+    /// GDN prefill(分块 C=64):每 token 每头 MACs = c·(3Dk + 2Dv) + 3·Dk·Dv + c²/6,
+    /// c = min(S, C);状态每块读 + 写一次 → ⌈S/C⌉ 次。
+    #[test]
+    fn gdn_prefill_is_chunked() {
+        let s = 2048u64;
+        let op = gdn(s, Residency::ALL_OFF);
+        let per_head = 64 * (3 * 128 + 2 * 128) + 3 * 128 * 128 + 64 * 64 / 6;
+        assert_eq!(per_head, 90_794);
+        assert_eq!(op.macs(1), 48 * s * per_head + s * 10_240 * 4);
+        // 2048 / 64 = 32 块:状态流量是 decode 的 32 倍
+        assert_eq!(op.tensors(1).s, 32 * 6_291_456);
+        assert_eq!(op.tensors(3).s, 3 * 32 * 6_291_456);
+        // 短序列(不足一块)只读写一次;c 退化为 S
+        let short = gdn(10, Residency::ALL_OFF);
+        assert_eq!(short.tensors(1).s, 6_291_456);
+        let per_head_short = 10 * (3 * 128 + 2 * 128) + 3 * 128 * 128 + 10 * 10 / 6;
+        assert_eq!(per_head_short, 55_568);
+        assert_eq!(short.macs(1), 48 * 10 * per_head_short + 10 * 10_240 * 4);
+        // 输入:q/k/v/z 激活 + 卷积窗口(核宽 − 1 个 token 的 q/k/v);输出 = Hv·Dv
+        let t = op.tensors(2);
+        assert_eq!(t.a, 2 * (2048 * (10_240 + 48 * 128) + 3 * 10_240));
+        assert_eq!(t.o, 2 * 2048 * 48 * 128);
+    }
+
+    /// 常驻状态(decode 口径):状态矩阵 fp32 + 卷积窗口(按模型精度)。
+    #[test]
+    fn gdn_resident_state_bytes() {
+        let op = gdn(1, Residency::DECODE);
+        // 48 × 128 × 128 × 4 = 3,145,728;卷积窗口 3 × 10,240 × 2 B = 61,440
+        assert_eq!(op.state_bytes(1, Bits::Bf16), 3_145_728 + 61_440);
+        assert_eq!(op.state_bytes(4, Bits::Bf16), 4 * (3_145_728 + 61_440));
+        // 卷积窗口随精度缩放,状态矩阵不缩放
+        assert_eq!(op.state_bytes(1, Bits::Int4), 3_145_728 + 15_360);
+        // 其他算子没有常驻状态
+        assert_eq!(gdn(1, Residency::DECODE).weight_elems(), 0);
+        let gemm = Op::Gemm {
+            name: "QKV",
+            m: 1,
+            n: 1,
+            k: 1,
+            res: Residency::ALL_OFF,
+            cat: OpCategory::QKVO,
+        };
+        assert_eq!(gemm.state_bytes(1, Bits::Bf16), 0);
     }
 }

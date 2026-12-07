@@ -18,6 +18,18 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
     } else {
         "✗ OOM"
     };
+    // 显存拆分:纯 GQA 模型「权重 / KV」,混合注意力模型多一段固定的「状态」
+    let (state_part, state) = if r.state_bytes > 0 {
+        (
+            format!(" / 状态 {}", fmt::bytes(r.state_bytes as f64)),
+            format!(
+                "状态    {} 每序列(fp32,不随上下文增长)\n",
+                fmt::bytes(r.state_bytes_per_seq as f64)
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
 
     format!(
         "LLM Roofline Analyzer · 结果摘要\n\
@@ -28,8 +40,8 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
          TTFT    {}\n\
          TPOT    {}\n\
          吞吐    {} tok/s\n\
-         显存    {} 每卡(权重 {} / KV {})\n\
-         容量    {} 每卡 · {}\n",
+         显存    {} 每卡(权重 {}{} / KV {})\n\
+         {}容量    {} 每卡 · {}\n",
         model.name,
         system.name,
         ctx.bits.get().label(),
@@ -42,7 +54,9 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
         fmt::tps(r.decode_throughput_tps),
         fmt::bytes(r.total_bytes as f64),
         fmt::bytes(r.weight_bytes as f64),
+        state_part,
         fmt::bytes(r.kv_bytes as f64),
+        state,
         fmt::bytes(r.mem_size_bytes as f64),
         fits,
     )
@@ -83,6 +97,53 @@ mod tests {
 
     /// 回归:显存曾固定按 GiB 显示两位小数,极小的自定义模型四处都是「0.00 GiB」
     /// (和「百万级 MACs 显示成 0.00 G」同一类问题)。应跟随 `fmt::bytes` 分档。
+    /// 混合注意力模型的摘要把固定的「状态」段单列出来。
+    #[test]
+    fn summary_lists_state_for_hybrid_models() {
+        let ctx = AppCtx::new();
+        ctx.model_key.set("Qwen/Qwen3.8-27B");
+        let r = analyze(
+            &ctx.model(),
+            &ctx.system(),
+            &Analysis {
+                batch_size: 4,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        let s = summary_text(&ctx, &r);
+        let mem = s.lines().find(|l| l.starts_with("显存")).unwrap();
+        assert!(mem.contains("/ 状态 "), "{mem}");
+        let state = s.lines().find(|l| l.starts_with("状态")).unwrap();
+        assert!(
+            state.contains("每序列") && state.contains("146.81 MiB"),
+            "{state}"
+        );
+        // 纯 GQA 模型的摘要不变
+        let plain = AppCtx::new();
+        let s8 = summary_text(
+            &plain,
+            &analyze(
+                &plain.model(),
+                &plain.system(),
+                &Analysis {
+                    batch_size: 1,
+                    input_tokens: 2048,
+                    output_tokens: 256,
+                    tp: 1,
+                    bits: Bits::Bf16,
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!s8.contains("状态"), "{s8}");
+        let mem8 = s8.lines().find(|l| l.starts_with("显存")).unwrap();
+        assert!(mem8.contains("(权重 ") && mem8.contains(" / KV "), "{mem8}");
+    }
+
     #[test]
     fn tiny_model_memory_is_not_rounded_to_zero() {
         let ctx = AppCtx::new();

@@ -80,7 +80,7 @@ pub struct OpStat {
     pub category: OpCategory,
     pub count: u64,
     pub macs: u64,
-    /// 总流量(字节):a + w + o 全部计入,不论驻留在片上还是片外
+    /// 总流量(字节):a + w + o 全部计入,不论驻留在片上还是片外;GDN 核心另含状态读 + 写
     pub bytes: u64,
     /// 片外流量(字节):只计不在片上的张量 —— 经过片外带宽的那部分
     pub offchip_bytes: u64,
@@ -110,7 +110,13 @@ pub struct Report {
     /// 它与 `kv_bytes` 不同源:TP 整除 KV 头数时 `kv_bytes == kv_bytes_per_seq × batch ÷ tp`,
     /// 不整除时按 ⌈Hkv/tp⌉·tp/Hkv 倍放大。
     pub kv_bytes_per_seq: u64,
-    /// 每卡总需求 = weight_bytes + kv_bytes(与 `mem_size_bytes` 比较得出 fits_in_memory)
+    /// 线性注意力(GDN)层的常驻状态(字节,**每卡**,含 batch,TP 按 value 头分片):
+    /// 状态矩阵(fp32)+ 卷积窗口。与上下文长度无关;纯 GQA 模型为 0。
+    pub state_bytes: u64,
+    /// 单条序列的常驻状态字节数:**整机口径,未按 TP 分片**。
+    /// 它与 `state_bytes` 不同源:TP 整除 value 头时 `state_bytes == state_bytes_per_seq × batch ÷ tp`。
+    pub state_bytes_per_seq: u64,
+    /// 每卡总需求 = weight_bytes + state_bytes + kv_bytes(与 `mem_size_bytes` 比较得出 fits_in_memory)
     pub total_bytes: u64,
     pub mem_size_bytes: u64,
     pub fits_in_memory: bool,
@@ -190,6 +196,25 @@ impl Analysis {
                 "num_decoder_layers",
                 &format!("不得超过 {MAX_DECODER_LAYERS}"),
             );
+        }
+        // 混合注意力:层排布与线性层参数同样不能为 0(0 会让层型判定 / 分块除零 / 状态归零)
+        if let Some(h) = &m.hybrid {
+            if h.full_attention_interval < 1 {
+                return invalid("full_attention_interval", "必须 ≥ 1");
+            }
+            let l = &h.linear;
+            for (field, value) in [
+                ("linear.key_heads", l.key_heads),
+                ("linear.key_dim", l.key_dim),
+                ("linear.value_heads", l.value_heads),
+                ("linear.value_dim", l.value_dim),
+                ("linear.conv_kernel", l.conv_kernel),
+                ("linear.state_elem_bytes", l.state_elem_bytes),
+            ] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
         }
 
         // 系统规格:带宽/算力为 0 会让 roofline 除零(产出 inf),效率因子为 0 同理
@@ -335,8 +360,17 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         .saturating_mul(a.input_tokens.saturating_add(out));
     let kv_bytes_per_seq = unsaturated(mem_bytes(kv_elems_per_seq, a.bits), "kv_bytes_per_seq")?;
 
+    // 常驻状态:逐算子聚合(decode 的每个 GDN core 带一层的状态矩阵 + 卷积窗口,已按 TP 分片)
+    // 与闭式(ModelConfig::state_bytes_per_seq,整机口径)同源,tp=1、batch=1 时相等。
+    let state_bytes = sum_checked(
+        decode.iter().map(|op| op.state_bytes(a.batch_size, a.bits)),
+        "state_bytes",
+    )?;
+    let state_bytes_per_seq = unsaturated(m.state_bytes_per_seq(a.bits), "state_bytes_per_seq")?;
+
     let total_bytes = weight_bytes
-        .checked_add(kv_bytes)
+        .checked_add(state_bytes)
+        .and_then(|v| v.checked_add(kv_bytes))
         .ok_or(AnalysisError::Overflow {
             field: "total_bytes",
         })?;
@@ -416,6 +450,8 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         weight_bytes,
         kv_bytes,
         kv_bytes_per_seq,
+        state_bytes,
+        state_bytes_per_seq,
         total_bytes,
         mem_size_bytes,
         fits_in_memory,
@@ -594,6 +630,7 @@ mod tests {
             num_attention_heads: 4,
             num_key_value_heads: 8, // > heads
             head_dim: 8,
+            hybrid: None,
         };
         assert!(matches!(
             analyze(&bad_kv, &h100(), &base()),
@@ -1249,5 +1286,187 @@ mod tests {
         assert_eq!(cat("Embedding"), OpCategory::Embedding);
         assert_eq!(cat("Head"), OpCategory::Embedding);
         assert_eq!(cat("MHA AR"), OpCategory::Comm);
+    }
+
+    fn qwen38() -> &'static ModelConfig {
+        models::get("Qwen/Qwen3.8-27B").unwrap()
+    }
+
+    fn hybrid_case(tp: u32, batch: u64, input: u64, output: u64) -> Report {
+        analyze(
+            qwen38(),
+            &h100(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens: input,
+                output_tokens: output,
+                tp,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap()
+    }
+
+    /// prefill GDN 核心(ALL_OFF)每层的片外流量:状态 ⌈S/64⌉ 次读 + 写,
+    /// 激活(q/k/v/z + 输出门 + 卷积窗口)与输出全走片外,bf16。
+    fn core_prefill_offchip_per_layer(tokens: u64) -> u64 {
+        let act = tokens * (10_240 + 48 * 128) + 3 * 10_240 + tokens * 48 * 128;
+        tokens.div_ceil(64) * 6_291_456 + act * 2
+    }
+
+    /// 混合注意力模型的显存三段:权重 + 状态(每序列固定)+ KV(只算全注意力层)。
+    #[test]
+    fn hybrid_memory_report_has_state_segment() {
+        let r = hybrid_case(1, 4, 2048, 256);
+        // 26,893,352,960 参数 × 2 B
+        assert_eq!(r.weight_bytes, 53_786_705_920);
+        // 每序列状态:48 层 × 48 头 × 128 × 128 × 4 B + 卷积窗口 48 × 3 × 10,240 × 2 B
+        assert_eq!(r.state_bytes_per_seq, 153_944_064);
+        assert_eq!(r.state_bytes, 4 * 153_944_064);
+        // KV:64 KiB / token × 2304 × 4 序列(全算 64 层会是 4 倍)
+        assert_eq!(r.kv_bytes_per_seq, 65_536 * 2304);
+        assert_eq!(r.kv_bytes, 65_536 * 2304 * 4);
+        assert_eq!(r.total_bytes, r.weight_bytes + r.state_bytes + r.kv_bytes);
+        assert!(r.fits_in_memory);
+        // 纯 GQA 模型没有状态段
+        let dense = analyze(llama8b(), &h100(), &base()).unwrap();
+        assert_eq!(dense.state_bytes, 0);
+        assert_eq!(dense.state_bytes_per_seq, 0);
+    }
+
+    /// TP 按 value 头分片状态、按 KV 头分片 KV:TP 2 下两者都减半,每序列口径不变。
+    #[test]
+    fn hybrid_tp_shards_state_and_kv() {
+        let (r1, r2) = (hybrid_case(1, 8, 2048, 256), hybrid_case(2, 8, 2048, 256));
+        assert_eq!(r2.state_bytes * 2, r1.state_bytes);
+        assert_eq!(r2.kv_bytes * 2, r1.kv_bytes);
+        assert_eq!(r2.state_bytes_per_seq, r1.state_bytes_per_seq);
+        assert_eq!(r2.kv_bytes_per_seq, r1.kv_bytes_per_seq);
+        // 投影按列 / 行分片:TP 2 下 Hk'=8、Hv'=24、H'=12、Hkv'=2 都整除
+        assert_eq!(r2.weight_bytes * 2, r1.weight_bytes);
+        assert!(r2.per_op.iter().any(|o| o.name == "MHA AR"));
+    }
+
+    /// 混合模型的长上下文优势:256K 上下文单卡放得下(KV 只算 16 层 = 16 GiB);
+    /// 按 64 层全算的 GQA 近似需要 64 GiB,会误报 OOM。
+    #[test]
+    fn hybrid_long_context_fits_single_card() {
+        let ctx = 262_144u64;
+        let r = hybrid_case(1, 1, ctx - 1024, 1024);
+        assert_eq!(r.kv_bytes, 65_536 * ctx);
+        assert_eq!(r.kv_bytes >> 30, 16);
+        assert!(
+            r.fits_in_memory,
+            "{} vs {}",
+            r.total_bytes, r.mem_size_bytes
+        );
+        // 对照:同形状的 GQA 近似(把 hybrid 去掉)在同样的上下文下放不下
+        let mut dense = *qwen38();
+        dense.hybrid = None;
+        let r2 = analyze(
+            &dense,
+            &h100(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: ctx - 1024,
+                output_tokens: 1024,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.kv_bytes, 4 * r.kv_bytes);
+        assert!(!r2.fits_in_memory);
+    }
+
+    /// TPOT 随上下文的增长只来自 16 个全注意力层读 KV;48 个 GDN 层的状态流量与上下文无关。
+    #[test]
+    fn hybrid_tpot_grows_slowly_with_context() {
+        let short = hybrid_case(1, 1, 256, 64);
+        let long = hybrid_case(1, 1, 131_072, 1024);
+        assert!(long.tpot_ms > short.tpot_ms);
+        // 上下文长 400 倍,TPOT 不到 1.5 倍
+        assert!(
+            long.tpot_ms < 1.5 * short.tpot_ms,
+            "tpot {} → {}",
+            short.tpot_ms,
+            long.tpot_ms
+        );
+        // decode 的 GDN 核心:状态读 + 写全走片外(激活在片上),访存受限
+        let core = long
+            .per_op
+            .iter()
+            .find(|o| o.name == "GDN core" && o.phase == Phase::Decode)
+            .unwrap();
+        assert_eq!(core.count, 48);
+        assert_eq!(core.category, OpCategory::Attention);
+        assert_eq!(core.offchip_bytes, 48 * 6_291_456);
+        assert_eq!(core.bound, Bound::Memory);
+        // prefill 的 GDN 核心:2K 上下文 32 块,状态读写 + 激活全走片外
+        let pre = hybrid_case(1, 1, 2048, 256);
+        let core_pre = pre
+            .per_op
+            .iter()
+            .find(|o| o.name == "GDN core" && o.phase == Phase::Prefill)
+            .unwrap();
+        assert_eq!(
+            core_pre.offchip_bytes,
+            48 * core_prefill_offchip_per_layer(2048)
+        );
+        // 三个 GDN 算子的类别:in / out 是投影(QKVO),core 是 Attention
+        let cat = |name: &str| pre.per_op.iter().find(|o| o.name == name).unwrap().category;
+        assert_eq!(cat("GDN in"), OpCategory::QKVO);
+        assert_eq!(cat("GDN out"), OpCategory::QKVO);
+        assert_eq!(cat("GDN core"), OpCategory::Attention);
+        // 粗检防回归(H100 bf16、2K 输入:TTFT 约 15–120 ms,TPOT 约 10–40 ms)
+        assert!((15.0..120.0).contains(&pre.ttft_ms), "ttft={}", pre.ttft_ms);
+        assert!((10.0..40.0).contains(&pre.tpot_ms), "tpot={}", pre.tpot_ms);
+        assert!((pre.decode_throughput_tps - 1000.0 / pre.tpot_ms).abs() < 1e-9);
+    }
+
+    /// 混合字段为 0 的自定义模型必须被拒绝(层排布 / 头数 / 维度 / 核宽 / 状态字节数)。
+    #[test]
+    fn invalid_hybrid_fields_are_rejected() {
+        let base_hybrid = *qwen38();
+        let mut cases = Vec::new();
+        let mut m = base_hybrid;
+        m.hybrid.as_mut().unwrap().full_attention_interval = 0;
+        cases.push(("full_attention_interval", m));
+        type Setter = fn(&mut crate::model::LinearAttn);
+        let setters: [(&str, Setter); 6] = [
+            ("linear.key_heads", |l| l.key_heads = 0),
+            ("linear.key_dim", |l| l.key_dim = 0),
+            ("linear.value_heads", |l| l.value_heads = 0),
+            ("linear.value_dim", |l| l.value_dim = 0),
+            ("linear.conv_kernel", |l| l.conv_kernel = 0),
+            ("linear.state_elem_bytes", |l| l.state_elem_bytes = 0),
+        ];
+        for (field, set) in setters {
+            let mut m = base_hybrid;
+            set(&mut m.hybrid.as_mut().unwrap().linear);
+            cases.push((field, m));
+        }
+        for (field, m) in cases {
+            match analyze(&m, &h100(), &base()) {
+                Err(AnalysisError::InvalidConfig {
+                    field: f, reason, ..
+                }) => {
+                    assert_eq!(f, field);
+                    assert!(
+                        reason
+                            .chars()
+                            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                        "{reason}"
+                    );
+                }
+                other => panic!("字段 {field} 应被拒绝,得到 {:?}", other.map(|r| r.ttft_ms)),
+            }
+        }
+        // interval 大于层数(没有全注意力层)在物理上合法(纯线性注意力模型),不拒绝
+        let mut m = base_hybrid;
+        m.hybrid.as_mut().unwrap().full_attention_interval = 128;
+        let r = analyze(&m, &h100(), &base()).unwrap();
+        assert_eq!(r.kv_bytes, 0);
+        assert_eq!(r.state_bytes_per_seq, 64 * (3_145_728 + 61_440));
     }
 }

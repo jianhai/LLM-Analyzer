@@ -44,22 +44,26 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 
 - `crates/analyzer` —— 建模核心,**零依赖**。`ModelConfig` × `NpuSpec` × `Analysis`
   → `Report` 的纯函数,可在 host 上直接跑测试。
-- `crates/web` —— 渲染它的 Leptos 0.8 CSR 应用,产物只有 **≈400 KB** 的 WASM。
+- `crates/web` —— 渲染它的 Leptos 0.8 CSR 应用,产物只有 **≈480 KB** 的 WASM。
 
 ## 功能
 
-- **指标卡**:TTFT、TPOT(单 token 生成延迟)、解码吞吐、每卡显存(权重/KV 拆分 +
-  OOM 判定)
+- **指标卡**:TTFT、TPOT(单 token 生成延迟)、解码吞吐、每卡显存(权重/KV/循环状态
+  拆分 + OOM 判定)
 - **Roofline 图**(log-log):算子强度(FLOP / **片外**字节)vs 可达吞吐;算子按耗时定
   气泡大小、按 Prefill/Decode 相位着色,屋顶线随当前芯片/精度实时重算。强度只计片外
   流量,不会有气泡浮在片外屋顶的上方
 - **逐算子分解**:双面板独立量程堆叠柱(prefill 与 decode 量级可差数十倍)+
   可折叠明细表(每个算子的 MACs / 字节 / 耗时 / 受限类型)
-- **KV 增长曲线**:每卡需求(权重 + KV)随上下文增长,容量线与超限红区一目了然
+- **KV 增长曲线**:每卡需求(权重 + KV,混合模型另含固定的循环状态)随上下文增长,
+  容量线与超限红区一目了然
+- **混合注意力(Gated DeltaNet + 全注意力)**:Qwen3.8-27B 逐层建模 —— KV cache 只算
+  16 个全注意力层,48 个 GDN 层持有固定的 fp32 循环状态,`GDN in / core / out`
+  作为算子出现在每张图与明细表里
 - **完全 what-if**:任意模型架构、任意硬件规格、fp32→int2 精度、TP 1/2/4/8;
   自定义编辑不污染内置表
-- **一键预设**:八种真实部署形态(70B 8×H100、405B 8×B100、int4 量化、
-  32K 长上下文、batch 64……)一次点击切换
+- **一键预设**:十种真实部署形态(70B 8×H100、405B 8×B100、Qwen3.8-27B 混合注意力、
+  int4 量化、32K 长上下文、batch 64……)一次点击切换
 - **复制摘要**:一个按钮把当前配置与指标变成纯文本,直接粘进 issue 或聊天窗口
 - **即时一切**:无请求、无 loading;每次改动微秒级重建模型(滑块 / 下拉即时,
   数字框在失焦或回车时提交)
@@ -85,7 +89,7 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 └────────────────────────────────┬─────────────────────────────────────┘
                                  │  trunk build --release
 ┌────────────────────────────────┴─────────────────────────────────────┐
-│   crates/web/dist/ — index.html + wasm(≈400 KB)+ js + css + 字体       │
+│   crates/web/dist/ — index.html + wasm(≈480 KB)+ js + css + 字体       │
 │   纯静态文件:随处部署;浏览器内计算,数据不出本机。                     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -178,9 +182,13 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 例,和上面那条专门的 int4 金标准互为补充。重跑 `tools/refresh_parity.py` 即可重新
 生成 fixture 并同步本节引用的数字。
 
+**混合注意力模型不在这组 parity 里。** GenZ 没有线性注意力算子,Qwen3.8-27B 因此
+没有 GenZ parity;它的公式由闭式单测钉住(参数量 26,893,352,960 对官方 `config.json`,
+KV 与状态字节等于逐算子求和,GDN 的每步 / 每块状态流量独立闭式),见[建模假设](#建模假设)。
+
 ## 内置目录
 
-**10 个 dense/GQA 模型** —— 编辑器另支持完全自定义架构:
+**10 个 dense/GQA 模型 + 1 个混合注意力模型** —— 编辑器另支持完全自定义架构:
 
 | 模型 | 参数量¹ | 层数 | 隐维 | 注意力 H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -197,11 +205,18 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 | Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 56 KiB |
 | Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 192 KiB |
 | Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 256 KiB |
+| **阿里 · Qwen 3.8** | | | | | | |
+| Qwen 3.8 27B(混合注意力)³ | 26.9 B | 64(48 GDN + 16 全注意力) | 5120 | 24 / 4 | 17408 | 64 KiB |
 
 ¹ 未共享 lm_head 口径(含 embedding + head),与 App 内显示一致。
-² bf16 下每 token 的完整 KV cache(K + V、全部层、TP 分片前)。
+² bf16 下每 token 的 KV cache(K + V,**只有全注意力层**、TP 分片前;dense/GQA 模型
+   是全部层,Qwen3.8-27B 是 64 层里的 16 层)。
    (Llama-3.1-8B:128 KiB/token × 2304 token = 288 MiB,与 GenZ parity fixture
    报的每卡数值完全一致。)
+³ 混合注意力(`model_type = qwen3_5`):48 层 Gated DeltaNet(16 键头 × 128、48 值头 × 128、
+   卷积核 4)+ 16 层带输出门的全注意力(每 4 层一个)。GDN 层持有**固定的** fp32 状态,
+   每序列 146.8 MiB(状态矩阵 144 MiB + 卷积窗口 2.8 MiB),不随上下文增长 —— 显存读数
+   里是单独一段。视觉塔与 MTP 草稿头不计;无 GenZ parity。
 
 **17 款加速器**:
 
@@ -255,7 +270,7 @@ sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而�
 
 ## 预设场景
 
-八种一键配置,都是真实会部署的形态:
+十种一键配置,都是真实会部署的形态:
 
 | 预设 | 配置 |
 |---|---|
@@ -263,6 +278,8 @@ sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而�
 | 70B 8卡 | Llama-3.1-70B · 8×H100(TP 8)· bf16 · 2K 上下文 |
 | 70B 昇腾 | Llama-3.1-70B · 8×Ascend 910C(TP 8)· bf16 · 2K 上下文 |
 | Qwen 32B | Qwen2.5-32B · 4×H100(TP 4)· bf16 · 2K 上下文 |
+| Qwen3.8 27B | Qwen3.8-27B(混合 GDN + 全注意力)· 1×H100 · bf16 · 2K 上下文 |
+| Qwen3.8 32K | Qwen3.8-27B · 1×H100 · bf16 · 32K 输入 + 1K 输出 |
 | 405B 8卡 | Llama-3.1-405B · 8×B100(TP 8)· bf16 · 2K 上下文 |
 | int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K 上下文 |
 | 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K 输入 + 1K 输出 |
@@ -281,6 +298,10 @@ sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而�
 | 权重 / KV 容量口径 | **TP 分片后每卡** | 与 GenZ 自身的显存检查同口径 |
 | `lm_head` 口径 | Rust 计入未 tie 的 V×D head 权重 | GenZ summary_table 按 tied 口径不含它,parity 测试已补偿差值 |
 | Decode KV 窗口 | `input + output` token | decode 阶段的注意力算子按整个上下文读 KV;两侧与 GenZ 一致 |
+| 混合注意力 | Qwen3.8-27B:KV 只算 16 个全注意力层;GDN 状态 fp32、每序列 146.8 MiB、不随上下文变;TP 按 value 头分片 | 官方 `config.json`(`layer_types`、`full_attention_interval`、`attn_output_gate`、`mamba_ssm_dtype: float32`)与 safetensors 里的 `in_proj_qkv / in_proj_z / in_proj_a / in_proj_b` |
+| GDN prefill 分块 | C = 64;状态每块读 + 写一次;块内中间矩阵视为片上,不计片外流量 | FLA / vLLM 内核的常用分块 |
+| GDN 计算量 | decode 每头每 token `3·Dk + 2·Dv + 3·Dk·Dv`;prefill 每 token `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6`,`c = min(S, C)`;按**模型精度的峰值算力**计 —— 实际内核的状态运算是 fp32,这一项的耗时是下界(约占 prefill 的 5%) | 分块 gated delta 规则(WY 表示)的矩阵乘计数 |
+| GDN decode 状态流量 | 每步从 HBM 读 + 写状态:每层每序列 `2 × Hv·Dk·Dv × 4 B`,随 batch 线性增长 | vLLM `fused_recurrent_gated_delta_rule` 内核 |
 
 其中 `onchip_bw = 18000` 最值得留意:它实质影响 decode 阶段的屋顶线(decode 把激活与
 输出放片上),而绝大多数加速器并没有公开的对应数字。Roofline **图**的横轴绕开了它
@@ -310,7 +331,7 @@ cd crates/web && trunk build --release --public-url /Analyzer/
 `Content-Type: application/wasm` 下发(多数托管与 `trunk serve` 都已如此,否则浏览器会
 退回较慢的 `instantiate` 路径并在控制台警告)。
 
-release 构建的 WASM 是 **≈400 KB**,JS 约 33 KB;整个 `dist/`(含字体与 vendored 的
+release 构建的 WASM 是 **≈480 KB**,JS 约 35 KB;整个 `dist/`(含字体与 vendored 的
 ECharts)约 1.5 MB。debug 构建大约是它的 25 倍 —— 部署时务必带 `--release`。
 
 CI 在每次推送到 `main` 与每个 PR 上跑 `cargo fmt --check`、

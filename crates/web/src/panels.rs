@@ -182,6 +182,7 @@ pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView 
 
 /// 模型概要:参数量 / KV 每 token / 每卡权重 —— 这几个数在别处看不到,
 /// 但它们决定了权重能否装进显存、KV 每 token 占多少。
+/// 混合注意力模型另给两行:层排布(全注意力 / 线性)与每序列固定状态。
 #[component]
 fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
@@ -192,12 +193,28 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                 let m = ctx.model();
                 let bits = ctx.bits.get();
                 let weight = report.get().ok().map(|r| fmt::bytes(r.weight_bytes as f64));
+                let hybrid = m.hybrid.map(|h| {
+                    (
+                        m.full_attention_layers(),
+                        m.linear_attention_layers(),
+                        h.full_attention_interval,
+                        fmt::bytes(m.state_bytes_per_seq(bits) as f64),
+                    )
+                });
                 view! {
                     <dl class="summary-list">
                         <dt>"参数量"</dt>
                         <dd>{fmt::count(m.total_params() as f64)}</dd>
                         <dt>"KV / token"</dt>
                         <dd>{fmt::bytes(m.kv_bytes_per_token(bits))}</dd>
+                        {hybrid.map(|(full, linear, interval, state)| view! {
+                            <>
+                                <dt title=format!("每 {interval} 层一个全注意力层,其余为 Gated DeltaNet")>"层排布"</dt>
+                                <dd>{format!("{full} 全注意力 / {linear} 线性")}</dd>
+                                <dt title="线性注意力层的 fp32 状态 + 卷积窗口,不随上下文增长(未分片)">"状态 / 序列"</dt>
+                                <dd>{state}</dd>
+                            </>
+                        })}
                         {weight.map(|w| view! {
                             <>
                                 <dt>"每卡权重"</dt>

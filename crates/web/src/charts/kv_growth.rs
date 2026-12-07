@@ -1,7 +1,7 @@
 //! KV 显存增长曲线 option 构造(每卡)。
 //!
 //! - x = 上下文长度 0 → ctx_len(约 64 个均匀点);y = 每卡需求 GiB
-//! - 两条线:权重(水平)、权重+KV(线性增长)
+//! - 两条线:基底(水平;权重,混合注意力模型再加固定的 GDN 状态)、基底+KV(线性增长)
 //! - 每卡 KV 随上下文线性增长,增长率 = `Report.kv_bytes / ctx_len`(每卡、含 batch、
 //!   GenZ 的 ceil 分片口径),与显存卡读数**同源** —— 当前工作点 == `Report.total_bytes`
 //! - 容量虚线(独立系列,图例可点)+ 超出交点后的红色 markArea("超出"注记);
@@ -26,9 +26,33 @@ fn kv_rate(report: &Report, ctx_len: u64) -> f64 {
     report.kv_bytes as f64 / ctx_len.max(1) as f64
 }
 
-/// 权重 + rate·ctx = 容量 的交点 ctx*;rate 为 0(没有 KV)时无交点。
+/// 与上下文无关的每卡基底(字节):权重 + 常驻状态(混合注意力模型的 GDN 状态,纯 GQA 为 0)。
+pub fn base_bytes(report: &Report) -> f64 {
+    (report.weight_bytes + report.state_bytes) as f64
+}
+
+/// 水平线的图例名:混合模型写明状态段,纯 GQA 模型保持原文案。
+fn base_label(report: &Report) -> &'static str {
+    if report.state_bytes > 0 {
+        "权重+状态"
+    } else {
+        "权重"
+    }
+}
+
+/// 增长线的图例名(基底 + KV = 每卡总需求)。混合模型的名目已经够长
+/// (「权重+状态」),再加「+KV」会折成两行压住图区(实测),改叫「总需求」。
+fn total_label(report: &Report) -> &'static str {
+    if report.state_bytes > 0 {
+        "总需求"
+    } else {
+        "权重+KV"
+    }
+}
+
+/// 基底 + rate·ctx = 容量 的交点 ctx*;rate 为 0(没有 KV)时无交点。
 fn crossing_ctx(report: &Report, rate: f64) -> Option<f64> {
-    (rate > 0.0).then(|| (report.mem_size_bytes as f64 - report.weight_bytes as f64) / rate)
+    (rate > 0.0).then(|| (report.mem_size_bytes as f64 - base_bytes(report)) / rate)
 }
 
 /// 容量状态(面板头的说明行与状态标签):`(说明, 是否超出容量)`。
@@ -36,9 +60,16 @@ fn crossing_ctx(report: &Report, rate: f64) -> Option<f64> {
 /// 与图上的红色 markArea 用同一个交点:说明写「超出」⇔ 图上有红色区域 ⇔ 报告判 OOM。
 pub fn status(report: &Report, ctx_len: u64) -> (String, bool) {
     let x_max = ctx_len.max(1) as f64;
-    if report.weight_bytes > report.mem_size_bytes {
-        // 权重自己就放不下:交点是负数,不能报成「ctx≈0 token 处超出」
-        return ("权重已超出每卡容量".to_string(), true);
+    if base_bytes(report) > report.mem_size_bytes as f64 {
+        // 基底自己就放不下:交点是负数,不能报成「ctx≈0 token 处超出」
+        return (
+            if report.state_bytes > 0 {
+                "权重+状态已超出每卡容量".to_string()
+            } else {
+                "权重已超出每卡容量".to_string()
+            },
+            true,
+        );
     }
     match crossing_ctx(report, kv_rate(report, ctx_len)) {
         Some(xc) if xc < x_max => (format!("超过容量于 ctx≈{:.0} token", xc.max(0.0)), true),
@@ -46,15 +77,15 @@ pub fn status(report: &Report, ctx_len: u64) -> (String, bool) {
     }
 }
 
-/// 每卡需求(bytes)在 ctx 处的值(kv_rate 为每 token 增长率)。
+/// 每卡需求(bytes)在 ctx 处的值 = 基底 + rate·ctx(kv_rate 为每 token 增长率)。
 pub fn per_card_bytes(report: &Report, rate: f64, ctx: f64) -> f64 {
-    report.weight_bytes as f64 + rate * ctx
+    base_bytes(report) + rate * ctx
 }
 
 /// 构造 KV 增长 option。ctx_len = in+out(当前工作点)。
 pub fn option(report: &Report, ctx_len: u64) -> Value {
     let x_max = ctx_len.max(1) as f64;
-    let weight_gib = report.weight_bytes as f64 / GIB;
+    let weight_gib = base_bytes(report) / GIB;
     let cap_gib = report.mem_size_bytes as f64 / GIB;
     let rate = kv_rate(report, ctx_len);
 
@@ -67,7 +98,7 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
         .collect();
     let weight_line: Vec<Value> = xs.iter().map(|&x| json!([x, weight_gib])).collect();
 
-    // 交点 ctx*:weight + kv_rate·ctx = cap(说明文案见 status(),同一交点)
+    // 交点 ctx*:base + kv_rate·ctx = cap(说明文案见 status(),同一交点)
     let x_cross = crossing_ctx(report, rate);
 
     // 横轴延伸到整刻度,红色区域一直铺到轴末端。多放的 8% 是给「当前工作点」
@@ -99,7 +130,7 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
             "confine": true,
             "valueFormatter": "fn:comma2",
         },
-        "legend": { "top": 4, "data": ["权重", "权重+KV", "容量", "当前工作点"] },
+        "legend": { "top": 4, "data": [base_label(report), total_label(report), "容量", "当前工作点"] },
         "grid": { "left": 78, "right": 24, "top": 40, "bottom": 44 },
         "xAxis": {
             "type": "value",
@@ -126,7 +157,7 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
         },
         "series": [
             {
-                "name": "权重",
+                "name": base_label(report),
                 "type": "line",
                 "data": weight_line,
                 "symbol": "none",
@@ -136,7 +167,7 @@ pub fn option(report: &Report, ctx_len: u64) -> Value {
                 "z": 2,
             },
             {
-                "name": "权重+KV",
+                "name": total_label(report),
                 "type": "line",
                 "data": kv_line,
                 "symbol": "none",
@@ -310,10 +341,12 @@ mod tests {
         let last = series[1]["data"][POINTS - 1].as_array().unwrap();
         assert_eq!(cur[0].as_f64().unwrap(), ctx as f64);
         assert!((cur[1].as_f64().unwrap() - last[1].as_f64().unwrap()).abs() < 1e-9);
-        // 权重水平线
+        // 基底水平线(纯 GQA 模型 = 权重)
         for p in series[0]["data"].as_array().unwrap() {
             assert!((p[1].as_f64().unwrap() - r.weight_bytes as f64 / GIB).abs() < 1e-9);
         }
+        assert_eq!(series[0]["name"], "权重");
+        assert_eq!(series[1]["name"], "权重+KV");
     }
 
     #[test]
@@ -475,5 +508,71 @@ mod tests {
             text.contains(&format!("ctx≈{expect:.0} token")),
             "交点文案应给出闭式值 {expect:.0}:{text}"
         );
+    }
+
+    /// 混合注意力模型(Qwen3.8-27B):基底 = 权重 + 固定状态,图例写明状态段;
+    /// 工作点仍与显存卡同源(== total_bytes),KV 的斜率只来自 16 个全注意力层。
+    #[test]
+    fn hybrid_model_base_includes_state() {
+        let (batch, input_tokens, output_tokens) = (8u64, 32768u64, 1024u64);
+        let r = analyze(
+            models::get("Qwen/Qwen3.8-27B").unwrap(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens,
+                output_tokens,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert!(r.state_bytes > 0);
+        let ctx = input_tokens + output_tokens;
+        // 基底 = 权重 + 状态;工作点 == total_bytes(含状态)
+        assert_eq!(base_bytes(&r), (r.weight_bytes + r.state_bytes) as f64);
+        let cur = per_card_bytes(&r, kv_rate(&r, ctx), ctx as f64);
+        let rel_gap = (cur - r.total_bytes as f64).abs() / r.total_bytes as f64;
+        assert!(rel_gap < 1e-9);
+        let o = option(&r, ctx);
+        let series = o["series"].as_array().unwrap();
+        assert_eq!(series[0]["name"], "权重+状态");
+        assert_eq!(series[1]["name"], "总需求");
+        for p in series[0]["data"].as_array().unwrap() {
+            assert!(((p[1].as_f64().unwrap() - base_bytes(&r) / GIB).abs()) < 1e-9);
+        }
+        // 图例每一项仍有同名系列
+        let names: Vec<&str> = series.iter().map(|s| s["name"].as_str().unwrap()).collect();
+        for item in o["legend"]["data"].as_array().unwrap() {
+            assert!(names.contains(&item.as_str().unwrap()));
+        }
+        // 33K 上下文 × 8 序列:KV 2.1 GiB,远在容量内
+        let (text, over) = status(&r, ctx);
+        assert!(!over, "{text}");
+        assert_eq!(text, "全区间在容量内");
+        // 斜率:每 token 每卡 KV = 64 KiB × batch(全算 64 层会是 4 倍)
+        let rate_gap = (kv_rate(&r, ctx) - 65_536.0 * batch as f64).abs();
+        assert!(rate_gap < 1e-6);
+    }
+
+    /// 混合模型的「基底已超容量」文案写明状态段。
+    #[test]
+    fn hybrid_weights_over_capacity_note() {
+        let r = analyze(
+            models::get("Qwen/Qwen3.8-27B").unwrap(),
+            &systems::get("A100_40GB_GPU").unwrap(),
+            &Analysis {
+                batch_size: 4,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert!(base_bytes(&r) > r.mem_size_bytes as f64);
+        let (text, over) = status(&r, 2304);
+        assert!(over);
+        assert_eq!(text, "权重+状态已超出每卡容量");
     }
 }

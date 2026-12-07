@@ -76,10 +76,10 @@ pub fn cost(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64, comm_s: f64) -> OpCo
     }
 }
 
-/// 逐张量(a/w/o)按驻留选带宽的访存时间
+/// 逐张量(a/w/o)按驻留选带宽的访存时间;状态流量(`Tensors::s`)恒走片外带宽。
 fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
     let res = match op {
-        Op::Gemm { res, .. } | Op::Attn { res, .. } => *res,
+        Op::Gemm { res, .. } | Op::Attn { res, .. } | Op::Gdn { res, .. } => *res,
         // 仅防御;cost() 的 MACs==0 守卫先返回
         Op::Sync { .. } => Residency::ALL_OFF,
     };
@@ -87,7 +87,10 @@ fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
     let on = bw_gib_to_bytes(sys.onchip_bw_gib);
     let off = bw_gib_to_bytes(sys.mem_bw_gib);
     let per = |bytes: u64, on_chip: bool| bytes as f64 / if on_chip { on } else { off };
-    per(t.a_bytes(bits), res.a_on) + per(t.w_bytes(bits), res.w_on) + per(t.o_bytes(bits), res.o_on)
+    per(t.a_bytes(bits), res.a_on)
+        + per(t.w_bytes(bits), res.w_on)
+        + per(t.o_bytes(bits), res.o_on)
+        + t.s as f64 / off
 }
 
 #[cfg(test)]
@@ -164,6 +167,39 @@ mod tests {
         let c = cost(&op, &h100(), Bits::Bf16, 1, 0.0);
         assert_eq!(c.memory_s, 0.0);
         assert_eq!(c.compute_s, 0.0);
+    }
+
+    /// GDN 核心 decode(Qwen3.8-27B 每层):状态读 + 写 6 MiB 走片外带宽,
+    /// 计算只有 2.4 M MAC —— 访存受限,状态流量不随精度缩放。
+    #[test]
+    fn gdn_decode_core_is_state_bandwidth_bound() {
+        let op = Op::Gdn {
+            name: "GDN core",
+            hv: 48,
+            dk: 128,
+            dv: 128,
+            m: 1,
+            chunk: 64,
+            conv_channels: 10_240,
+            conv_kernel: 4,
+            state_elem_bytes: 4,
+            res: Residency::DECODE,
+        };
+        let sys = h100();
+        let c = cost(&op, &sys, Bits::Bf16, 1, 0.0);
+        // memory = 6,291,456 B / 3400 GiB/s + (a + o)·2 B / 18000 GiB/s
+        let state_s = 6_291_456.0 / bw_gib_to_bytes(sys.mem_bw_gib);
+        let act = ((10_240 * 4 + 48 * 128) + 48 * 128) as f64 * 2.0;
+        let memory = state_s + act / bw_gib_to_bytes(sys.onchip_bw_gib);
+        assert!((c.memory_s - memory).abs() < memory * 1e-9);
+        assert!(c.compute_s * 100.0 < c.memory_s, "compute={}", c.compute_s);
+        assert_eq!(
+            derive_bound(c.compute_s, c.memory_s, c.comm_s),
+            Bound::Memory
+        );
+        // int4 模型:状态仍是 fp32,访存时间只少掉激活的那一半(约 0.2%)
+        let c4 = cost(&op, &sys, Bits::Int4, 1, 0.0);
+        assert!(c4.memory_s > c.memory_s * 0.99);
     }
 
     #[test]

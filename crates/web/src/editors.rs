@@ -221,6 +221,26 @@ pub fn ModelEditor() -> impl IntoView {
             .map(|m| (m.total_params(), m.kv_bytes_per_token(ctx_i.bits.get())))
             .unwrap_or((0, 0.0))
     });
+    // 混合注意力参数(层排布 / GDN 头数 / 状态精度)没有表单字段,沿用进入自定义时的起点模型
+    // (内置表里只有 Qwen3.8-27B 是混合模型);这里把「继承了什么」写出来,免得用户以为
+    // 层数一改 KV 就该按全部层算。
+    let ctx_h = ctx.clone();
+    let hybrid_note: Memo<Option<String>> = Memo::new(move |_| {
+        let m = ctx_h.custom_model.get()?;
+        let h = m.hybrid?;
+        let l = &h.linear;
+        Some(format!(
+            "混合注意力(沿用起点模型,不可编辑):每 {} 层 1 个全注意力层 → {} 全 / {} 线性 · 线性层 {} 键头 × {} / {} 值头 × {} · 状态 {} / 序列",
+            h.full_attention_interval,
+            m.full_attention_layers(),
+            m.linear_attention_layers(),
+            l.key_heads,
+            l.key_dim,
+            l.value_heads,
+            l.value_dim,
+            fmt::bytes(m.state_bytes_per_seq(ctx_h.bits.get()) as f64)
+        ))
+    });
 
     view! {
         <section class="panel panel--side editor">
@@ -237,6 +257,7 @@ pub fn ModelEditor() -> impl IntoView {
                 {move || format!("参数量: {}", fmt::count(derived.get().0 as f64))}
                 <br/>
                 {move || format!("KV / token: {}", fmt::bytes(derived.get().1))}
+                {move || hybrid_note.get().map(|n| view! { <br/> <span class="editor-note">{n}</span> })}
             </div>
         </section>
     }

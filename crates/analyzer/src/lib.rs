@@ -10,7 +10,7 @@ pub use analyze::{
     analyze, Analysis, AnalysisError, OpStat, Phase, Report, MAX_BATCH_SIZE, MAX_DECODER_LAYERS,
     MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, MAX_TP,
 };
-pub use model::ModelConfig;
+pub use model::{HybridAttn, LinearAttn, ModelConfig, GDN_CHUNK};
 pub use npu::NpuSpec;
 pub use ops::OpCategory;
 pub use roofline::Bound;
