@@ -14,6 +14,8 @@ args = p.parse_args()
 
 if args.suite == "website":
     os.chdir(ROOT)
+    catalog_dir = tempfile.TemporaryDirectory()
+    os.environ["GENZ_CATALOG_DIR"] = catalog_dir.name
     from streamlit.testing.v1 import AppTest
 
     app = AppTest.from_file(str(ROOT / "Website/Home.py"), default_timeout=60).run()
@@ -23,9 +25,34 @@ if args.suite == "website":
         assert not app.exception, app.exception
         if page.name.startswith("4"):
             assert any(t.value == "Coming Soon." for t in app.title)
+        elif page.name == "5_Deployment.py":
+            assert len(app.get("plotly_chart")) == 3
+            baseline = app.dataframe[0].value
+            app.radio[0].set_value("PD 分离").run()
+            app.selectbox(key="decode_system").select("A100_80GB_GPU").run()
+            split = app.dataframe[0].value
+            assert split["TTFT (ms)"].equals(baseline["TTFT (ms)"])
+            assert (split["KV 传输 (ms)"] > 0).all()
+            assert (split["TPOT (ms/token)"] > baseline["TPOT (ms/token)"]).all()
+            app.text_input[0].set_value("1，65536").run()
+            mixed = app.dataframe[0].value
+            assert mixed["并发数"].tolist() == [1, 65536]
+            assert mixed["失败原因"].notna().tolist() == [False, True]
+            app.text_input[0].set_value("0").run()
+            assert app.error and not app.get("plotly_chart")
+            app.text_input[0].set_value("1,4").run()
+            example = ROOT / "data/import-example.json"
+            app.file_uploader[0].set_value((example.name, example.read_bytes(), "application/json")).run()
+            app.button[0].click().run()
+            assert app.selectbox(key="deployment_model").value == "lab/Demo-Decoder"
+            assert app.selectbox(key="prefill_system").value == "Lab-Accelerator"
+            app.selectbox(key="decode_system").select("Lab-Accelerator").run()
+            assert len(app.get("plotly_chart")) == 3 and not app.error
+            assert not app.exception, app.exception
         else:
             assert app.get("plotly_chart"), f"No comparison chart in {page}"
         print(page.name, "OK", flush=True)
+    catalog_dir.cleanup()
 else:
     import nbformat
     from nbclient import NotebookClient

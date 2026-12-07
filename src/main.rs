@@ -12,7 +12,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "genz [request.json | --json JSON | --stream]\nReads one JSON request from stdin by default. See README.md for commands and fields."
+            "genz [request.json | --json JSON | --stream | --import bundle.json]\nReads one JSON request from stdin by default. See README.md for commands and fields."
         );
         return Ok(());
     }
@@ -36,6 +36,12 @@ fn run() -> Result<()> {
             s
         }
         [flag, s] if flag == "--json" => s.clone(),
+        [flag, path] if flag == "--import" => {
+            let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let bundle: Value =
+                serde_json::from_reader(file).map_err(|e| format!("{path}: {e}"))?;
+            json!({"command":"import_catalog", "bundle":bundle}).to_string()
+        }
         [file] => std::fs::read_to_string(file).map_err(|e| e.to_string())?,
         _ => return Err("use genz --help for usage".into()),
     };

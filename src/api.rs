@@ -43,8 +43,10 @@ pub fn execute(q: &Value) -> Result<Value> {
     }
     let cmd = q["command"].as_str().unwrap_or("model");
     match cmd {
-        "catalog" => return Ok(config::CATALOG.clone()),
-        "systems" => return Ok(config::SYSTEMS.clone()),
+        "catalog" => return crate::registry::catalog(),
+        "systems" => return crate::registry::systems(),
+        "import_catalog" => return crate::registry::import(&q["bundle"]),
+        "deployment_sweep" => return crate::deployment::sweep(q),
         "config" => return config::model_config(&q["model"]),
         "npu" => return Ok(json!(Npu::resolve(&q["system_name"])?)),
         "offload" => {

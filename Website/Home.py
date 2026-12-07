@@ -31,6 +31,8 @@ st.sidebar.info("If this app helps you, consider giving it a star! [⭐️](http
 
 st.write("# Welcome to GenZ-LLM Analyzer! 👋")
 
+st.page_link("pages/5_Deployment.py", label="推理部署分析 · 并发与 TTFT / TPOT / 吞吐量")
+
 st.image(genz_overview, caption='GenZ Framework Overview', use_container_width=True)
 
 st.write(

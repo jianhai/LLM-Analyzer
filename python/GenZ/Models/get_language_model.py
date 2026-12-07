@@ -7,7 +7,7 @@ import io
 from pathlib import Path
 from uuid import uuid4
 from .._bridge import call
-from .default_models import MODEL_DICT, ModelConfig
+from .default_models import MODEL_DICT, ModelConfig, _restore
 from .utils import *
 from .ffn import ffn_prefill, deepseek_ffn_prefill
 
@@ -49,6 +49,17 @@ def get_configs(name):
         name = name.lower()
         result = MODEL_DICT.get_model(name)
         if result is not None:
+            return result
+        # A running notebook can outlive a catalog import by the Web service.
+        try:
+            config = call("config", model=name)
+        except ValueError as exc:
+            if not str(exc).startswith("Unknown model "):
+                raise
+        else:
+            result = object.__new__(ModelConfig)
+            vars(result).update(_restore(config))
+            MODEL_DICT.add_model(result)
             return result
         matches = get_close_matches(name, MODEL_DICT.list_models(), cutoff=0.4)
         if matches:

@@ -10,10 +10,16 @@ pub static SYSTEMS: LazyLock<Value> =
 
 pub fn model_config(input: &Value) -> Result<Value> {
     if let Some(name) = input.as_str() {
-        let key = CATALOG["aliases"][name.to_lowercase()]
-            .as_str()
-            .ok_or_else(|| format!("Unknown model {name}"))?;
-        return Ok(CATALOG["configs"][key].clone());
+        let folded = name.to_lowercase();
+        if let Some(key) = CATALOG["aliases"][&folded].as_str() {
+            return Ok(CATALOG["configs"][key].clone());
+        }
+        return crate::registry::extensions()?
+            .models
+            .into_iter()
+            .find(|(key, _)| key.to_lowercase() == folded)
+            .map(|(_, config)| config)
+            .ok_or_else(|| format!("Unknown model {name}"));
     }
     let mut cfg = json!({"model":"dummy","vocab_size":32000,"max_model_len":128000,"hidden_size":4096,
         "intermediate_size":11008,"num_ffi":1,"num_decoder_layers":32,"num_encoder_layers":0,"num_attention_heads":32,
@@ -91,7 +97,7 @@ pub fn model_config(input: &Value) -> Result<Value> {
     Ok(cfg)
 }
 
-fn integer(v: &Value, key: &str) -> Result<u64> {
+pub(crate) fn integer(v: &Value, key: &str) -> Result<u64> {
     v[key]
         .as_u64()
         .or_else(|| {
@@ -218,10 +224,17 @@ impl Default for Npu {
 
 impl Npu {
     pub fn resolve(input: &Value) -> Result<Self> {
+        let imported;
         let config = if let Some(name) = input.as_str() {
-            SYSTEMS
-                .get(name)
-                .ok_or_else(|| format!("Unknown system {name}"))?
+            if let Some(spec) = SYSTEMS.get(name) {
+                spec
+            } else {
+                imported = crate::registry::extensions()?
+                    .systems
+                    .remove(name)
+                    .ok_or_else(|| format!("Unknown system {name}"))?;
+                &imported
+            }
         } else {
             input
         };

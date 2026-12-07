@@ -51,14 +51,19 @@ fn result_with_system(
     out
 }
 pub fn model(r: &Request) -> Result<Value> {
-    let layers = generate(r, "full")?;
-    let mut s = r.system()?;
-    crate::backend::configure(&mut s)?;
+    r.validate()?;
     let batch = if r.stage == "chunked" {
         1
     } else {
         micro_batch(r)
     };
+    model_at_batch(r, batch)
+}
+
+pub(crate) fn model_at_batch(r: &Request, batch: u64) -> Result<Value> {
+    let layers = generate(r, "full")?;
+    let mut s = r.system()?;
+    crate::backend::configure(&mut s)?;
     let beam = if r.stage == "decode" { r.beam_size } else { 1 };
     let mut opt = options(batch, beam, r.model_profiling);
     // Weight and KV bytes do not depend on execution time, so a timing run can

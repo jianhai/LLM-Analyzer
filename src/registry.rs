@@ -1,0 +1,290 @@
+//! User-supplied analytical presets. Built-ins remain available without a registry.
+use crate::{
+    Result,
+    config::{CATALOG, Model, Npu, SYSTEMS, integer, model_config},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::{
+    env,
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Registry {
+    pub models: Map<String, Value>,
+    pub systems: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle {
+    #[serde(default)]
+    models: Vec<Value>,
+    #[serde(default)]
+    systems: Vec<Value>,
+}
+
+fn directory() -> PathBuf {
+    for key in ["GENZ_CATALOG_DIR", "XDG_DATA_HOME", "LOCALAPPDATA", "HOME"] {
+        if let Some(path) = env::var_os(key).filter(|p| !p.is_empty()) {
+            let path = PathBuf::from(path);
+            return match key {
+                "GENZ_CATALOG_DIR" => path,
+                "HOME" => path.join(".local/share/rust-genz"),
+                _ => path.join("rust-genz"),
+            };
+        }
+    }
+    PathBuf::from(".genz")
+}
+
+fn load(dir: &Path) -> Result<Registry> {
+    let path = dir.join("catalog.json");
+    match File::open(&path) {
+        Ok(f) => serde_json::from_reader(f).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Registry::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn extensions() -> Result<Registry> {
+    load(&directory())
+}
+
+pub fn catalog() -> Result<Value> {
+    let mut result = CATALOG.clone();
+    for (name, model) in extensions()?.models {
+        result["aliases"][name.to_lowercase()] = json!(name);
+        result["names"][&name] = json!(name);
+        result["configs"][name] = model;
+    }
+    Ok(result)
+}
+
+pub fn systems() -> Result<Value> {
+    let mut result = SYSTEMS.clone();
+    result
+        .as_object_mut()
+        .unwrap()
+        .extend(extensions()?.systems);
+    Ok(result)
+}
+
+fn entry_name<'a>(entry: &'a Value, field: &str) -> Result<&'a str> {
+    entry[field]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+        .ok_or_else(|| format!("{field} 须为非空名称，且无首尾空白或控制字符"))
+}
+
+fn model_entry(raw: &Value) -> Result<Value> {
+    let fields = raw.as_object().ok_or("模型须为 JSON 对象")?;
+    let required = [
+        "vocab_size",
+        "max_model_len",
+        "hidden_size",
+        "intermediate_size",
+        "num_decoder_layers",
+        "num_attention_heads",
+    ];
+    for key in required {
+        if fields.get(key).is_none_or(Value::is_null) {
+            return Err(format!("缺少 {key}"));
+        }
+    }
+    let defaults = model_config(&json!({}))?;
+    let mut input = raw.clone();
+    let values = input.as_object_mut().unwrap();
+    // Recompute derived fields and keep only the configuration used for performance.
+    for key in [
+        "layer_type",
+        "unique_layers",
+        "is_mamba",
+        "is_moe",
+        "model_quality",
+    ] {
+        values.remove(key);
+    }
+    for (key, v) in values {
+        if defaults.get(key).is_none() {
+            return Err(format!("未知模型参数 {key}"));
+        }
+        match key.as_str() {
+            "model" => continue,
+            "ffn_implementation" if matches!(v.as_str(), Some("default" | "deepseek")) => continue,
+            "hidden_act" if v.is_string() => continue,
+            "mamba_conv_bias" | "mamba_proj_bias" if v.is_boolean() => continue,
+            "mamba_dt_rank" if v == "auto" => continue,
+            "ffn_implementation" | "hidden_act" | "mamba_conv_bias" | "mamba_proj_bias" => {
+                return Err(format!("无效的 {key}"));
+            }
+            _ => {}
+        }
+        if v.is_null()
+            && (defaults[key].is_null()
+                || matches!(
+                    key.as_str(),
+                    "head_dim"
+                        | "num_key_value_heads"
+                        | "moe_intermediate_size"
+                        | "shared_expert_intermediate_size"
+                        | "mamba_expand"
+                        | "mamba_dt_rank"
+                ))
+        {
+            continue;
+        }
+        let n = integer(raw, key)?;
+        let zero_allowed = matches!(
+            key.as_str(),
+            "num_ffi"
+                | "num_encoder_layers"
+                | "n_shared_experts"
+                | "expert_layer_offset"
+                | "attn_layer_offset"
+                | "first_k_dense_replace"
+        ) || (raw["num_ffi"].as_f64() == Some(0.)
+            && matches!(
+                key.as_str(),
+                "intermediate_size" | "moe_intermediate_size" | "shared_expert_intermediate_size"
+            ));
+        if n > u32::MAX as u64 || (n == 0 && !zero_allowed) {
+            return Err(format!("{key} 须为有效的整型维度"));
+        }
+        *v = json!(n);
+    }
+    // model_config materializes one layer descriptor per period in a mixed model.
+    if input["num_decoder_layers"].as_u64().unwrap() > 65536 {
+        return Err("num_decoder_layers 超过导入上限 65536".into());
+    }
+    let cfg = model_config(&input)?;
+    let model: Model = serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
+    if model.head_dim == 0
+        || (input["head_dim"].is_null()
+            && !model.hidden_size.is_multiple_of(model.num_attention_heads))
+    {
+        return Err("hidden_size 无法均分给注意力头，请指定 head_dim".into());
+    }
+    if !model
+        .num_attention_heads
+        .is_multiple_of(model.num_key_value_heads)
+    {
+        return Err("num_attention_heads 须能被 num_key_value_heads 整除".into());
+    }
+    if model.expert_top_k > model.num_experts {
+        return Err("expert_top_k 超过 num_experts".into());
+    }
+    if model.mamba_d_state.is_some() != model.mamba_d_conv.is_some() {
+        return Err("Mamba 模型须同时指定 mamba_d_state 和 mamba_d_conv".into());
+    }
+    Ok(cfg)
+}
+
+fn system_entry(raw: &Value) -> Result<Value> {
+    let mut fields = raw.as_object().ok_or("设备须为 JSON 对象")?.clone();
+    fields.remove("name");
+    for key in fields.keys() {
+        if ![
+            "Flops",
+            "Memory_size",
+            "Memory_BW",
+            "ICN",
+            "ICN_LL",
+            "real_values",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(format!("未知设备参数 {key}"));
+        }
+    }
+    if fields.get("real_values").is_some_and(|v| v != true) {
+        return Err("real_values 须为 true".into());
+    }
+    for key in ["Flops", "Memory_size", "Memory_BW", "ICN", "ICN_LL"] {
+        let value = if key == "ICN_LL" && !fields.contains_key(key) {
+            Some(1.)
+        } else {
+            fields.get(key).and_then(Value::as_f64)
+        };
+        let n = value
+            .filter(|n| n.is_finite() && (*n > 0. || key == "ICN_LL" && *n == 0.))
+            .ok_or_else(|| format!("{key} 缺失或数值无效"))?;
+        fields.insert(key.into(), json!(n));
+    }
+    fields.insert("real_values".into(), json!(true));
+    let spec = Value::Object(fields);
+    Npu::resolve(&spec)?;
+    Ok(spec)
+}
+
+pub fn import(bundle: &Value) -> Result<Value> {
+    let batch: Bundle = serde_json::from_value(bundle.clone()).map_err(|e| e.to_string())?;
+    if batch.models.is_empty() && batch.systems.is_empty() {
+        return Err("请至少提供一个模型或设备".into());
+    }
+    let dir = directory();
+    let io_error = |e: std::io::Error| format!("扩展目录 {}: {e}", dir.display());
+    fs::create_dir_all(&dir).map_err(io_error)?;
+    // Lock a separate, stable inode while atomically replacing the data file.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("catalog.lock"))
+        .map_err(io_error)?;
+    lock.lock().map_err(io_error)?;
+    let mut store = load(&dir)?;
+    let (mut models, mut systems, mut skipped) = (Vec::new(), Vec::new(), 0_usize);
+    for (kind, entries, dest, added) in [
+        ("models", batch.models, &mut store.models, &mut models),
+        ("systems", batch.systems, &mut store.systems, &mut systems),
+    ] {
+        let is_model = kind == "models";
+        for (i, raw) in entries.iter().enumerate() {
+            let name = entry_name(raw, if is_model { "model" } else { "name" })
+                .map_err(|e| format!("{kind}[{i}]: {e}"))?;
+            let folded = name.to_lowercase();
+            let reserved = if is_model {
+                CATALOG["aliases"].get(&folded).is_some()
+            } else {
+                SYSTEMS
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .any(|k| k.to_lowercase() == folded)
+            };
+            if reserved {
+                return Err(format!("名称 {name} 已被内置目录使用"));
+            }
+            let config = if is_model {
+                model_entry(raw)
+            } else {
+                system_entry(raw)
+            }
+            .map_err(|e| format!("{kind}[{i}] {name}: {e}"))?;
+            if let Some((old_name, old)) = dest.iter().find(|(k, _)| k.to_lowercase() == folded) {
+                if old_name != name || old != &config {
+                    return Err(format!("{name} 与已有名称或参数冲突"));
+                }
+                skipped += 1;
+            } else {
+                dest.insert(name.to_string(), config);
+                added.push(name.to_string());
+            }
+        }
+    }
+    if !models.is_empty() || !systems.is_empty() {
+        let mut tmp = NamedTempFile::new_in(&dir).map_err(io_error)?;
+        serde_json::to_writer_pretty(&mut tmp, &store).map_err(|e| e.to_string())?;
+        tmp.flush().map_err(io_error)?;
+        tmp.as_file().sync_all().map_err(io_error)?;
+        tmp.persist(dir.join("catalog.json"))
+            .map_err(|e| io_error(e.error))?;
+    }
+    Ok(json!({"models": models, "systems": systems, "skipped": skipped}))
+}
