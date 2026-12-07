@@ -23,7 +23,7 @@ pub struct Preset {
     pub bits: Bits,
 }
 
-/// 预设清单。顺序即按钮顺序:从「单卡基线」到「多卡 / 混合注意力 / MoE / 量化 / 长上下文 / 高并发」;
+/// 预设清单。顺序即按钮顺序:从「单卡基线」到「多卡 / 混合注意力 / MoE / MLA / 量化 / 长上下文 / 高并发」;
 /// 相邻两个一行,新增预设成对加以保持网格整齐。
 pub const PRESETS: &[Preset] = &[
     Preset {
@@ -113,6 +113,28 @@ pub const PRESETS: &[Preset] = &[
         out_len: 1024,
         tp: 1,
         bits: Bits::Bf16,
+    },
+    Preset {
+        label: "GLM-5.3 8卡",
+        hint: "GLM-5.3(MLA + DSA 稀疏注意力 · MoE 256×8 + 1 共享)· 8×GH200(H200 级)· fp8 · 8K 输入 + 1K 输出",
+        model: "zai-org/GLM-5.3",
+        system: "GH200_GPU",
+        batch: 1,
+        in_len: 8192,
+        out_len: 1024,
+        tp: 8,
+        bits: Bits::Fp8,
+    },
+    Preset {
+        label: "GLM-5.3 32K",
+        hint: "GLM-5.3 · 8×GH200 · fp8 · 32K 输入 + 1K 输出(DSA 只读预算内 2048 token,KV 每 token 仅 93 KiB)",
+        model: "zai-org/GLM-5.3",
+        system: "GH200_GPU",
+        batch: 1,
+        in_len: 32768,
+        out_len: 1024,
+        tp: 8,
+        bits: Bits::Fp8,
     },
     Preset {
         label: "405B 8卡",

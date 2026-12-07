@@ -75,9 +75,15 @@ Two crates, no framework between them and the math:
   actually hits) plus a shared expert, a 2048-token sparse-attention budget with
   its indexer, hyper-connection mixers as their own operator category, and the
   20B n-gram table counted as host memory rather than accelerator memory.
-- **One-click presets** — twelve realistic deployment shapes (70B on 8×H100, 405B on
-  8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, int4 quantization,
-  32K long context, batch 64, …) in a single click.
+- **MLA + DSA** — GLM-5.3 (743.4 B parameters, 40.3 B read per token) is modeled
+  with multi-head latent attention in its weight-absorbed form: the KV cache is a
+  single 576-element latent per layer per token and is **replicated** on every TP
+  rank; the DeepSeek Sparse Attention indexer (top-2048) runs on 21 of the 78
+  layers and the other 57 reuse its selection; 3 dense FFN layers precede 75 MoE
+  layers.
+- **One-click presets** — fourteen realistic deployment shapes (70B on 8×H100, 405B on
+  8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, GLM-5.3 on 8×GH200,
+  int4 quantization, 32K long context, batch 64, …) in a single click.
 - **Copy a summary** — one button turns the current configuration and its metrics into
   plain text you can paste into an issue or a chat window.
 - **Instant everything** — no requests, no loading states; the model rebuilds in
@@ -336,7 +342,7 @@ would silently zero out the whole memory model.
 
 ## Presets
 
-Twelve one-click configurations, each a shape you would actually deploy:
+Fourteen one-click configurations, each a shape you would actually deploy:
 
 | Preset | Configuration |
 |---|---|
@@ -348,6 +354,8 @@ Twelve one-click configurations, each a shape you would actually deploy:
 | Qwen3.8 32K | Qwen3.8-27B · 1×H100 · bf16 · 32K input + 1K output |
 | Qwen4 35B | Qwen4-35B-A3B (MoE 256×8 + 1 shared · sparse attention · GDN) · 1×H100 · bf16 · 2K context |
 | Qwen4 35B 32K | Qwen4-35B-A3B · 1×H100 · bf16 · 32K input + 1K output |
+| GLM-5.3 8卡 | GLM-5.3 (MLA + DSA sparse attention · MoE 256×8 + 1 shared) · 8×GH200 (TP 8) · **fp8** · 8K input + 1K output |
+| GLM-5.3 32K | GLM-5.3 · 8×GH200 (TP 8) · fp8 · 32K input + 1K output |
 | 405B 8卡 | Llama-3.1-405B · 8×B100 (TP 8) · bf16 · 2K context |
 | int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K context |
 | 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K input + 1K output |

@@ -221,8 +221,8 @@ pub fn ModelEditor() -> impl IntoView {
             .map(|m| (m.total_params(), m.kv_bytes_per_token(ctx_i.bits.get())))
             .unwrap_or((0, 0.0))
     });
-    // 混合注意力 / MoE / 稀疏注意力 / 门控残差 / PLE 这些参数没有表单字段,沿用进入自定义时的
-    // 起点模型(内置表里只有 Qwen3.8-27B 与 Qwen4-35B-A3B 带这些结构);这里把「继承了什么」
+    // MLA / 混合注意力 / MoE / 稀疏注意力 / 门控残差 / PLE 这些参数没有表单字段,沿用进入自定义时的
+    // 起点模型(内置表里只有 Qwen3.8-27B、Qwen4-35B-A3B 与 GLM-5.3 带这些结构);这里把「继承了什么」
     // 写出来,免得用户以为层数一改 KV 就该按全部层算、或者 FFN 该按 intermediate_size 算。
     let ctx_h = ctx.clone();
     let inherited_note: Memo<Option<String>> =
@@ -270,14 +270,40 @@ pub fn inherited_features(m: &ModelConfig, bits: Bits) -> Option<String> {
             fmt::bytes(m.state_bytes_per_seq(bits) as f64)
         ));
     }
-    if let Some(moe) = &m.moe {
+    if let Some(ma) = &m.mla {
         parts.push(format!(
-            "MoE:{} 专家 × top-{} + 共享专家(intermediate_size 不生效)",
-            moe.experts, moe.top_k
+            "MLA:{} 头,Q 秩 {} / KV 秩 {} + {} RoPE(head_dim 与 num_key_value_heads 不生效)",
+            m.num_attention_heads, ma.q_rank, ma.kv_rank, ma.qk_rope_dim
         ));
     }
+    if let Some(moe) = &m.moe {
+        let dense = m.dense_ffn_layers();
+        parts.push(if dense > 0 {
+            format!(
+                "MoE:{} 专家 × top-{} + 共享专家,前 {dense} 层是稠密 FFN",
+                moe.experts, moe.top_k
+            )
+        } else {
+            format!(
+                "MoE:{} 专家 × top-{} + 共享专家(intermediate_size 不生效)",
+                moe.experts, moe.top_k
+            )
+        });
+    }
     if let Some(sp) = &m.sparse_attn {
-        parts.push(format!("稀疏注意力:预算 {} token", sp.budget_tokens));
+        let shared = sp
+            .indexer
+            .as_ref()
+            .is_some_and(|i| i.share_every > 1 || i.skip_offset > 0);
+        parts.push(if shared {
+            format!(
+                "稀疏注意力:预算 {} token,{} 层自带 indexer",
+                sp.budget_tokens,
+                m.indexer_layers()
+            )
+        } else {
+            format!("稀疏注意力:预算 {} token", sp.budget_tokens)
+        });
     }
     if let Some(r) = &m.residual {
         parts.push(format!("门控残差:{} 分支 × 秩 {}", r.branches, r.rank));
@@ -371,6 +397,34 @@ mod tests {
         assert!(!f64_in_range(0.04, 0.05, 1.0));
         assert!(!f64_in_range(f64::NAN, 0.05, 1.0));
         assert!(!f64_in_range(f64::INFINITY, 0.05, 1e5));
+    }
+
+    /// 继承提示把起点模型里没有表单字段的结构都列出来(MLA、稠密首层、跨层共享的 indexer)。
+    #[test]
+    fn inherited_features_lists_mla_dense_layers_and_shared_indexer() {
+        let bits = Bits::Bf16;
+        let glm = models::get("zai-org/GLM-5.3").unwrap();
+        let note = inherited_features(glm, bits).unwrap();
+        assert!(
+            note.contains("MLA:64 头") && note.contains("前 3 层是稠密 FFN"),
+            "{note}"
+        );
+        assert!(note.contains("21 层自带 indexer"), "{note}");
+        // Qwen4:每个全注意力层都自带 indexer,只报预算;全部层都是 MoE
+        let q4 = models::get("Qwen/Qwen4-35B-A3B").unwrap();
+        let note = inherited_features(q4, bits).unwrap();
+        assert!(
+            note.contains("intermediate_size 不生效") && !note.contains("MLA"),
+            "{note}"
+        );
+        assert!(
+            note.contains("预算 2048 token") && !note.contains("indexer"),
+            "{note}"
+        );
+        // Llama 没有任何继承项
+        assert!(
+            inherited_features(models::get("meta-llama/Llama-3.1-8B").unwrap(), bits).is_none()
+        );
     }
 
     #[test]

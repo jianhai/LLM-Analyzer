@@ -182,8 +182,10 @@ pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView 
 
 /// 模型概要:参数量 / KV 每 token / 每卡权重 —— 这几个数在别处看不到,
 /// 但它们决定了权重能否装进显存、KV 每 token 占多少。
-/// 混合注意力模型另给「层排布」「状态 / 序列」;MoE 模型再给「专家」与「激活权重 / token」
-/// (常驻的是全部专家,每个 token 只读命中的几个);稀疏注意力给预算;n-gram 表给主机内存。
+/// MLA 模型给「注意力」;混合注意力模型另给「层排布」「状态 / 序列」;MoE 模型再给「专家」与
+/// 「激活权重 / token」(常驻的是全部专家,每个 token 只读命中的几个);稀疏注意力给预算
+/// (跨层共享时再给一行「indexer 层」);n-gram 表给主机内存。
+/// 值一律写短(侧栏只有 264 px,长值会折行 —— 实测),细节放进 title。
 #[component]
 fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
@@ -194,6 +196,7 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                 let m = ctx.model();
                 let bits = ctx.bits.get();
                 let weight = report.get().ok().map(|r| fmt::bytes(r.weight_bytes as f64));
+                let mla = m.mla.map(|ma| (m.num_attention_heads, ma.q_rank, ma.kv_rank, ma.qk_rope_dim));
                 let hybrid = m.hybrid.map(|h| {
                     (
                         m.full_attention_layers(),
@@ -207,12 +210,20 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         mo.experts,
                         mo.top_k,
                         mo.shared_expert_dim,
+                        m.dense_ffn_layers(),
                         report
                             .get()
                             .ok()
                             .map(|r| fmt::bytes(r.active_weight_bytes as f64)),
                     )
                 });
+                // 跨层共享 top-k 时另给一行「indexer 层」(每个全注意力层都自带时不显示)
+                let shared_indexer = m
+                    .sparse_attn
+                    .as_ref()
+                    .and_then(|s| s.indexer.as_ref())
+                    .is_some_and(|i| i.share_every > 1 || i.skip_offset > 0)
+                    .then_some((m.indexer_layers(), m.num_decoder_layers));
                 let sparse = m.sparse_attn.map(|sp| sp.budget_tokens);
                 let host = (m.host_weight_elems > 0)
                     .then(|| fmt::bytes(m.host_weight_bytes(bits) as f64));
@@ -222,6 +233,14 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         <dd>{fmt::count(m.total_params() as f64)}</dd>
                         <dt>"KV / token"</dt>
                         <dd>{fmt::bytes(m.kv_bytes_per_token(bits))}</dd>
+                        {mla.map(|(heads, q_rank, kv_rank, rope)| view! {
+                            <>
+                                <dt title=format!(
+                                    "多头潜在注意力:{heads} 个头,Q 秩 {q_rank} / KV 秩 {kv_rank} + {rope} RoPE。KV cache 每层每 token 只存 {kv_rank} + {rope} 个元素(全头共享一份);TP 下每卡整份复制,不随并行度缩小"
+                                )>"注意力"</dt>
+                                <dd>{format!("MLA 秩 {q_rank}/{kv_rank}")}</dd>
+                            </>
+                        })}
                         {hybrid.map(|(full, linear, interval, state)| view! {
                             <>
                                 <dt title=format!("每 {interval} 层一个全注意力层,其余为 Gated DeltaNet")>"层排布"</dt>
@@ -230,10 +249,15 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                                 <dd>{state}</dd>
                             </>
                         })}
-                        {moe.map(|(experts, top_k, shared, active)| view! {
+                        {moe.map(|(experts, top_k, shared, dense, active)| view! {
                             <>
                                 <dt title=format!(
-                                    "路由专家每个 token 只过 top-{top_k} 个,但全部 {experts} 个都常驻显存;+ 1 = 共享专家(中间维 {shared}),每个 token 都过"
+                                    "路由专家每个 token 只过 top-{top_k} 个,但全部 {experts} 个都常驻显存;+ 1 = 共享专家(中间维 {shared}),每个 token 都过{}",
+                                    if dense > 0 {
+                                        format!(";前 {dense} 层是稠密 FFN")
+                                    } else {
+                                        String::new()
+                                    }
                                 )>"专家"</dt>
                                 <dd>{format!("{experts} × top-{top_k} + 1")}</dd>
                                 {active.map(|a| view! {
@@ -248,6 +272,14 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                             <>
                                 <dt title="每个查询只看 indexer 选出的预算内 token;KV 缓存仍存整个上下文">"稀疏注意力"</dt>
                                 <dd>{format!("预算 {budget} token")}</dd>
+                            </>
+                        })}
+                        {shared_indexer.map(|(own, layers)| view! {
+                            <>
+                                <dt title=format!(
+                                    "indexer 只在这 {own} 层里给全部 token 打分并选出 top-k,其余层复用最近一次的选择;它的键缓存也只存在于这些层"
+                                )>"indexer 层"</dt>
+                                <dd>{format!("{own} / {layers}")}</dd>
                             </>
                         })}
                         {weight.map(|w| view! {
