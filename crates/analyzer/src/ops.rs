@@ -72,7 +72,7 @@ pub enum OpCategory {
     FFN,
     /// 集合通信
     Comm,
-    /// 门控残差(hyper-connections):残差流的低秩混合,既不是注意力也不是 FFN
+    /// 残差流混合(hyper-connections):门控残差的低秩混合器、mHC 的块前投影 —— 既不是注意力也不是 FFN
     Residual,
 }
 
@@ -105,14 +105,20 @@ pub enum Op {
     /// GQA:`h` / `hkv` 是查询头 / KV 头数,`d` 是头维,w = 被读的 K 或 V。
     /// MLA(权重吸收形态):`Logit` 的 d = KV 秩 + RoPE 维、`Attend` 的 d = KV 秩,`hkv = 1` ——
     /// w 是每个被选 token 的低秩潜在向量(全头共享一份),`Attend` 以 `w_on` 表示复用 `Logit` 的读入。
+    /// `kv_dim` 是**每个键读入的 KV cache 元素数**,参与内积的维数 `d` 与它通常相同;
+    /// 键池 indexer(GLM-5.3-Flash)的键是压缩键:打分前要读入这一池逐 token 的 键 + 池化门,
+    /// 所以 `kv_dim = 2 × 池大小 × dim`,而 `d = dim`。
     Attn {
         name: &'static str,
         kind: AttnKind,
         h: u64,
         m: u64,
         n: u64,
+        /// 每次内积的维数(GEMM 的 k)
         d: u64,
         hkv: u64,
+        /// 每个键读入的 KV cache 元素数(通常 = d)
+        kv_dim: u64,
         res: Residency,
     },
     /// 集合通信。elems 不含 batch 维。
@@ -140,10 +146,12 @@ pub enum Op {
         n: u64,
         res: Residency,
     },
-    /// 线性注意力(Gated DeltaNet)核心:因果卷积 + 门控 delta 规则的状态读写。
+    /// 线性注意力(Gated DeltaNet / Kimi Delta Attention)核心:因果卷积 + 门控 delta 规则的状态读写。
     ///
     /// 状态矩阵 S(每序列、每 value 头 Dk × Dv)**恒在片外**:每步 / 每块从 HBM 读一遍、
     /// 写一遍,按 `state_elem_bytes` 换算(官方配置 fp32 = 4),**不随模型精度缩放**。
+    /// KDA 与 GDN 的状态大小、读写流量和分块矩阵乘相同(逐通道门控只多出逐元素运算),
+    /// 它的低秩门升维投影是单独的 `GDN gate` GEMM,不在这里。
     /// 没有 GenZ parity(上游没有这个算子);公式与依据见 `model.rs` 与 README。
     Gdn {
         name: &'static str,
@@ -255,8 +263,8 @@ impl Op {
 
     /// 张量元素数(含 batch):
     /// Gemm:   a=(B,n,k) w=(m,k)        o=(B,n,m)
-    /// Logit:  a=(B,h,m,d) w=(B,hkv,n,d) o=(B,h,m,n)
-    /// Attend: a=(B,h,m,n) w=(B,hkv,n,d) o=(B,h,m,d)
+    /// Logit:  a=(B,h,m,d) w=(B,hkv,n,kv_dim) o=(B,h,m,n)
+    /// Attend: a=(B,h,m,n) w=(B,hkv,n,kv_dim) o=(B,h,m,d)
     /// Gdn:    a=(B,m,通道+Hv·Dv)+卷积窗口 w=0 o=(B,m,Hv·Dv) s=状态读+写(字节)
     /// Sync:   0,0,0
     pub fn tensors(&self, batch: u64) -> Tensors {
@@ -274,18 +282,21 @@ impl Op {
                 n,
                 d,
                 hkv,
+                kv_dim,
                 ..
             } => {
+                // 每个键读入 kv_dim 个缓存元素(通常就是内积维数 d)
+                let w = batch
+                    .saturating_mul(*hkv)
+                    .saturating_mul(*n)
+                    .saturating_mul(*kv_dim);
                 if matches!(kind, AttnKind::Logit) {
                     Tensors {
                         a: batch
                             .saturating_mul(*h)
                             .saturating_mul(*m)
                             .saturating_mul(*d),
-                        w: batch
-                            .saturating_mul(*hkv)
-                            .saturating_mul(*n)
-                            .saturating_mul(*d),
+                        w,
                         o: batch
                             .saturating_mul(*h)
                             .saturating_mul(*m)
@@ -298,10 +309,7 @@ impl Op {
                             .saturating_mul(*h)
                             .saturating_mul(*m)
                             .saturating_mul(*n),
-                        w: batch
-                            .saturating_mul(*hkv)
-                            .saturating_mul(*n)
-                            .saturating_mul(*d),
+                        w,
                         o: batch
                             .saturating_mul(*h)
                             .saturating_mul(*m)
@@ -401,8 +409,8 @@ impl Op {
         }
     }
 
-    /// 本次调用从**片外**读到的 KV 元素数(含 batch,KV 统计用):Attn 的 w 张量
-    /// (Logit 贡献 K,Attend 贡献 V);其余 0。
+    /// 本次调用从**片外**读到的 KV 元素数(含 batch,KV 统计):Attn 的 w 张量
+    /// (Logit 贡献 K,Attend 贡献 V;每个键 `kv_dim` 个元素);其余 0。
     ///
     /// 驻留片上的 w(`w_on`)不计:MLA 的 `Attend` 复用 `Logit` 已读入的潜在向量
     /// (见 [`Residency::PREFILL_ATTEND_KV_ONCHIP`]),缓存里只有一份,再计一次会把 KV 统计翻倍。
@@ -412,13 +420,13 @@ impl Op {
             Op::Attn {
                 hkv,
                 n,
-                d,
+                kv_dim,
                 res: Residency { w_on: false, .. },
                 ..
             } => batch
                 .saturating_mul(*hkv)
                 .saturating_mul(*n)
-                .saturating_mul(*d),
+                .saturating_mul(*kv_dim),
             _ => 0,
         }
     }
@@ -549,6 +557,7 @@ mod tests {
             n: 8,
             d: 64,
             hkv: 8,
+            kv_dim: 64,
             res: Residency::PREFILL_LOGIT,
         };
         assert_eq!(op.macs(2), 262_144); // 2*32*8*8*64
@@ -565,6 +574,7 @@ mod tests {
             n: 8,
             d: 64,
             hkv: 8,
+            kv_dim: 64,
             res: Residency::PREFILL_ATTEND,
         };
         assert_eq!(at.tensors(2).a_bytes(Bits::Bf16), 8_192);
@@ -587,6 +597,7 @@ mod tests {
             n: 2048,
             d: 576,
             hkv: 1,
+            kv_dim: 576,
             res: Residency::DECODE,
         };
         let attend = Op::Attn {
@@ -597,6 +608,7 @@ mod tests {
             n: 2048,
             d: 512,
             hkv: 1,
+            kv_dim: 512,
             res: Residency::DECODE_KV_ONCHIP,
         };
         // MACs:64 头 × 2048 token × (576 / 512)
@@ -630,6 +642,7 @@ mod tests {
             n: 2048,
             d: 512,
             hkv: 1,
+            kv_dim: 512,
             res: Residency::PREFILL_ATTEND_KV_ONCHIP,
         };
         let tp = pre.tensors(1);
@@ -707,6 +720,7 @@ mod tests {
             n: 8,
             d: 64,
             hkv: 8,
+            kv_dim: 64,
             res: Residency::PREFILL_LOGIT,
         };
         let lt = logit.tensors(2);
@@ -723,6 +737,7 @@ mod tests {
             n: 8,
             d: 64,
             hkv: 8,
+            kv_dim: 64,
             res: Residency::PREFILL_ATTEND,
         };
         let at = attend.tensors(2);
@@ -765,6 +780,7 @@ mod tests {
             n: 1,
             d: 1,
             hkv: 1,
+            kv_dim: 1,
             res: Residency::PREFILL_ATTEND,
         };
         assert_eq!(attn.category(), OpCategory::Attention);

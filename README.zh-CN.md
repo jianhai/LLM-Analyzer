@@ -69,6 +69,10 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
   每层每 token 只存一份 576 维的潜在向量,且在 TP 下**每卡复制**;DeepSeek 稀疏注意力
   (DSA)的 indexer(top-2048)只在 78 层里的 21 层运行,其余 57 层复用它的选择;
   前 3 层稠密 FFN、后 75 层 MoE
+- **KDA + NoPE-MLA 混合排布**:GLM-5.3-Flash 逐层建模 —— 45 层里 34 层是 Kimi Delta
+  Attention(带低秩门控的 delta 规则,每序列 140.8 MiB 的固定 fp32 状态),11 层是不带
+  RoPE 的 MLA(KV cache 每层每 token 只存一份 512 维潜在向量,外加键池 indexer 的缓存,
+  合计每 token 16.5 KiB);流形约束超连接(mHC)单列一类算子;288 个路由专家 top-8
 - **一键预设**:十四种真实部署形态(70B 8×H100、405B 8×B100、Qwen3.8-27B 混合注意力、
   Qwen4-35B-A3B MoE、GLM-5.3 8×GH200、int4 量化、32K 长上下文、batch 64……)一次点击切换
 - **复制摘要**:一个按钮把当前配置与指标变成纯文本,直接粘进 issue 或聊天窗口
@@ -190,15 +194,17 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 生成 fixture 并同步本节引用的数字。
 
 **混合注意力、MoE 与 MLA 模型不在这组 parity 里。** GenZ 既没有线性注意力、专家算子,
-也没有潜在注意力算子,Qwen3.8-27B、Qwen4-35B-A3B 与 GLM-5.3 因此没有 GenZ parity;
-公式由闭式单测钉住(参数量 26,893,352,960、35,033,268,224 与 743,375,831,040 对官方
-`config.json` 和 safetensors 形状,KV / 状态 / 专家流量字节等于逐算子求和,一个解码步命中的
-专家数,稀疏注意力的窗口封顶,哪些层跑 DSA indexer),见[建模假设](#建模假设)。
+也没有潜在注意力算子,Qwen3.8-27B、Qwen4-35B-A3B、GLM-5.3 与 GLM-5.3-Flash 因此没有
+GenZ parity;公式由闭式单测钉住(参数量 26,893,352,960、35,033,268,224、743,375,831,040 与
+313,322,766,336 对官方 `config.json` 和 safetensors 形状,KV / 状态 / 专家流量字节等于
+逐算子求和,一个解码步命中的专家数,稀疏注意力的窗口封顶,哪些层跑 DSA indexer,
+indexer 的键池读量),见[建模假设](#建模假设)。
 
 ## 内置目录
 
 **10 个 dense/GQA 模型 + 2 个混合模型**(Qwen3.8-27B、Qwen4-35B-A3B)**+ 1 个 MLA/DSA 模型**
-(GLM-5.3)—— 编辑器另支持完全自定义架构:
+(GLM-5.3)**+ 1 个把其中大部分结构合在一起的模型**(GLM-5.3-Flash:KDA 线性注意力 + NoPE MLA/DSA + MoE + mHC 残差)
+—— 编辑器另支持完全自定义架构:
 
 | 模型 | 参数量¹ | 层数 | 隐维 | 注意力 H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -218,14 +224,16 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 | **阿里 · Qwen 3.8** | | | | | | |
 | Qwen 3.8 27B(混合注意力)³ | 26.9 B | 64(48 GDN + 16 全注意力) | 5120 | 24 / 4 | 17408 | 64 KiB |
 | **阿里 · Qwen 4** | | | | | | |
-| Qwen 4 35B-A3B(MoE)⁴ | 35.0 B | 40(30 GDN + 10 稀疏注意力) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 21 KiB |
+| Qwen 4 35B-A3B(MoE)⁴ | 35.0 B | 40(30 GDN + 10 稀疏注意力) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 20.6 KiB |
 | **智谱 · GLM** | | | | | | |
 | GLM-5.3(MLA · DSA · MoE)⁵ | 743.4 B | 78(3 稠密 + 75 MoE) | 6144 | 64 / MLA | MoE 256 × 8 + 1 · 2048 | 93 KiB |
+| GLM-5.3-Flash(KDA · MLA · DSA · MoE)⁶ | 313.3 B | 45(3 稠密 + 42 MoE) | 4096 | 64 / MLA | MoE 288 × 8 + 1 · 2048 | 16.5 KiB |
 
 ¹ 未共享 lm_head 口径(含 embedding + head),与 App 内显示一致。
 ² bf16 下每 token 的 KV cache(K + V,**只有全注意力层**、TP 分片前;dense/GQA 模型
    是全部层,Qwen3.8-27B 是 64 层里的 16 层,Qwen4-35B-A3B 是 40 层里的 10 层
-   并含 indexer 键;MLA 模型 GLM-5.3 是每层一份潜在向量,另含 indexer 键)。
+   并含 indexer 键;MLA 模型 GLM-5.3 是每层一份潜在向量,另含 indexer 键;
+   GLM-5.3-Flash 是每层一份潜在向量 + 一份键池缓存)。
    (Llama-3.1-8B:128 KiB/token × 2304 token = 288 MiB,与 GenZ parity fixture
    报的每卡数值完全一致。)
 ³ 混合注意力(`model_type = qwen3_5`):48 层 Gated DeltaNet(16 键头 × 128、48 值头 × 128、
@@ -250,6 +258,21 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
    (`active_weight_bytes`)。归一化与约 9.95B 的 MTP 层不计;checkpoint 的 FP8 分块缩放
    因子只多 0.024%。KV/token 含那 21 层的 indexer 键(每层 128 个元素)。SGLang 在
    Blackwell 上把这个模型的 KV cache 存成 fp8、Hopper 上存成 bf16;本工具按所选模型精度计。
+⁶ GLM-5.3-Flash(`model_type = glm5_next`):45 层按 3 : 1 交替 —— 3 层 **KDA**(Kimi Delta
+   Attention:64 键头 × 128、64 值头 × 128、卷积核 4,门控走秩 128 的低秩投影)+
+   1 层 **MLA + DSA**(第 3、7、…、43 层)。MLA 是 **NoPE**(Q 秩 1536、KV 秩 512、没有
+   RoPE 部分,64 头、256 + 256 维),KV cache 每层每 token 只存一份 512 维的潜在向量。
+   11 个稀疏层各自带一个键池 indexer(32 头 × 128):每个 token 缓存一份键与一份池化门
+   分数(256 个元素),打分时每 4 个 token 一池,取 top-2048 个 token。KDA 层持有**固定的**
+   fp32 状态,每序列 140.8 MiB(状态矩阵 136.0 MiB + 卷积窗口 4.8 MiB,bf16),
+   不随上下文增长。**mHC**:4 条残差流,注意力块与 MLP 块各一个投影(`[24, 16384]`)。
+   前 3 层是稠密 FFN,后 42 层是 MoE(288 个路由专家 top-8 + 1 共享,
+   中间维 2048)。「18B 激活」≈ 一个解码步读到的权重(`active_weight_bytes`:16.7B)。
+   官方「320B」含约 7.43B 的 MTP 草稿层,本工具不计它,也不计视觉塔(约 0.56B);
+   归一化、卷积核与 FP8 分块缩放因子只多 0.007%。官方 FP8 checkpoint 里 KDA 投影、
+   `kv_b_proj`、indexer 与 `lm_head` 仍是 BF16(占一个解码步读到权重的三分之一);
+   本工具对全部权重按所选精度计。SGLang 在 Blackwell 与 MI355X 上把这个模型的 KV cache
+   存成 fp8、在 H100 / H200 上存成 bf16;本工具按所选模型精度计。
 
 **17 款加速器**:
 
@@ -344,6 +367,9 @@ sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而�
 | MLA(GLM-5.3) | 两个相位都按权重吸收形态计:`QKV down`(Q 秩 2048 + KV 秩 512 + 64 RoPE,从隐状态出发的一个 GEMM)、`Q up`(16384 × 2048)、`KV up`(28672 × 512 —— 既把 q 吸收到潜在空间,又把聚合后的潜在向量投回值维,MACs 恰为每查询 m × k)、`Logit` 在 576 维潜在向量上打分、`Attend` 在 512 维潜在向量上聚合并**复用 `Logit` 刚读入的数据**(不出第二次片外,KV 里不重复计)。KV/token = 576 × 层数。TP 下只有 `Q up` / `KV up` / `OutProj` 按头分片;降维投影、indexer 与 **KV cache 在每卡复制** | GLM-5.3 `config.json`(`q_lora_rank 2048`、`kv_lora_rank 512`、`qk_nope_head_dim 192`、`qk_rope_head_dim 64`、`v_head_dim 256`),safetensors `q_a_proj [2048, 6144]` / `q_b_proj [16384, 2048]` / `kv_a_proj_with_mqa [576, 6144]` / `kv_b_proj [28672, 512]`;SGLang 的 DSA 内核(`flashmla_sparse` prefill、`flashmla_kv` decode)直接吃压缩 KV |
 | DSA indexer 与稠密首层(GLM-5.3) | 每个查询的 top-k 预算 2048 token;indexer(32 头 × 128,不压缩)只在自带它的 21 层运行(`index_topk_freq 4`、`index_skip_topk_offset 3`),其余 57 层复用上一次的选择;top-k 排序本身不建模,prefill 的 KV 读与其他模型一样按每层一遍计。前 3 层是稠密 FFN(`first_k_dense_replace 3`),后 75 层是 MoE 块。MTP 投机解码与 DP attention 不建模 | GLM-5.3 `config.json`(`index_topk`、`indexer_types = FFFsssFsss…`、`first_k_dense_replace`、`mlp_layer_types`),transformers `glm_moe_dsa` |
 | 门控残差与 n-gram 表 | 超连接混合器 = 各两个 GEMM(秩 256 × 宽度 8192),类别 *Residual*;`block_inject` / 归一化与 PLE 的卷积不计(< 权重的 0.02%)。20.5B 的 n-gram 表是主机内存里的查表:无 MACs、不占加速器显存,以 `host_weight_bytes` 单独报告 | `*_hyper_connection.input_mix_{down,up}`、`ple.key_proj [8192, 2048]`;模型卡「35B 总 / 3B 激活,另加 20B n-gram 嵌入」 |
+| KDA(GLM-5.3-Flash) | 34 个线性注意力层沿用 GDN 的分块 delta 规则内核模型(状态大小、状态读写与分块矩阵乘相同 —— 逐通道门控只多出逐元素运算):`GDN in`(24,896 × 4096:q、k、v + β + 两个秩 128 的门控降维投影)、`GDN gate`(16,384 × 128:门控升维 `f_b` / `g_b`)、`GDN core`、`GDN out`。状态 fp32、每序列 140.8 MiB、不随上下文变;卷积核与归一化不计。MTP 投机解码、EP 与 DP attention 不建模;官方 1M 上下文在 UI 滑块(32K)与 analyzer 上限(256K)之外 | GLM-5.3-Flash `config.json`(`layer_types = LLLS…`、`linear_attn_config`:64 头 × 128、`short_conv_kernel_size 4`),safetensors `q/k/v_proj [8192, 4096]`、`f_a_proj` / `g_a_proj [128, 4096]`、`f_b_proj` / `g_b_proj [8192, 128]`、`b_proj [64, 4096]`;transformers `glm5_next` |
+| NoPE MLA 与键池 indexer(GLM-5.3-Flash) | 11 个全注意力层是没有 RoPE 部分的 MLA:`QKV down`(1536 + 512)、`Q up`(16384 × 1536)、`KV up`(32768 × 512),`Logit` 与 `Attend` 都在 512 维潜在向量上(后者在片上复用,不重复计)。每层自带 indexer(32 头 × 128):每个 token 缓存一份键与一份池化门分数(256 个元素,计入 KV/token),打分读全部 ⌈ctx/4⌉ 个池(每池 4 × 256 个元素),MACs 按压缩键计;池化的矩阵乘、top-k 排序与强制入选的尾池不建模;prefill 的 indexer 读按整个窗口每层一遍计 | GLM-5.3-Flash `config.json`(`q_lora_rank 1536`、`kv_lora_rank 512`、`qk_rope_head_dim 0`、`mla_use_nope`、`index_topk 2048`、`index_kpool 4`),safetensors `kv_a_proj_with_mqa [512, 4096]`、`indexer.wk` / `index_kpool_compress_gate [128, 4096]`;transformers `glm5_next` |
+| mHC(GLM-5.3-Flash) | 流形约束超连接:4 条残差流,注意力块与 MLP 块各一个 GEMM(`HC attn` / `HC ffn`,24 × 16384,类别 *Residual*,TP 下**每卡复制**);残差流的逐元素混合与 Sinkhorn 迭代不建模;模型级的汇合是直接取平均(没有权重) | safetensors `hc_{attn,ffn}_fn [24, 16384]`;transformers `DeepseekV4HyperConnection`;`config.json`(`mhc`、`hc_mult 4`、`hc_sinkhorn_iters 20`) |
 
 其中 `onchip_bw = 18000` 最值得留意:它实质影响 decode 阶段的屋顶线(decode 把激活与
 输出放片上),而绝大多数加速器并没有公开的对应数字。Roofline **图**的横轴绕开了它

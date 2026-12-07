@@ -81,6 +81,12 @@ Two crates, no framework between them and the math:
   rank; the DeepSeek Sparse Attention indexer (top-2048) runs on 21 of the 78
   layers and the other 57 reuse its selection; 3 dense FFN layers precede 75 MoE
   layers.
+- **KDA + NoPE-MLA hybrid (GLM-5.3-Flash)** — the 45-layer model is modeled layer
+  by layer: 34 Kimi Delta Attention layers (the gated delta rule with low-rank
+  gates, a fixed fp32 recurrent state of 140.8 MiB per sequence), 11 MLA layers
+  without RoPE whose KV cache is a single 512-element latent plus a key-pool
+  indexer entry (16.5 KiB per token in total), manifold-constrained
+  hyper-connections as their own operator, and 288 routed experts with top-8.
 - **One-click presets** — fourteen realistic deployment shapes (70B on 8×H100, 405B on
   8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, GLM-5.3 on 8×GH200,
   int4 quantization, 32K long context, batch 64, …) in a single click.
@@ -203,12 +209,13 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 
 **The hybrid-attention, MoE and MLA models are outside this set.** GenZ has neither a
 linear-attention, an expert nor a latent-attention operator, so Qwen3.8-27B,
-Qwen4-35B-A3B and GLM-5.3 have no GenZ parity; their formulas are pinned by
-closed-form unit tests instead (parameter counts 26,893,352,960, 35,033,268,224 and
-743,375,831,040 against the official `config.json` and the
+Qwen4-35B-A3B, GLM-5.3 and GLM-5.3-Flash have no GenZ parity; their formulas are
+pinned by closed-form unit tests instead (parameter counts 26,893,352,960,
+35,033,268,224, 743,375,831,040 and 313,322,766,336 against the official
+`config.json` and the
 safetensors shapes, KV / state / expert-traffic bytes equal to the per-operator sums,
 the number of experts a decode step hits, the sparse-attention window cap, the layers
-that run the DSA indexer). See
+that run the DSA indexer, the key-pool reads of the indexer). See
 [Modeling assumptions](#modeling-assumptions).
 
 `tools/gen_parity.py` does the generation alone; `tools/refresh_parity.py` wraps it and
@@ -224,7 +231,9 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 ## Built-in catalog
 
 **10 dense/GQA models + 2 hybrid models** (Qwen3.8-27B, Qwen4-35B-A3B) **+ 1 MLA/DSA
-model** (GLM-5.3) — plus fully custom architectures via the editor:
+model** (GLM-5.3) **+ 1 model that combines most of them** (GLM-5.3-Flash: KDA linear
+attention + NoPE MLA/DSA + MoE + mHC residual) — plus fully custom architectures via
+the editor:
 
 | Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -244,15 +253,17 @@ model** (GLM-5.3) — plus fully custom architectures via the editor:
 | **Alibaba · Qwen 3.8** | | | | | | |
 | Qwen 3.8 27B (hybrid)³ | 26.9 B | 64 (48 GDN + 16 attn) | 5120 | 24 / 4 | 17408 | 64 KiB |
 | **Alibaba · Qwen 4** | | | | | | |
-| Qwen 4 35B-A3B (MoE)⁴ | 35.0 B | 40 (30 GDN + 10 sparse attn) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 21 KiB |
+| Qwen 4 35B-A3B (MoE)⁴ | 35.0 B | 40 (30 GDN + 10 sparse attn) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 20.6 KiB |
 | **Z.ai · GLM** | | | | | | |
 | GLM-5.3 (MLA · DSA · MoE)⁵ | 743.4 B | 78 (3 dense + 75 MoE) | 6144 | 64 / MLA | MoE 256 × 8 + 1 · 2048 | 93 KiB |
+| GLM-5.3-Flash (KDA · MLA · DSA · MoE)⁶ | 313.3 B | 45 (3 dense + 42 MoE) | 4096 | 64 / MLA | MoE 288 × 8 + 1 · 2048 | 16.5 KiB |
 
 ¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
 ² KV cache per token at bf16 — K and V over the **full-attention layers**, before TP
    sharding (all layers for the dense/GQA models; 16 of 64 for Qwen3.8-27B; 10 of 40
    for Qwen4-35B-A3B, plus its indexer keys; one latent vector per layer for the
-   MLA model GLM-5.3, plus its indexer keys).
+   MLA model GLM-5.3, plus its indexer keys; one latent vector plus one key-pool
+   entry per layer for GLM-5.3-Flash).
    (Llama-3.1-8B: 128 KiB/token × 2304 tokens = 288 MiB, exactly the per-card
    figure the GenZ parity fixtures report.)
 ³ Hybrid attention (`model_type = qwen3_5`): 48 Gated DeltaNet layers
@@ -285,6 +296,26 @@ model** (GLM-5.3) — plus fully custom architectures via the editor:
    0.024 %. KV/token includes the indexer keys of those 21 layers (128 elements
    each). SGLang keeps this model's KV cache in fp8 on Blackwell and bf16 on
    Hopper; this tool uses the selected model precision.
+⁶ GLM-5.3-Flash (`model_type = glm5_next`): 45 layers alternate 3 **KDA** (Kimi Delta
+   Attention: 64 key heads × 128, 64 value heads × 128, conv kernel 4, gates through
+   rank-128 projections) with 1 **MLA + DSA** layer (layers 3, 7, …, 43). The MLA is
+   **NoPE** (Q rank 1536, KV rank 512, no RoPE part, 64 heads with 256 + 256 dims),
+   so the KV cache is one 512-element latent per layer per token. Each of the 11
+   sparse layers has its own key-pool indexer (32 heads × 128): it caches a key and a
+   pooling gate per token (256 elements) and scores one pooled key per 4 tokens,
+   keeping the top-2048 tokens. The KDA layers keep a **fixed** fp32 state of
+   140.8 MiB per sequence (136.0 MiB state matrices + 4.8 MiB conv windows in
+   bf16) that does not grow with context. **mHC**: 4 residual streams, one
+   projection (`[24, 16384]`) per attention and MLP block. The first 3 layers
+   have a dense FFN, the other 42 a MoE (288 routed experts top-8 + 1 shared,
+   intermediate 2048). "18B activated" ≈ the weights a decode step reads
+   (`active_weight_bytes`: 16.7 B). The official "320B" includes the ≈ 7.43 B MTP
+   draft layer, which is not modeled here, nor is the vision tower (≈ 0.56 B); norms,
+   conv kernels and the FP8 block scales add 0.007 %. The official FP8 checkpoint
+   keeps the KDA projections, `kv_b_proj`, the indexer and `lm_head` in BF16 (a third
+   of the weights a decode step reads); this tool applies the selected precision to
+   every weight. SGLang keeps this model's KV cache in fp8 on Blackwell and MI355X
+   and in bf16 on H100 / H200; this tool uses the selected model precision.
 
 **17 accelerators**:
 
@@ -383,6 +414,9 @@ from GenZ so that the outputs stay comparable, but they are worth stating plainl
 | MLA (GLM-5.3) | weight-absorbed form in **both** phases: `QKV down` (Q rank 2048 + KV rank 512 + 64 RoPE, one GEMM from the hidden state), `Q up` (16384 × 2048), `KV up` (28672 × 512 — absorbs q into the latent space and projects the aggregated latent back, so its MACs are exactly m × k per query), `Logit` over 576-dim latents, `Attend` over 512-dim latents **reusing what `Logit` just read** (no second off-chip pass, not counted twice in KV). KV/token = 576 × layers. Under TP only `Q up` / `KV up` / `OutProj` shard by heads; the down-projections, the indexer and the **KV cache are replicated on every rank** | GLM-5.3 `config.json` (`q_lora_rank 2048`, `kv_lora_rank 512`, `qk_nope_head_dim 192`, `qk_rope_head_dim 64`, `v_head_dim 256`), safetensors `q_a_proj [2048, 6144]` / `q_b_proj [16384, 2048]` / `kv_a_proj_with_mqa [576, 6144]` / `kv_b_proj [28672, 512]`; SGLang's DSA kernels (`flashmla_sparse` prefill, `flashmla_kv` decode) work on the compressed KV directly |
 | DSA indexer + dense-first MoE (GLM-5.3) | top-k budget 2048 tokens per query; the indexer (32 heads × 128, no compression) runs only on the 21 layers that have their own (`index_topk_freq 4`, `index_skip_topk_offset 3`), the other 57 layers reuse the previous selection; the top-k sort itself is not modeled, and prefill KV reads are counted once per layer as everywhere else. The first 3 layers use a dense FFN (`first_k_dense_replace 3`), the other 75 the MoE block. MTP speculative decoding and DP attention are not modeled | GLM-5.3 `config.json` (`index_topk`, `indexer_types = FFFsssFsss…`, `first_k_dense_replace`, `mlp_layer_types`), transformers `glm_moe_dsa` |
 | Gated residual & n-gram table | hyper-connection mixers = two GEMMs each (rank 256 × width 8192), category *Residual*; `block_inject` / norms and the PLE conv are not counted (< 0.02 % of weights). The 20.5B n-gram table is a host-memory lookup: no MACs, no accelerator memory, reported as `host_weight_bytes` | `*_hyper_connection.input_mix_{down,up}`, `ple.key_proj [8192, 2048]`; model card: "35B with 3B activated, plus 20B n-gram embedding" |
+| KDA (GLM-5.3-Flash) | the 34 linear-attention layers use the same chunked delta-rule kernel model as GDN (same state size, state traffic and chunk matmuls — the per-channel gate only adds elementwise work): `GDN in` (24,896 × 4096: q, k, v + β + the two rank-128 gate down-projections), `GDN gate` (16,384 × 128: the gate up-projections `f_b` / `g_b`), `GDN core`, `GDN out`. State fp32, 140.8 MiB per sequence, constant in context; conv kernels and norms are not counted. MTP speculative decoding, EP and DP attention are not modeled; the official 1M context is beyond the UI slider (32K) and the analyzer limit (256K) | GLM-5.3-Flash `config.json` (`layer_types = LLLS…`, `linear_attn_config`: 64 heads × 128, `short_conv_kernel_size 4`), safetensors `q/k/v_proj [8192, 4096]`, `f_a_proj` / `g_a_proj [128, 4096]`, `f_b_proj` / `g_b_proj [8192, 128]`, `b_proj [64, 4096]`; transformers `glm5_next` |
+| NoPE MLA + key-pool indexer (GLM-5.3-Flash) | the 11 full-attention layers are MLA without a RoPE part: `QKV down` (1536 + 512), `Q up` (16384 × 1536), `KV up` (32768 × 512), `Logit` and `Attend` both over the 512-dim latent (reused on-chip, not counted twice). Each layer has its own indexer (32 heads × 128): every token caches its key and pooling-gate score (256 elements, counted in KV/token), scoring reads all ⌈ctx/4⌉ pools (4 × 256 elements each), MACs are counted on the pooled keys; the pooling matmuls, the top-k sort and the always-selected tail pool are not modeled; prefill indexer reads are counted once per layer over the whole window | GLM-5.3-Flash `config.json` (`q_lora_rank 1536`, `kv_lora_rank 512`, `qk_rope_head_dim 0`, `mla_use_nope`, `index_topk 2048`, `index_kpool 4`), safetensors `kv_a_proj_with_mqa [512, 4096]`, `indexer.wk` / `index_kpool_compress_gate [128, 4096]`; transformers `glm5_next` |
+| mHC (GLM-5.3-Flash) | manifold-constrained hyper-connections: 4 residual streams, one GEMM per attention and MLP block (`HC attn` / `HC ffn`, 24 × 16384, category *Residual*, **replicated** on every TP rank); the elementwise stream mixing and the Sinkhorn iterations are not modeled, and the model-level collapse is a plain mean (no weights) | safetensors `hc_{attn,ffn}_fn [24, 16384]`; transformers `DeepseekV4HyperConnection`; `config.json` (`mhc`, `hc_mult 4`, `hc_sinkhorn_iters 20`) |
 
 The `onchip_bw = 18000` assumption is the one to be most aware of: it materially affects
 decode-phase rooflines (decode puts activations and outputs on-chip), and no public

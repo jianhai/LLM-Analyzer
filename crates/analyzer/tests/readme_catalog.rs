@@ -29,6 +29,7 @@ const DISPLAY: &[(&str, &str)] = &[
     ("Qwen 3.8 27B", "Qwen/Qwen3.8-27B"),
     ("Qwen 4 35B-A3B", "Qwen/Qwen4-35B-A3B"),
     ("GLM-5.3", "zai-org/GLM-5.3"),
+    ("GLM-5.3-Flash", "zai-org/GLM-5.3-Flash"),
 ];
 
 const READMES: &[&str] = &["README.md", "README.zh-CN.md"];
@@ -55,7 +56,13 @@ fn readme_model_table_matches_code() {
             // 按单元格精确比较:子串匹配下 "18.0 B".contains("8.0 B") 也为真
             let cells: Vec<&str> = row.split('|').map(str::trim).collect();
             let has = |want: String| cells.iter().any(|c| *c == want);
-            let (want_params, want_kv) = (format!("{params_b:.1} B"), format!("{kv_kib:.0} KiB"));
+            // KV/token 恰有半 KiB 的模型(GLM-5.3-Flash:16.5)在 README 里写一位小数,其余写整数
+            let kv_text = if kv_kib.fract() == 0.0 {
+                format!("{kv_kib:.0} KiB")
+            } else {
+                format!("{kv_kib:.1} KiB")
+            };
+            let (want_params, want_kv) = (format!("{params_b:.1} B"), kv_text);
             assert!(
                 has(want_params.clone()),
                 "{readme}「{display}」:应有单元格恰为「{want_params}」,实际行 = {row}"

@@ -248,21 +248,18 @@ impl Analysis {
                 }
             }
         }
-        // MLA:各维不能为 0(0 会让降维 / 升维投影消失、KV 归零);与混合注意力互斥(没有这样的模型)
+        // MLA:各维不能为 0(0 会让降维 / 升维投影消失、KV 归零);RoPE 维可以是 0(NoPE,GLM-5.3-Flash)。
+        // 可以与混合注意力同时设置(GLM-5.3-Flash:全注意力层是 MLA、线性层是 KDA)
         if let Some(ml) = &m.mla {
             for (field, value) in [
                 ("mla.q_rank", ml.q_rank),
                 ("mla.kv_rank", ml.kv_rank),
                 ("mla.qk_nope_dim", ml.qk_nope_dim),
-                ("mla.qk_rope_dim", ml.qk_rope_dim),
                 ("mla.v_dim", ml.v_dim),
             ] {
                 if value < 1 {
                     return invalid(field, "必须 ≥ 1");
                 }
-            }
-            if m.hybrid.is_some() {
-                return invalid("mla", "不能与混合注意力(hybrid)同时设置");
             }
         }
         if let Some(r) = &m.residual {
@@ -270,6 +267,15 @@ impl Analysis {
                 if value < 1 {
                     return invalid(field, "必须 ≥ 1");
                 }
+            }
+        }
+        if let Some(h) = &m.mhc {
+            if h.streams < 1 {
+                return invalid("mhc.streams", "必须 ≥ 1");
+            }
+            // 两种残差没有同时出现的模型;都设的话每层会多出一套没有意义的混合器
+            if m.residual.is_some() {
+                return invalid("mhc", "不能与门控残差(residual)同时设置");
             }
         }
         if let Some(p) = &m.ple {
@@ -735,6 +741,7 @@ mod tests {
             moe: None,
             sparse_attn: None,
             residual: None,
+            mhc: None,
             ple: None,
             host_weight_elems: 0,
         };
@@ -1956,15 +1963,16 @@ mod tests {
             .unwrap()
             .share_every = 0;
         cases.push(("indexer.share_every", m));
-        // MLA 与混合注意力互斥(先关掉 indexer 的跨层共享,免得被下一条规则拦下)
         let mut m = proto;
-        {
-            let ix = m.sparse_attn.as_mut().unwrap().indexer.as_mut().unwrap();
-            ix.share_every = 1;
-            ix.skip_offset = 0;
-        }
-        m.hybrid = models::get("Qwen/Qwen3.8-27B").unwrap().hybrid;
-        cases.push(("mla", m));
+        m.mla.as_mut().unwrap().qk_nope_dim = 0;
+        cases.push(("mla.qk_nope_dim", m));
+        // mHC 与门控残差互斥
+        let mut m = *qwen4();
+        m.mhc = Some(crate::model::ManifoldHyperConnections { streams: 4 });
+        cases.push(("mhc", m));
+        let mut m = proto;
+        m.mhc = Some(crate::model::ManifoldHyperConnections { streams: 0 });
+        cases.push(("mhc.streams", m));
         // 跨层共享 top-k 不能用于混合模型
         let mut m = *qwen4();
         m.sparse_attn
@@ -2005,6 +2013,55 @@ mod tests {
         assert_eq!(m.kv_elems_per_token(), 78 * 576);
         let r = analyze(&m, &h100(), &base()).unwrap();
         assert!(!r.per_op.iter().any(|o| o.name.starts_with("Indexer")));
+        // 合法变体:NoPE(RoPE 维 = 0,KV 只剩潜在向量),以及 MLA 放进混合排布
+        // (GLM-5.3 的 MLA 套 Qwen3.8 的 3 : 1 排布,先关掉 indexer 的跨层共享)
+        let mut m = proto;
+        m.mla.as_mut().unwrap().qk_rope_dim = 0;
+        assert_eq!(m.kv_elems_per_token(), 78 * 512 + 21 * 128);
+        let ops = prefill_ops(&m, 8, 1);
+        let logits: Vec<u64> = ops
+            .iter()
+            .filter(|o| o.name() == "Logit")
+            .map(|o| match o {
+                Op::Attn { d, kv_dim, .. } => {
+                    assert_eq!(d, kv_dim);
+                    *d
+                }
+                _ => panic!("expected Attn"),
+            })
+            .collect();
+        assert_eq!(logits, vec![512; 78]);
+        let mut m = proto;
+        {
+            let ix = m.sparse_attn.as_mut().unwrap().indexer.as_mut().unwrap();
+            ix.share_every = 1;
+            ix.skip_offset = 0;
+        }
+        m.hybrid = models::get("Qwen/Qwen3.8-27B").unwrap().hybrid;
+        // 78 层按每 4 层一个全注意力层排:19 个 MLA 层、59 个线性层
+        assert_eq!(
+            (m.full_attention_layers(), m.linear_attention_layers()),
+            (19, 59)
+        );
+        let r = analyze(&m, &h100(), &base()).unwrap();
+        let count = |name: &str| {
+            r.per_op
+                .iter()
+                .filter(|o| o.name == name && o.phase == Phase::Prefill)
+                .map(|o| o.count)
+                .sum::<u64>()
+        };
+        // 19 个全注意力层是 MLA + indexer,59 个线性层是 GDN
+        for (name, n) in [
+            ("Q up", 19),
+            ("Logit", 19),
+            ("Indexer", 19),
+            ("GDN in", 59),
+            ("GDN core", 59),
+        ] {
+            assert_eq!(count(name), n, "{name}");
+        }
+        assert_eq!(count("GDN gate"), 0);
     }
 
     /// 自定义 MLA 模型算术溢出时报 Overflow,而不是回绕成「看似正常」的报告。
@@ -2016,5 +2073,148 @@ mod tests {
             analyze(&m, &h100(), &base()),
             Err(AnalysisError::Overflow { .. })
         ));
+    }
+
+    fn glm53flash() -> &'static ModelConfig {
+        models::get("zai-org/GLM-5.3-Flash").unwrap()
+    }
+
+    /// GLM-5.3-Flash 在 8×H100 上的报告(预设「GLM-5.3-Flash 8卡」的等价物)。
+    fn flash_case(tp: u32, bits: Bits, batch: u64, input: u64, output: u64) -> Report {
+        analyze(
+            glm53flash(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens: input,
+                output_tokens: output,
+                tp,
+                bits,
+            },
+        )
+        .unwrap()
+    }
+
+    /// 官方 cookbook 的 8 卡部署形态(8×H100 · FP8 · TP 8 · 8K 输入 + 1K 输出):每卡权重 36.7 GiB;
+    /// KV(潜在向量 + 键池)每卡整份复制、不随 tp 缩小;KDA 状态按 value 头分片(fp32 矩阵不随精度变);
+    /// 没有主机内存。
+    #[test]
+    fn glm53flash_report_on_eight_h100() {
+        let r = flash_case(8, Bits::Fp8, 1, 8192, 1024);
+        assert!(
+            r.fits_in_memory,
+            "{} vs {}",
+            r.total_bytes, r.mem_size_bytes
+        );
+        assert_eq!(r.weight_bytes, 39_423_508_480);
+        assert_eq!(r.kv_bytes_per_seq, 8448 * 9216);
+        assert_eq!(r.kv_bytes, r.kv_bytes_per_seq);
+        // 整机口径的状态:fp32 状态矩阵 142,606,336 B + 卷积窗口(按模型精度:fp8 下 2,506,752 B)
+        assert_eq!(r.state_bytes_per_seq, 142_606_336 + 2_506_752);
+        // 每卡:34 层 × 8 头 × 128 × 128 × 4 B(fp32 状态)+ 卷积窗口(fp8:34 × 3 × 3072 B)
+        assert_eq!(r.state_bytes, 17_825_792 + 313_344);
+        assert_eq!(r.active_weight_bytes, 2_350_448_640);
+        assert_eq!(r.host_weight_bytes, 0);
+        assert_eq!(r.total_bytes, r.weight_bytes + r.kv_bytes + r.state_bytes);
+        // batch 4:KV 与状态都 × 4,权重不变
+        let r4 = flash_case(8, Bits::Fp8, 4, 8192, 1024);
+        assert_eq!(
+            (r4.kv_bytes, r4.state_bytes),
+            (4 * r.kv_bytes, 4 * r.state_bytes)
+        );
+        // TP 4:每卡 73.2 GiB 权重,80 GiB 的 H100 还放得下;TP 2 放不下
+        assert!(flash_case(4, Bits::Fp8, 1, 8192, 1024).fits_in_memory);
+        assert!(!flash_case(2, Bits::Fp8, 1, 8192, 1024).fits_in_memory);
+        // bf16 在 TP 8 下每卡 73.4 GiB 权重 + 翻倍的 KV 与卷积窗口(状态矩阵仍是 fp32),刚好放得下
+        let bf16 = flash_case(8, Bits::Bf16, 1, 8192, 1024);
+        assert!(bf16.fits_in_memory);
+        assert_eq!(bf16.weight_bytes, 2 * r.weight_bytes);
+        assert_eq!(bf16.kv_bytes, 2 * r.kv_bytes);
+        assert_eq!(bf16.state_bytes, 17_825_792 + 2 * 313_344);
+        assert_eq!(bf16.active_weight_bytes, 2 * r.active_weight_bytes);
+        assert_eq!(bf16.state_bytes_per_seq, 147_619_840);
+    }
+
+    /// 混合排布里的 MLA / KDA 算子统计:`Logit Pre` 读 11 层 × 2048 个被选 token × 512 维潜在向量(NoPE);
+    /// `Attend` 在片上复用;`Indexer Pre` 对全部 ⌈8192/4⌉ 个键池打分、每池读 4 × 256 个缓存元素;
+    /// `GDN core` 每步把 34 层的状态读 + 写一遍;256K 上下文下 TPOT 涨幅很小(稀疏 + 线性注意力)。
+    #[test]
+    fn glm53flash_hybrid_ops_and_long_context() {
+        let (short, long) = (
+            flash_case(8, Bits::Fp8, 1, 8192, 1024),
+            flash_case(8, Bits::Fp8, 1, 262_144, 1024),
+        );
+        fn find<'a>(r: &'a Report, name: &str) -> &'a OpStat {
+            r.per_op
+                .iter()
+                .find(|o| o.name == name && o.phase == Phase::Decode)
+                .unwrap_or_else(|| panic!("缺少 decode 算子 {name}"))
+        }
+        // Logit Pre:11 层 × 2048 个被选 token × 512 × 1 B(fp8);与 TP 分掉的头数无关
+        let logit = find(&short, "Logit Pre");
+        assert_eq!(logit.count, 11);
+        assert_eq!(logit.offchip_bytes, 11 * 2048 * 512);
+        // Attend Pre:11 层、全在片上;每卡 8 个头的 MACs 仍在
+        let attend = find(&short, "Attend Pre");
+        assert_eq!((attend.count, attend.offchip_bytes), (11, 0));
+        assert_eq!(attend.intensity, 0.0);
+        assert_eq!(attend.macs, 11 * 8 * 2048 * 512);
+        // Indexer Pre:11 层对全部 8192 个 token 的键池打分(每池 1024 个缓存元素 = 4 × (键 + 池化门))
+        let indexer = find(&short, "Indexer Pre");
+        assert_eq!(
+            (indexer.count, indexer.offchip_bytes),
+            (11, 11 * 8192 * 256)
+        );
+        assert_eq!(indexer.macs, 11 * 32 * 2048 * 128);
+        assert_eq!(indexer.category, OpCategory::Attention);
+        // KDA 核心:34 层,每步状态读 + 写(8 头 × 128 × 128 × 4 B × 2),激活与输出在片上
+        let core = find(&short, "GDN core");
+        assert_eq!(core.count, 34);
+        assert_eq!(core.offchip_bytes, 34 * 8 * 128 * 128 * 4 * 2);
+        // mHC:两个块前投影,类别 Residual
+        for name in ["HC attn", "HC ffn"] {
+            let hc = find(&short, name);
+            assert_eq!((hc.count, hc.category), (45, OpCategory::Residual));
+        }
+        for name in [
+            "GDN in",
+            "GDN gate",
+            "GDN out",
+            "QKV down",
+            "Q up",
+            "KV up",
+            "Indexer q",
+            "router",
+            "experts",
+        ] {
+            assert!(
+                short.per_op.iter().any(|o| o.name == name),
+                "缺少算子 {name}"
+            );
+        }
+        assert!(!short.per_op.iter().any(|o| o.name == "QKV"));
+        // 256K 上下文:KV ≈ 2.07 GiB/序列(fp8,每卡复制,仍然放得下);TTFT 变长,TPOT 涨幅 < 40%
+        // (注意力读被预算封顶,只有 indexer 的键池读随上下文线性涨)
+        assert_eq!(long.kv_bytes_per_seq, 8448 * 263_168);
+        assert!(long.fits_in_memory);
+        assert!(long.ttft_ms > short.ttft_ms);
+        assert!(
+            long.tpot_ms < 1.4 * short.tpot_ms,
+            "tpot {} → {}",
+            short.tpot_ms,
+            long.tpot_ms
+        );
+        // KDA 的状态与上下文无关:每步流量不变
+        assert_eq!(find(&long, "GDN core").offchip_bytes, core.offchip_bytes);
+        // 没有 mHC 的模型(GLM-5.3、Qwen4)不会出现这两个算子
+        for r in [
+            glm_case(8, Bits::Fp8, 1, 8192, 1024),
+            moe_case(1, 1, 2048, 256),
+        ] {
+            assert!(!r
+                .per_op
+                .iter()
+                .any(|o| matches!(o.name, "HC attn" | "HC ffn")));
+        }
     }
 }
