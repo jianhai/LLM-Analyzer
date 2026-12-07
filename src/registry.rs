@@ -1,7 +1,7 @@
 //! User-supplied analytical presets. Built-ins remain available without a registry.
 use crate::{
     Result,
-    config::{CATALOG, Model, Npu, SYSTEMS, integer, model_config},
+    config::{CATALOG, Model, Npu, SYSTEMS, apply_legacy_glm_defaults, integer, model_config},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -17,6 +17,27 @@ use tempfile::NamedTempFile;
 pub(crate) struct Registry {
     pub models: Map<String, Value>,
     pub systems: Map<String, Value>,
+}
+
+impl Registry {
+    pub fn model(&self, name: &str) -> Result<&Value> {
+        let folded = name.to_lowercase();
+        if let Some(key) = CATALOG["aliases"][&folded].as_str() {
+            return Ok(&CATALOG["configs"][key]);
+        }
+        self.models
+            .iter()
+            .find(|(k, _)| k.to_lowercase() == folded)
+            .map(|(_, v)| v)
+            .ok_or_else(|| format!("Unknown model {name}"))
+    }
+
+    pub fn system(&self, name: &str) -> Result<&Value> {
+        SYSTEMS
+            .get(name)
+            .or_else(|| self.systems.get(name))
+            .ok_or_else(|| format!("Unknown system {name}"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,7 +66,14 @@ fn directory() -> PathBuf {
 fn load(dir: &Path) -> Result<Registry> {
     let path = dir.join("catalog.json");
     match File::open(&path) {
-        Ok(f) => serde_json::from_reader(f).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(f) => {
+            let mut data: Registry =
+                serde_json::from_reader(f).map_err(|e| format!("{}: {e}", path.display()))?;
+            for config in data.models.values_mut() {
+                apply_legacy_glm_defaults(config);
+            }
+            Ok(data)
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Registry::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -110,6 +138,23 @@ fn model_entry(raw: &Value) -> Result<Value> {
         values.remove(key);
     }
     for (key, v) in values {
+        if key == "w4a8c8_compute_dtype" {
+            let dtype = v.as_str().unwrap_or_default().to_ascii_lowercase();
+            if !matches!(dtype.as_str(), "fp16" | "int8") {
+                return Err("w4a8c8_compute_dtype 须为 fp16 或 int8".into());
+            }
+            *v = json!(dtype);
+            continue;
+        }
+        if key == "default_precision" {
+            let bits = v
+                .as_str()
+                .ok_or("default_precision 须为精度名称")?
+                .to_ascii_lowercase();
+            crate::config::tensor_precision(&bits)?;
+            *v = json!(if bits == "fp32" { "f32" } else { &bits });
+            continue;
+        }
         if defaults.get(key).is_none() {
             return Err(format!("未知模型参数 {key}"));
         }
@@ -178,6 +223,9 @@ fn model_entry(raw: &Value) -> Result<Value> {
     if model.expert_top_k > model.num_experts {
         return Err("expert_top_k 超过 num_experts".into());
     }
+    if model.first_k_dense_replace.unwrap_or(0) > model.num_decoder_layers {
+        return Err("first_k_dense_replace 超过模型层数".into());
+    }
     if model.mamba_d_state.is_some() != model.mamba_d_conv.is_some() {
         return Err("Mamba 模型须同时指定 mamba_d_state 和 mamba_d_conv".into());
     }
@@ -221,11 +269,7 @@ fn system_entry(raw: &Value) -> Result<Value> {
     Ok(spec)
 }
 
-pub fn import(bundle: &Value) -> Result<Value> {
-    let batch: Bundle = serde_json::from_value(bundle.clone()).map_err(|e| e.to_string())?;
-    if batch.models.is_empty() && batch.systems.is_empty() {
-        return Err("请至少提供一个模型或设备".into());
-    }
+fn update(edit: impl FnOnce(&mut Registry) -> Result<(Value, bool)>) -> Result<Value> {
     let dir = directory();
     let io_error = |e: std::io::Error| format!("扩展目录 {}: {e}", dir.display());
     fs::create_dir_all(&dir).map_err(io_error)?;
@@ -239,6 +283,39 @@ pub fn import(bundle: &Value) -> Result<Value> {
         .map_err(io_error)?;
     lock.lock().map_err(io_error)?;
     let mut store = load(&dir)?;
+    let (result, changed) = edit(&mut store)?;
+    if changed {
+        let mut tmp = NamedTempFile::new_in(&dir).map_err(io_error)?;
+        serde_json::to_writer_pretty(&mut tmp, &store).map_err(|e| e.to_string())?;
+        tmp.flush().map_err(io_error)?;
+        tmp.as_file().sync_all().map_err(io_error)?;
+        tmp.persist(dir.join("catalog.json"))
+            .map_err(|e| io_error(e.error))?;
+    }
+    Ok(result)
+}
+
+fn is_builtin(is_model: bool, folded: &str) -> bool {
+    if is_model {
+        CATALOG["aliases"].get(folded).is_some()
+    } else {
+        SYSTEMS
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.to_lowercase() == folded)
+    }
+}
+
+pub fn import(bundle: &Value) -> Result<Value> {
+    let batch: Bundle = serde_json::from_value(bundle.clone()).map_err(|e| e.to_string())?;
+    if batch.models.is_empty() && batch.systems.is_empty() {
+        return Err("请至少提供一个模型或设备".into());
+    }
+    update(|store| import_into(store, batch))
+}
+
+fn import_into(store: &mut Registry, batch: Bundle) -> Result<(Value, bool)> {
     let (mut models, mut systems, mut skipped) = (Vec::new(), Vec::new(), 0_usize);
     for (kind, entries, dest, added) in [
         ("models", batch.models, &mut store.models, &mut models),
@@ -249,17 +326,8 @@ pub fn import(bundle: &Value) -> Result<Value> {
             let name = entry_name(raw, if is_model { "model" } else { "name" })
                 .map_err(|e| format!("{kind}[{i}]: {e}"))?;
             let folded = name.to_lowercase();
-            let reserved = if is_model {
-                CATALOG["aliases"].get(&folded).is_some()
-            } else {
-                SYSTEMS
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .any(|k| k.to_lowercase() == folded)
-            };
-            if reserved {
-                return Err(format!("名称 {name} 已被内置目录使用"));
+            if is_builtin(is_model, &folded) {
+                return Err(format!("名称 {name} 已被内置目录使用，请修改导入名称"));
             }
             let config = if is_model {
                 model_entry(raw)
@@ -269,7 +337,10 @@ pub fn import(bundle: &Value) -> Result<Value> {
             .map_err(|e| format!("{kind}[{i}] {name}: {e}"))?;
             if let Some((old_name, old)) = dest.iter().find(|(k, _)| k.to_lowercase() == folded) {
                 if old_name != name || old != &config {
-                    return Err(format!("{name} 与已有名称或参数冲突"));
+                    let category = if is_model { "模型" } else { "设备" };
+                    return Err(format!(
+                        "{category}「{name}」与「{old_name}」冲突。请检查文件内是否重名。如需替换已导入的配置，请先删除旧条目再导入"
+                    ));
                 }
                 skipped += 1;
             } else {
@@ -278,13 +349,38 @@ pub fn import(bundle: &Value) -> Result<Value> {
             }
         }
     }
-    if !models.is_empty() || !systems.is_empty() {
-        let mut tmp = NamedTempFile::new_in(&dir).map_err(io_error)?;
-        serde_json::to_writer_pretty(&mut tmp, &store).map_err(|e| e.to_string())?;
-        tmp.flush().map_err(io_error)?;
-        tmp.as_file().sync_all().map_err(io_error)?;
-        tmp.persist(dir.join("catalog.json"))
-            .map_err(|e| io_error(e.error))?;
+    let changed = !models.is_empty() || !systems.is_empty();
+    Ok((
+        json!({"models": models, "systems": systems, "skipped": skipped}),
+        changed,
+    ))
+}
+
+pub fn delete(kind: &str, name: &str, expected: Option<&Value>) -> Result<Value> {
+    let is_model = match kind {
+        "model" => true,
+        "system" => false,
+        _ => return Err("配置类型须为 model 或 system".into()),
+    };
+    let folded = name.to_lowercase();
+    if is_builtin(is_model, &folded) {
+        return Err(format!("{name} 是内置配置或别名，只能删除已导入的配置"));
     }
-    Ok(json!({"models": models, "systems": systems, "skipped": skipped}))
+    update(|store| {
+        let entries = if is_model {
+            &mut store.models
+        } else {
+            &mut store.systems
+        };
+        let (key, current) = entries
+            .iter()
+            .find(|(key, _)| key.to_lowercase() == folded)
+            .ok_or_else(|| format!("找不到已导入的配置 {name}"))?;
+        if expected.is_some_and(|v| key != name || v != current) {
+            return Err(format!("{name} 已被其他用户更改，请重新选择后删除"));
+        }
+        let key = key.clone();
+        entries.remove(&key);
+        Ok((json!({"kind":kind,"name":key}), true))
+    })
 }

@@ -31,6 +31,7 @@ python scripts/verify_components.py --reference "$GENZ_REFERENCE" --repeat 11 --
 ```
 
 - `verify.py --catalog-only` 检查模型配置、名称和别名、硬件目录，以及 88 个模型在 prefill、decode、chunked 时生成的 CSV 图。比较算子顺序、类型、维度、驻留、重复计数和 einsum 字典，数字文本按其数值解析。
+- MoE 图的历史对照显式传入原 Python 路径实际使用的专家宽度、层频率与共享专家数。部署估算由 `cargo test --test catalog_import --test deployment` 按张量维度核算，覆盖 GLM 示例的 Attention TP4、MoE TP1、EP16 共享 16 卡与 W4A8C8 显存，另测独立 MoE TP、CP、非均分 PP、PD 传输及 MTP 的接受、拒绝、权重驻留和短输出。前端检查覆盖 PD 双池卡数、MTP 接受率控件与首 token 后输出速度。
 - `--matrix` 对全部模型运行三个阶段，在不同模型间轮换使用 13 个硬件预设。264 次执行中 258 次返回结果，6 次双方均拒绝。后者来自完整 prefill/decode 对多种周期层组合的限制。脚本同时比较模型表、汇总、延迟、吞吐、运行时间分解和卸载状态。
 - `--parallel-matrix` 再对 88 个模型轮换 TP 1/2/4、PP 2/3、兼容的 EP 1/2、批量 1/4/13 和精度。该组另有 258 个有效结果和 6 个双方均拒绝的组合，有效结果的最低加速比为 42.96×。两组矩阵合计 516 个完整数值对照。
 - 另有 21 个固定场景覆盖稠密、MoE、DeepSeek、Mamba、8 种精度、GEAR、投机推理、异构草稿模型、卸载和并行。检查能耗、并行搜索、Pareto 前沿和最小系统规模。浮点容差为相对 `1e-10`、绝对 `1e-12`，字符串、记录键和列表顺序须匹配。

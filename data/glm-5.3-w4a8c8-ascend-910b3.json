@@ -1,0 +1,36 @@
+{
+  "models": [
+    {
+      "model": "GLM-5.3 (W4A8C8 目标，仅结构)",
+      "default_precision": "w4a8c8",
+      "w4a8c8_compute_dtype": "fp16",
+      "vocab_size": 154880,
+      "max_model_len": 1048576,
+      "hidden_size": 6144,
+      "num_decoder_layers": 78,
+      "num_attention_heads": 64,
+      "num_key_value_heads": 64,
+      "head_dim": 192,
+      "hidden_act": "silu",
+      "num_ffi": 2,
+      "intermediate_size": 12288,
+      "ffn_implementation": "deepseek",
+      "first_k_dense_replace": 3,
+      "moe_layer_freq": 1,
+      "num_experts": 256,
+      "expert_top_k": 8,
+      "moe_intermediate_size": 2048,
+      "n_shared_experts": 1,
+      "shared_expert_intermediate_size": 2048
+    }
+  ],
+  "systems": [
+    {
+      "name": "Ascend-910B3-64GiB-HCCS",
+      "Flops": 313,
+      "Memory_size": 64,
+      "Memory_BW": 1490.116119,
+      "ICN": 26.077032
+    }
+  ]
+}

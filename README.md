@@ -31,13 +31,25 @@ python -m pip install '.[website]'
 python -m streamlit run Website/pages/5_Deployment.py --server.address 0.0.0.0 --server.port 8501
 ```
 
-侧栏可选模型、精度、输入与输出长度、并发采样点、加速器型号以及 TP / EP / PP / CP。选择 **PD 分离** 后，可单独设置 Decode 资源池和两池之间的有效总带宽。每个池使用一份模型副本，占用 TP × EP × PP × CP 张卡。更改参数后，页面自动刷新三条折线和逐点明细。超出显存的点显示失败原因。
+侧栏可选模型、精度、输入与输出长度、并发采样点、硬件以及并行度。每个流水段内，Attention 和路由专家共用物理卡，分别按 **Attention TP × CP** 和 **MoE TP × EP** 分组。自动模式取两种组大小的最小公倍数作为每段卡数。手动指定 Attention DP 时，每段卡数为 Attention TP × CP × DP，必须能组成完整的专家组。每池卡数为每段卡数乘以 PP。页面显示两种分组的副本数、三条性能曲线和逐点明细。
 
-每个点模拟一批同时到达、长度相同的请求，采用单束解码和单批 PP 调度。首 token 在 Prefill 完成时返回。后续 token 的平均耗时由首、末 Decode 步估算，末步使用最长 KV 检查容量。PD 分离会把整批提示词的逻辑 KV 字节数除以跨池有效总带宽，将传输时间均摊进 TPOT。只生成一个 token 时，TPOT 留空，KV 传输为零。
+例如 Attention TP4、MoE TP1、EP16、CP1、PP1 每池用 16 张卡，Attention 形成 4 个 TP4 副本，专家形成 1 个 EP16 组。并发 16 时每个 Attention 副本处理 4 条请求。CP 改为 2 时仍用 16 张卡，此时每个副本用 8 张卡，Attention DP 为 2。选择 **PD 分离** 可独立设置两池，相同的 16 卡配置共用 32 张物理卡。
 
-**输出吞吐量（tok/s）** = 1000 × 并发数 × 输出长度 ÷ [TTFT + (输出长度 − 1) × TPOT]，延迟以 ms 计。此口径描述单批端到端吞吐，未模拟服务队列、连续批处理或跨批次的 PD 重叠。CP 使用分片 KV、Prefill 查询 AllGather 与部分注意力结果归并的解析估算。显存检查沿用 GenZ 的权重与 KV 容量模型。
+**单卡 HBM、带宽与算力** 随并发数绘制 Prefill 和 Decode 的峰值容量需求、平均 HBM 读写带宽及硬件上限。容量取最重流水段的权重与 KV 之和，Decode 包含末步上下文。超容量点保留所需 GiB，未运行阶段留空。带宽按每个流水段代表卡的片外读写字节除以该段执行时间，取各段最大值。计入段内集合通信耗时，片上访问、未激活专家和通信链路的字节不计入 HBM 流量。PD 分离还展示整池交接数据量除以首 token 后总时间的平均链路带宽。所有曲线均为模型估算。
 
-同一计算也可通过 JSON 接口复用。省略 `decode` 使用共置部署。传入 `decode` 时还需提供 `link_gib_s`。
+单卡算力图可切换有效算力（TFLOP/s）与峰值利用率（%）。每段按代表卡实际参与的算子运算量除以该段执行时间，一次乘加计 2 次运算，再取各段最高值。MTP 按预计执行轮数累计运算量和耗时。分母包含段内访存、通信耗时，跨池交接单独计量。利用率使用该资源池在当前计算精度下的模型峰值，GLM-5.3 W4A8C8 使用 FP16 峰值。
+
+**算子耗时对照** 在每个阶段的一张折线图中展示所选算子和通信项，共用并发度横轴和耗时纵轴。悬停在某个并发点可同时查看各条曲线的耗时和阶段占比，点击图例可隐藏或恢复曲线。Prefill 按整批累计，Decode 按每个后续输出 token 均摊，MTP 使用与 TPOT 相同的期望轮数加权。各项相加分别得到 TTFT 和 TPOT，后者包含 PD 交接。JSON `deployment_sweep` 的 `stages.prefill` 和 `stages.decode` 提供分阶段的容量、带宽与 `operators_ms`。
+
+每个点模拟一批同时到达、长度相同的请求，采用单束解码和单批 PP 调度。首 token 在 Prefill 完成时返回。常规解码按首、末 Decode 步的平均耗时估算，末步使用最长 KV 检查容量。PD 分离会把整批提示词的逻辑 KV 字节数除以跨池有效总带宽，将一次传输的时间均摊进 TPOT。只生成一个 token 时，TPOT 留空，跨池传输为零。
+
+勾选 **启用 MTP 多 token 预测** 后，可设置每轮额外候选数（1–8）和每个候选在其前缀已接受条件下的接受率。预测模块串行提议候选，主模型一次验证多个位置。完整一轮的期望输出为 `1 + p + … + p^k`，其中 `p` 是条件接受率，`k` 是候选数。估算器按剩余输出长度缩短最后的验证，明细展示每条请求的预计轮数和平均每轮输出。接受率低时，提议和验证开销可以使 TPOT 增大。
+
+MTP 估算采用一个可复用的预测块，按主模型末层的结构加上融合投影计算，复用嵌入和输出头。预测块计入最后一个流水段的显存，跨流水段复用嵌入需要在末段保留副本。启用提议时还会计入 Prefill 的预测块计算和 KV、Decode 的提议与验证，以及 PD 交接时的额外 KV 和末个隐藏状态。只需生成一至两个 token 时保留预测块权重并跳过提议。接受率初值 80% 是可调的场景假设，估算未模拟同批各请求接受长度不同产生的调度开销。
+
+页面的 **首 token 后输出速度（tok/s）** = 并发数 × 1000 ÷ TPOT（ms/token），表示首 token 返回后整批请求的合计生成速度。只生成一个 token 时该指标留空。JSON 接口中的 `throughput_tok_s` 表示整批端到端输出吞吐，即总输出 token 数除以整批耗时（秒）。单批估算未模拟服务队列、连续批处理或跨批次的 PD 重叠。CP 使用分片 KV、Prefill 查询 AllGather 与部分注意力结果归并的解析估算。显存检查沿用 GenZ 的权重与 KV 容量模型。
+
+同一计算也可通过 JSON 接口复用。`deployment_sweep` 的 `tp` 表示 Attention TP，`moe_tp` 默认 1。省略 `attention_dp` 时自动分组，已有部署请求也按新分组计算。省略 `decode` 使用共置部署，传入 `decode` 时还需提供 `link_gib_s`。MTP 默认关闭，在请求顶层传入 `"mtp":{"draft_tokens":1,"acceptance_rate":0.8}` 即可开启。结果中 `prefill_layout` 和独立池的 `decode_layout` 给出各池卡数及分组，`post_first_token_tok_s` 为页面显示的首 token 后输出速度。
 
 ```bash
 ./target/release/genz --json '{"command":"deployment_sweep","model":"meta-llama/Llama-3.1-8B","bits":"bf16","input_tokens":1024,"output_tokens":128,"concurrency":[1,8,32],"prefill":{"system":"H100_GPU","tp":1,"ep":1,"pp":1,"cp":1},"decode":{"system":"A100_80GB_GPU","tp":2,"ep":1,"pp":1,"cp":1},"link_gib_s":50}'
@@ -46,6 +58,12 @@ python -m streamlit run Website/pages/5_Deployment.py --server.address 0.0.0.0 -
 ### 导入模型与设备
 
 展开部署页侧栏的 **导入模型与设备**，下载 JSON 示例，修改后上传并点击 **导入配置**。文件可以只包含 `models` 或 `systems`，也可以在两个数组中分别放入多条配置。导入完成后，页面会选中新加入的首个模型和首个 Prefill 设备。Decode 设备可单独选择。示例内的设备参数仅用于演示。见 [可直接导入的示例](data/import-example.json)。
+
+模型可用 `"default_precision": "w4a8c8"` 设置部署页和 JSON `model`、`deployment_sweep` 请求的默认精度。页面可手动改选，请求也可显式传入 `bits`。已导入的早期 GLM 示例会自动采用 W4A8C8。见 [GLM 结构与 910B3 配置](data/glm-5.3-w4a8c8-ascend-910b3.json)。
+
+GLM-5.3 的 W4A8C8 配置按 FP16 峰值算力估算 Prefill、Decode 和 MTP 的计算时间。矩阵权重按每元素 0.5 字节、激活和 KV 按每元素 1 字节计算访存、通信与容量。每个算子的耗时取计算、访存和通信时间的最大值。旧版 GLM 示例自动使用这一口径，无需重新导入。其他模型可在导入 JSON 中设置 `"w4a8c8_compute_dtype": "fp16"` 或 `"int8"`，默认使用 INT8。并发点明细列出每卡 Prefill 权重和 KV。估算未计量化元数据、算子工作区和框架预留，也未对特定 910B3 内核做实测校准。
+
+混合稠密与 MoE 的模型使用 `first_k_dense_replace` 指定开头的稠密层数，随后零起始层号能被 `moe_layer_freq` 整除的层为 MoE 层（默认频率为 1）。部署估算中，路由专家按 EP 分配，再按 MoE TP 切分 `moe_intermediate_size`。稠密 FFN 和共享专家按 Attention TP 切分。路由按均衡分派计算，布局转换的通信按专家分派与回收近似。PP 将连续模型层尽量均分，显存检查采用权重与 KV 合计最大的流水段。
 
 | 条目 | 必填字段 | 可选字段与单位 |
 |---|---|---|
@@ -62,6 +80,20 @@ python -m streamlit run Website/pages/5_Deployment.py --server.address 0.0.0.0 -
 ```
 
 默认保存到服务账号的用户数据目录，在 Linux 上为 `${XDG_DATA_HOME:-$HOME/.local/share}/rust-genz/catalog.json`。可在启动 Web 服务和 CLI 前设置同一 `GENZ_CATALOG_DIR`。同一服务的用户共享导入结果，其他已打开的页面在下次交互或刷新时可见，重启后仍然有效。同名同配置的重复导入会跳过。如果与内置名称或别名冲突，或同名条目的配置不同，整批导入会失败，并指出冲突条目。
+
+### 删除已导入配置
+
+在部署页侧栏展开 **删除已导入配置**，选中冲突的模型或设备，核对名称后点击 **确认删除**。删除范围是共享目录中的单个条目。随后可在 **导入模型与设备** 中上传同名新配置，性能曲线会按新参数计算。内置名称及其别名为保留名称，遇到这类冲突时请修改导入文件中的名称。
+
+命令行可列出共享目录中的自定义配置，并按类型和名称删除单项。下面的名称来自导入示例。
+
+```bash
+./target/release/genz --list-imported
+./target/release/genz --delete model 'lab/Demo-Decoder'
+./target/release/genz --delete system 'Lab-Accelerator'
+```
+
+JSON 接口支持 `{"command":"imported_catalog"}` 和 `{"command":"delete_catalog","kind":"system","name":"Lab-Accelerator"}`。可将查询得到的配置对象作为 `expected` 传入。服务会在删除前核对完整名称和配置内容，发现条目已变更时提示重新选择。
 
 ## 项目结构与计算口径
 

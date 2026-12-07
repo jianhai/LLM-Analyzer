@@ -177,15 +177,37 @@ def cold_start():
     assert after <= before, "cold-start wall time regressed"
 
 
-def suite(run):
-    catalog = run({"command": "catalog"})
+def suite(engine):
+    catalog = engine({"command": "catalog", "builtin_only": True})
+    # Match the geometry that the original emitter actually used when comparing
+    # two implementations of the same graph. Corrected shapes have separate
+    # hand-calculated regression cases in tests/catalog_import.rs and deployment.rs.
+    legacy_shapes = {}
+    for name, cfg in catalog["configs"].items():
+        if cfg["num_experts"] <= 1:
+            continue
+        for stage in ("prefill", "decode", "chunked"):
+            shape = dict(cfg, first_k_dense_replace=None, moe_layer_freq=None)
+            if stage != "chunked" or cfg["ffn_implementation"] != "deepseek":
+                shape.update(moe_intermediate_size=cfg["intermediate_size"],
+                             n_shared_experts=0, ffn_implementation="default")
+            if shape != cfg:
+                legacy_shapes[name, stage] = shape
+
+    def run(request):
+        name = request.get("model")
+        if isinstance(name, str) and request.get("command", "model") in ("generate", "model"):
+            key = catalog["aliases"].get(name.lower()), request.get("stage", "prefill")
+            if key in legacy_shapes:
+                request = dict(request, model=legacy_shapes[key])
+        return engine(request)
     assert len(catalog["configs"]) == len(MODEL_DICT.list_models())
     for name in MODEL_DICT.models:
         cfg = run({"command": "config", "model": name.swapcase()})
         compare(
             cfg, json.loads(json.dumps(vars(py.get_configs(name)), default=vars)), name
         )
-    compare(run({"command": "systems"}), system_configs)
+    compare(run({"command": "systems", "builtin_only": True}), system_configs)
     with tempfile.TemporaryDirectory() as tmp:
         import ast
 

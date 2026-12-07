@@ -43,9 +43,24 @@ pub fn execute(q: &Value) -> Result<Value> {
     }
     let cmd = q["command"].as_str().unwrap_or("model");
     match cmd {
+        "catalog" if q["builtin_only"] == true => return Ok(config::CATALOG.clone()),
+        "systems" if q["builtin_only"] == true => return Ok(config::SYSTEMS.clone()),
         "catalog" => return crate::registry::catalog(),
         "systems" => return crate::registry::systems(),
+        "imported_catalog" => return Ok(json!(crate::registry::extensions()?)),
         "import_catalog" => return crate::registry::import(&q["bundle"]),
+        "delete_catalog" => {
+            return crate::registry::delete(
+                q["kind"]
+                    .as_str()
+                    .ok_or("缺少配置类型 kind（model 或 system）")?,
+                q["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("缺少配置名称 name")?,
+                q.get("expected"),
+            );
+        }
         "deployment_sweep" => return crate::deployment::sweep(q),
         "config" => return config::model_config(&q["model"]),
         "npu" => return Ok(json!(Npu::resolve(&q["system_name"])?)),
@@ -55,9 +70,14 @@ pub fn execute(q: &Value) -> Result<Value> {
             return Ok(json!(n));
         }
         "precision" => {
-            return Ok(json!(config::precision(
-                q["bits"].as_str().ok_or("Expected bits")?
-            )?));
+            let bits = q["bits"].as_str().ok_or("Expected bits")?;
+            let compute = if bits.eq_ignore_ascii_case("w4a8c8") && !q["model"].is_null() {
+                config::Model::resolve(&q["model"])?.w4a8c8_compute_dtype
+            } else {
+                None
+            };
+            let p = config::tensor_precision_with_compute(bits, compute)?;
+            return Ok(json!([p.compute_cost, p.activation_bytes]));
         }
         "collective" => {
             let s = Npu::resolve(&q["system_name"])?;
@@ -206,6 +226,12 @@ pub fn execute(q: &Value) -> Result<Value> {
     if cmd == "generate" && q["scope"] == "layer" && q["stage"] == "decode" {
         defaults(&mut args, json!({"output_tokens":32}));
     }
+    if cmd == "model" && args.get("bits").is_none() && !args["model"].is_null() {
+        let model = config::model_config(&args["model"])?;
+        if let Some(default) = model.get("default_precision") {
+            args["bits"] = default.clone();
+        }
+    }
     let r: Request = serde_json::from_value(args).map_err(|e| e.to_string())?;
     match cmd {
         "model" => inference::model(&r),
@@ -240,6 +266,12 @@ pub fn execute(q: &Value) -> Result<Value> {
             } else {
                 Npu::default()
             };
+            if let Some(bits) = q["bits"].as_str() {
+                s.bits = bits.to_owned();
+            }
+            if !q["model"].is_null() {
+                s.apply_model_compute_dtype(&r.model)?;
+            }
             crate::backend::configure(&mut s)?;
             let options = analysis::Options {
                 batch: r.batch_size,

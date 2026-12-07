@@ -12,7 +12,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "genz [request.json | --json JSON | --stream | --import bundle.json]\nReads one JSON request from stdin by default. See README.md for commands and fields."
+            "genz [request.json | --json JSON | --stream | --import bundle.json | --list-imported | --delete model|system NAME]\nReads one JSON request from stdin by default. See README.md for commands and fields."
         );
         return Ok(());
     }
@@ -36,6 +36,10 @@ fn run() -> Result<()> {
             s
         }
         [flag, s] if flag == "--json" => s.clone(),
+        [flag] if flag == "--list-imported" => json!({"command":"imported_catalog"}).to_string(),
+        [flag, kind, name] if flag == "--delete" => {
+            json!({"command":"delete_catalog", "kind":kind, "name":name}).to_string()
+        }
         [flag, path] if flag == "--import" => {
             let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
             let bundle: Value =

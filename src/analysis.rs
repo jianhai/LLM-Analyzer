@@ -1,7 +1,7 @@
 //! Operator shapes, roofline evaluation and repeat-aware reports.
 use crate::{
     Result,
-    config::{Npu, precision},
+    config::{Npu, precision, tensor_precision_with_compute},
     graph::Layer,
 };
 use serde_json::{Value, json};
@@ -184,6 +184,14 @@ pub struct Options {
     pub profile: bool,
 }
 pub fn analyze(layers: &[Layer], s: &Npu, opt: Options) -> Result<Table> {
+    analyze_rows(layers, s, opt, false)
+}
+
+pub(crate) fn analyze_with_hbm(layers: &[Layer], s: &Npu, opt: Options) -> Result<Table> {
+    analyze_rows(layers, s, opt, true)
+}
+
+fn analyze_rows(layers: &[Layer], s: &Npu, opt: Options, report_hbm: bool) -> Result<Table> {
     if layers.is_empty() || opt.batch == 0 || opt.beam == 0 {
         return Err("Expected nonempty graph and positive batch/beam sizes".into());
     }
@@ -203,7 +211,11 @@ pub fn analyze(layers: &[Layer], s: &Npu, opt: Options) -> Result<Table> {
         } else {
             opt.batch
         };
-        rows.push(operator_row(l, b, s, opt, None, None)?);
+        let (mut row, hbm_bytes) = operator_metrics(l, b, s, opt, None, None)?;
+        if report_hbm {
+            row["HBM bytes"] = json!(hbm_bytes);
+        }
+        rows.push(row);
     }
     if !stack.is_empty() {
         return Err("Unmatched Repeat".into());
@@ -219,13 +231,32 @@ pub fn operator_row(
     tensor_override: Option<&[Vec<u64>; 3]>,
     pins: Option<[bool; 3]>,
 ) -> Result<Value> {
+    Ok(operator_metrics(l, b, s, opt, tensor_override, pins)?.0)
+}
+
+fn operator_metrics(
+    l: &Layer,
+    b: u64,
+    s: &Npu,
+    opt: Options,
+    tensor_override: Option<&[Vec<u64>; 3]>,
+    pins: Option<[bool; 3]>,
+) -> Result<(Value, f64)> {
     let mut shape = shape(l, b)?;
     if let Some(tensors) = tensor_override {
         shape.tensors = tensors.clone();
     }
-    let (cost, bytes) = precision(&s.bits)?;
+    let p = tensor_precision_with_compute(&s.bits, s.w4a8c8_compute_dtype)?;
+    let bytes = p.activation_bytes;
     let elements = shape.tensors.each_ref().map(|dims| product(dims));
     let mut sizes = elements.map(|e| e * bytes);
+    sizes[1] = elements[1]
+        * match l.kind {
+            0..=3 | 11 => p.weight_bytes,
+            4 | 5 | 9 | 10 => p.kv_bytes,
+            _ => bytes,
+        };
+    let uncompressed_total = sizes.iter().sum::<f64>();
     let kind = kind_name(l.kind)?;
     if let (Some(gear), "Logit" | "Attend") = (&s.gear_params, kind) {
         let dims = &shape.tensors[1];
@@ -245,8 +276,9 @@ pub fn operator_row(
     let ops = if opt.profile { macs } else { macs * 2. };
     let mut row = json!({"Layer Name":l.name,"Op Type":kind,"Dimension":shape.dimension});
     let intensity = if total > 0. { ops / total } else { 0. };
+    let mut hbm_bytes = 0.;
     if !opt.profile {
-        let ideal = macs * cost / (s.flops * 1e12 / 2.);
+        let ideal = macs * 2. / (p.peak_tflops(s.flops) * 1e12);
         let compute =
             crate::backend::compute(s, l, b, ideal, &shape.dimension)? / s.compute_efficiency;
         let mut on = match l.residency {
@@ -272,6 +304,12 @@ pub fn operator_row(
         let memory = if compute == 0. || s.compute_engine == "profiled-ops" {
             0.
         } else {
+            hbm_bytes = sizes
+                .iter()
+                .zip(on)
+                .filter(|(_, resident)| !resident)
+                .map(|(size, _)| size)
+                .sum();
             (0..3)
                 .map(|i| {
                     sizes[i]
@@ -322,15 +360,13 @@ pub fn operator_row(
             row[format!("{name} cycle")] = json!(seconds * s.frequency * 1e6);
         }
         row["Compute Utilization"] = json!(frac(ideal));
-        row["Memory Utilization"] = json!(frac(
-            elements.iter().sum::<f64>() * bytes / (s.offchip_mem_bw * GIB)
-        ));
+        row["Memory Utilization"] = json!(frac(uncompressed_total / (s.offchip_mem_bw * GIB)));
         row["Communication Utilization"] = json!(frac(comm));
     } else {
         row["Op Intensity"] = json!(intensity);
         put_sizes(&mut row, ops, sizes)
     }
-    Ok(row)
+    Ok((row, hbm_bytes))
 }
 
 #[derive(serde::Serialize)]
@@ -390,7 +426,7 @@ pub(crate) fn number(row: &Value, key: &str) -> Result<f64> {
         .as_f64()
         .ok_or_else(|| format!("Missing or non-numeric column {key}"))
 }
-fn visit(rows: &[Value], mut f: impl FnMut(&Value, f64) -> Result<()>) -> Result<()> {
+pub(crate) fn visit(rows: &[Value], mut f: impl FnMut(&Value, f64) -> Result<()>) -> Result<()> {
     let mut stack = vec![];
     let mut mul = 1.;
     for row in rows {
@@ -580,4 +616,38 @@ pub fn energy(rows: &[Value], power: f64, shares: [f64; 4]) -> Result<f64> {
         Ok(())
     })?;
     Ok(sum / 3.6e9)
+}
+
+#[cfg(test)]
+mod hbm_tests {
+    use super::*;
+
+    #[test]
+    fn hbm_counts_only_transferred_tensors_with_their_own_precision() {
+        let s = Npu {
+            bits: "w4a8c8".into(),
+            ..Default::default()
+        };
+        let layers = [
+            Layer::gemm("all tensors off chip", 4, 3, 8, 0),
+            Layer::gemm("weights off chip", 4, 3, 8, 5),
+            Layer::gemm("inactive", 4, 0, 8, 5),
+            Layer::sync("AR", 3, 8, 2, 1),
+        ];
+        let rows = analyze_with_hbm(
+            &layers,
+            &s,
+            Options {
+                batch: 2,
+                beam: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let traffic: Vec<_> = rows
+            .iter()
+            .map(|row| row["HBM bytes"].as_f64().unwrap())
+            .collect();
+        assert_eq!(traffic, [48. + 16. + 24., 16., 0., 0.]);
+    }
 }

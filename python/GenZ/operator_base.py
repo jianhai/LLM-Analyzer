@@ -227,8 +227,10 @@ class Operator:
 
     def get_operators_size(self, system):
         a, w, out = self.get_sz_list()
-        element = system.get_bit_multiplier("M")
-        if self.dim[-1] in (4, 5, 9, 10):
+        element = system.get_bit_multiplier("M", data="a")
+        if self.dim[-1] in (0, 1, 2, 3, 11):
+            weight_element = system.get_bit_multiplier("M", data="w")
+        elif self.dim[-1] in (4, 5, 9, 10):
             cache = "k" if self.dim[-1] in (4, 9) else "v"
             weight_element = system.get_bit_multiplier(
                 "M", data=cache, operators=self.input_w
@@ -241,7 +243,10 @@ class Operator:
         return sum(self.get_operators_size(system))
 
     def get_ideal_memory_time(self, system):
-        size = self.get_num_data() * system.get_bit_multiplier("M")
+        if system.bits.lower() == "w4a8c8":
+            size = self.get_effective_num_data(system)
+        else:
+            size = self.get_num_data() * system.get_bit_multiplier("M")
         return size / system.offchip_mem_bw, size / system.onchip_mem_bw
 
     def get_ideal_compute_time(self, system):

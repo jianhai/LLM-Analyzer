@@ -6,6 +6,7 @@ import json
 
 class NPU(object):
     compute_multiplier = {
+        "w4a8c8": 0.5,
         "int8": 0.5,
         "bf16": 1,
         "f32": 2,
@@ -16,6 +17,7 @@ class NPU(object):
         "fp4": 0.25,
     }
     mem_multiplier = {
+        "w4a8c8": 1,
         "int8": 1,
         "bf16": 2,
         "f32": 4,
@@ -51,6 +53,7 @@ class NPU(object):
         network_config=None,
         gear_params=None,
         system_name=None,
+        w4a8c8_compute_dtype=None,
     ):
 
         if unit is None:
@@ -98,6 +101,7 @@ class NPU(object):
         self.num_nodes = num_nodes
         self.topology = topology
         self.bits = bits
+        self.w4a8c8_compute_dtype = w4a8c8_compute_dtype
         self.parallelism_hierarchy = parallelism_hierarchy  ## TP{1}_EP{1}_PP{1}
         self.network_config = network_config
         if gear_params:
@@ -168,9 +172,14 @@ class NPU(object):
         return self.on_chip_mem_left_size
 
     def get_bit_multiplier(self, type="C", data="w", operators=None):
+        bits = self.bits.lower()
         if type == "C":
-            return self.compute_multiplier[self.bits]
+            if bits == "w4a8c8" and self.w4a8c8_compute_dtype == "fp16":
+                return 1
+            return self.compute_multiplier[bits]
         elif type == "M":
+            if bits == "w4a8c8" and data == "w":
+                return 0.5
             if self.quantization_type == "gear":
                 if data == "k" or data == "v":
                     # print(
@@ -181,17 +190,17 @@ class NPU(object):
 
                     return (
                         self.mem_multiplier[self.gear_b]
-                        + (self.gear_s / 100) * self.mem_multiplier[self.bits]
+                        + (self.gear_s / 100) * self.mem_multiplier[bits]
                         + (
                             (np.prod(operators[:-2]) / np.prod(operators))
                             * (
                                 operators[-2] * self.gear_r
                                 + operators[-1] * self.gear_r
                             )
-                            * self.mem_multiplier[self.bits]
+                            * self.mem_multiplier[bits]
                         )
                     )
-            return self.mem_multiplier[self.bits]
+            return self.mem_multiplier[bits]
 
     def _wire(self):
         # Rust NPU inputs use TFLOP/s, MiB, GiB/s, MHz and microseconds.
@@ -205,6 +214,7 @@ class NPU(object):
             off_chip_mem_size=self.off_chip_mem_size / mb,
             external_mem_bw=self.external_mem_bw / gb,
             bits=self.bits,
+            w4a8c8_compute_dtype=self.w4a8c8_compute_dtype,
             profiled_bits=getattr(self, "_profiled_bits", None),
             interchip_link_bw=self.interchip_link_bw / gb,
             interchip_link_latency=self.interchip_link_latency * 1e6,

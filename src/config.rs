@@ -8,18 +8,23 @@ pub static CATALOG: LazyLock<Value> =
 pub static SYSTEMS: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/systems.json")).unwrap());
 
+pub(crate) fn apply_legacy_glm_defaults(cfg: &mut Value) {
+    if cfg["model"] == "GLM-5.3 (W4A8C8 目标，仅结构)" {
+        let fields = cfg.as_object_mut().unwrap();
+        fields.entry("default_precision").or_insert(json!("w4a8c8"));
+        fields
+            .entry("w4a8c8_compute_dtype")
+            .or_insert(json!("fp16"));
+    }
+}
+
 pub fn model_config(input: &Value) -> Result<Value> {
     if let Some(name) = input.as_str() {
         let folded = name.to_lowercase();
         if let Some(key) = CATALOG["aliases"][&folded].as_str() {
             return Ok(CATALOG["configs"][key].clone());
         }
-        return crate::registry::extensions()?
-            .models
-            .into_iter()
-            .find(|(key, _)| key.to_lowercase() == folded)
-            .map(|(_, config)| config)
-            .ok_or_else(|| format!("Unknown model {name}"));
+        return crate::registry::extensions()?.model(name).cloned();
     }
     let mut cfg = json!({"model":"dummy","vocab_size":32000,"max_model_len":128000,"hidden_size":4096,
         "intermediate_size":11008,"num_ffi":1,"num_decoder_layers":32,"num_encoder_layers":0,"num_attention_heads":32,
@@ -94,6 +99,7 @@ pub fn model_config(input: &Value) -> Result<Value> {
             ])
             .collect::<Vec<_>>()
     );
+    apply_legacy_glm_defaults(&mut cfg);
     Ok(cfg)
 }
 
@@ -119,6 +125,7 @@ fn positive(v: &Value, key: &str) -> Result<u64> {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Model {
     pub model: String,
+    pub w4a8c8_compute_dtype: Option<W4a8c8ComputeDtype>,
     pub vocab_size: u64,
     pub hidden_size: u64,
     pub intermediate_size: u64,
@@ -130,6 +137,8 @@ pub struct Model {
     pub num_experts: u64,
     pub expert_top_k: u64,
     pub n_shared_experts: u64,
+    pub first_k_dense_replace: Option<u64>,
+    pub moe_layer_freq: Option<u64>,
     pub moe_intermediate_size: u64,
     pub shared_expert_intermediate_size: u64,
     pub ffn_implementation: String,
@@ -171,6 +180,8 @@ pub struct Npu {
     pub interchip_link_bw: f64,
     pub interchip_link_latency: f64,
     pub bits: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub w4a8c8_compute_dtype: Option<W4a8c8ComputeDtype>,
     pub profiled_bits: Option<String>,
     pub gear_params: Option<Gear>,
     pub compute_engine: String,
@@ -207,6 +218,7 @@ impl Default for Npu {
             interchip_link_bw: 25.,
             interchip_link_latency: 1.9,
             bits: "bf16".into(),
+            w4a8c8_compute_dtype: None,
             profiled_bits: None,
             gear_params: None,
             compute_engine: "GenZ".into(),
@@ -223,17 +235,21 @@ impl Default for Npu {
 }
 
 impl Npu {
+    pub fn apply_model_compute_dtype(&mut self, model: &Value) -> Result<()> {
+        if self.bits.eq_ignore_ascii_case("w4a8c8") {
+            self.w4a8c8_compute_dtype = Model::resolve(model)?.w4a8c8_compute_dtype;
+        }
+        Ok(())
+    }
+
     pub fn resolve(input: &Value) -> Result<Self> {
         let imported;
         let config = if let Some(name) = input.as_str() {
             if let Some(spec) = SYSTEMS.get(name) {
                 spec
             } else {
-                imported = crate::registry::extensions()?
-                    .systems
-                    .remove(name)
-                    .ok_or_else(|| format!("Unknown system {name}"))?;
-                &imported
+                imported = crate::registry::extensions()?;
+                imported.system(name)?
             }
         } else {
             input
@@ -304,9 +320,47 @@ pub fn offload_bandwidth(required: f64, capacity: f64, bandwidth: f64, external:
     required / (capacity / bandwidth).max((required - capacity) / external)
 }
 
-/// (relative compute cost, bytes per element)
-pub fn precision(bits: &str) -> Result<(f64, f64)> {
-    Ok(match bits {
+/// Roofline cost relative to BF16 and packed bytes per tensor element.
+pub struct TensorPrecision {
+    pub compute_cost: f64,
+    pub weight_bytes: f64,
+    pub activation_bytes: f64,
+    pub kv_bytes: f64,
+}
+
+impl TensorPrecision {
+    pub fn peak_tflops(&self, base_tflops: f64) -> f64 {
+        base_tflops / self.compute_cost
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum W4a8c8ComputeDtype {
+    Int8,
+    Fp16,
+}
+
+pub fn tensor_precision(bits: &str) -> Result<TensorPrecision> {
+    tensor_precision_with_compute(bits, None)
+}
+
+pub fn tensor_precision_with_compute(
+    bits: &str,
+    compute: Option<W4a8c8ComputeDtype>,
+) -> Result<TensorPrecision> {
+    if bits.eq_ignore_ascii_case("w4a8c8") {
+        return Ok(TensorPrecision {
+            compute_cost: match compute.unwrap_or(W4a8c8ComputeDtype::Int8) {
+                W4a8c8ComputeDtype::Fp16 => 1.,
+                W4a8c8ComputeDtype::Int8 => 0.5,
+            },
+            weight_bytes: 0.5,
+            activation_bytes: 1.,
+            kv_bytes: 1.,
+        });
+    }
+    let (compute_cost, bytes) = match bits {
         "bf16" => (1., 2.),
         "f32" | "fp32" => (2., 4.),
         "int8" | "fp8" => (0.5, 1.),
@@ -314,7 +368,19 @@ pub fn precision(bits: &str) -> Result<(f64, f64)> {
         "int4" | "fp4" => (0.25, 0.5),
         "int2" => (0.125, 0.25),
         _ => return Err(format!("Unknown precision {bits}")),
+    };
+    Ok(TensorPrecision {
+        compute_cost,
+        weight_bytes: bytes,
+        activation_bytes: bytes,
+        kv_bytes: bytes,
     })
+}
+
+// Preserve the pair returned by the original precision API.
+pub fn precision(bits: &str) -> Result<(f64, f64)> {
+    let p = tensor_precision(bits)?;
+    Ok((p.compute_cost, p.activation_bytes))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -410,6 +476,7 @@ impl Request {
             s.profiled_bits = Some(s.bits.clone());
         }
         s.bits = self.bits.clone();
+        s.apply_model_compute_dtype(&self.model)?;
         s.compute_efficiency = self.system_eff;
         s.memory_efficiency = self.system_eff;
         s.collective_strategy = self.collective_strategy.clone();

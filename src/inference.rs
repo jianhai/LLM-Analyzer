@@ -2,7 +2,7 @@ use crate::{
     Result,
     analysis::{self as a, LATENCY, Options},
     config::{Model, Npu, Request},
-    graph::generate,
+    graph::{generate, generate_with_stage_ends},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -61,7 +61,7 @@ pub fn model(r: &Request) -> Result<Value> {
 }
 
 pub(crate) fn model_at_batch(r: &Request, batch: u64) -> Result<Value> {
-    let layers = generate(r, "full")?;
+    let (layers, stage_ends) = generate_with_stage_ends(r, "full")?;
     let mut s = r.system()?;
     crate::backend::configure(&mut s)?;
     let beam = if r.stage == "decode" { r.beam_size } else { 1 };
@@ -74,35 +74,50 @@ pub(crate) fn model_at_batch(r: &Request, batch: u64) -> Result<Value> {
         || s.collective_strategy != "GenZ";
     let mut rows = a::analyze(&layers, &s, opt)?;
     let mut summary = a::summary(&rows, opt.profile)?;
-    let required = footprint(&summary)? / r.pipeline_parallel as f64;
-    let offload = capacity(&mut s, required, r.model_offload, r.model_profiling)?;
-    if r.model_profiling {
-        return Ok(result_with_system(
-            r,
-            &s,
-            required,
-            offload,
-            json!({"model_df":rows,"summary_table":[summary]}),
-        ));
+    let mut weights = a::number(&summary, "Total Weights (MB)")? / r.pipeline_parallel as f64;
+    let mut kv = a::number(&summary, "KV Cache (MB)")? / r.pipeline_parallel as f64;
+    if !stage_ends.is_empty() {
+        let mut start = 0;
+        (weights, kv) = (0., 0.);
+        for end in stage_ends.into_iter().chain([rows.len()]) {
+            let stage = a::summary(&rows[start..end], true)?;
+            let w = a::number(&stage, "Total Weights (MB)")?;
+            let k = a::number(&stage, "KV Cache (MB)")?;
+            if w + k > weights + kv {
+                (weights, kv) = (w, k);
+            }
+            start = end;
+        }
     }
-    if opt.profile {
+    let required = weights + kv;
+    let offload = capacity(&mut s, required, r.model_offload, r.model_profiling).map_err(|e| {
+        format!(
+            "{e} (weights {weights:.2} MiB + KV {kv:.2} MiB, {})",
+            r.bits
+        )
+    })?;
+    if opt.profile && !r.model_profiling {
         opt.profile = false;
         rows = a::analyze(&layers, &s, opt)?;
         summary = a::summary(&rows, false)?
     }
-    let t = a::number(&summary, LATENCY)?;
-    let count = if r.stage == "chunked" {
-        r.prefill_kv_sizes.iter().map(|x| x[1]).sum::<u64>() + r.decode_kv_sizes.len() as u64
+    let result = if r.model_profiling {
+        json!({"model_df":rows,"summary_table":[summary]})
     } else {
-        r.batch_size
+        let t = a::number(&summary, LATENCY)?;
+        let count = if r.stage == "chunked" {
+            r.prefill_kv_sizes.iter().map(|x| x[1]).sum::<u64>() + r.decode_kv_sizes.len() as u64
+        } else {
+            r.batch_size
+        };
+        json!({"Latency":t,"Throughput":1000.*count as f64/t,"Runtime_breakdown":a::breakdown(&rows)?,"is_offload":offload,"model_df":rows,"summary_table":[summary]})
     };
-    Ok(result_with_system(
-        r,
-        &s,
-        required,
-        offload,
-        json!({"Latency":t,"Throughput":1000.*count as f64/t,"Runtime_breakdown":a::breakdown(&rows)?,"is_offload":offload,"model_df":rows,"summary_table":[summary]}),
-    ))
+    let mut out = result_with_system(r, &s, required, offload, result);
+    if r.return_system_state {
+        out["system_state"]["weights_mb"] = json!(weights);
+        out["system_state"]["kv_mb"] = json!(kv);
+    }
+    Ok(out)
 }
 
 pub fn expected_tokens(n: u64, x: f64) -> Result<f64> {
@@ -196,9 +211,11 @@ pub fn speculative(
         draft_layers = generate(&draft, "full")?
     }
     full_rows = a::analyze(&timed_full, &s, options(ub, 1, false))?;
+    let draft_npu = draft_system.as_mut().unwrap_or(&mut s);
+    draft_npu.apply_model_compute_dtype(&draft.model)?;
     draft_rows = a::analyze(
         &draft_layers,
-        draft_system.as_mut().unwrap_or(&mut s),
+        draft_npu,
         options(if decode { dub } else { ub }, 1, false),
     )?;
     let full_summary = a::summary(&full_rows, false)?;

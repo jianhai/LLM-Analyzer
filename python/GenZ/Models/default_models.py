@@ -1,6 +1,7 @@
 from math import ceil, lcm
 import inspect
 import sys
+from threading import Lock
 from typing import Optional
 from .model_quality import QualityMetricsCollection, QualityMetric
 from . import model_quality as quality_types
@@ -56,9 +57,12 @@ class ModelConfig:
         expert_layer_offset=0,
         expert_layer_period=1,
         model_quality: Optional[QualityMetricsCollection] = None,
+        w4a8c8_compute_dtype=None,
         **kwargs,
     ):
         self.model = model
+        if w4a8c8_compute_dtype is not None:
+            self.w4a8c8_compute_dtype = w4a8c8_compute_dtype
         self.vocab_size = vocab_size
         self.max_model_len = max_model_len  ## Maximum length of the model
         self.num_decoder_layers = num_decoder_layers
@@ -235,10 +239,41 @@ class ModelCollection:
         return str({name: str(config) for name, config in self.models.items()})
 
 
-_catalog = call("catalog")
+class _CatalogModels(ModelCollection):
+    _lock = Lock()
+
+    def __init__(self, models):
+        super().__init__(models)
+        self._imported = {}
+        self._refresh_imported()
+
+    def _refresh_imported(self):
+        current = call("imported_catalog")["models"]
+        for name in self._imported.keys() - current.keys():
+            self.remove_model(name)
+        for name, config in current.items():
+            if self._imported.get(name) != config:
+                model = object.__new__(ModelConfig)
+                vars(model).update(_restore(config.copy()))
+                self.add_model(model)
+        self._imported = current
+
+    def get_model(self, model_name):
+        with self._lock:
+            if model_name.lower() not in _catalog["aliases"]:
+                self._refresh_imported()
+            return super().get_model(model_name)
+
+    def list_models(self):
+        with self._lock:
+            self._refresh_imported()
+            return super().list_models()
+
+
+_catalog = call("catalog", builtin_only=True)
 _instances = {k: object.__new__(ModelConfig) for k in _catalog["configs"]}
 for k, cfg in _catalog["configs"].items():
     vars(_instances[k]).update(_restore(cfg))
-MODEL_DICT = ModelCollection(
+MODEL_DICT = _CatalogModels(
     {k: _instances[v] for k, v in _catalog.get("names", _catalog["aliases"]).items()}
 )

@@ -27,10 +27,10 @@ impl Layer {
             einsum: None,
         }
     }
-    fn gemm(name: &str, m: u64, n: u64, k: u64, res: u64) -> Self {
+    pub(crate) fn gemm(name: &str, m: u64, n: u64, k: u64, res: u64) -> Self {
         Self::new(name, [m, n, k, 1, 1], res, 3)
     }
-    fn sync(name: &str, length: u64, width: u64, nodes: u64, collective: u64) -> Self {
+    pub(crate) fn sync(name: &str, length: u64, width: u64, nodes: u64, collective: u64) -> Self {
         Self::new(name, [length, width, 1, 1, nodes], collective, 6)
     }
     fn repeat(count: u64, end: bool) -> Self {
@@ -151,7 +151,7 @@ pub fn embedding_rows(
     });
     std::iter::once(gemm).chain(sync)
 }
-fn embedding(m: &Model, r: &Request, tokens: u64, output: bool) -> Vec<Layer> {
+pub(crate) fn embedding(m: &Model, r: &Request, tokens: u64, output: bool) -> Vec<Layer> {
     embedding_rows(
         m.hidden_size,
         m.vocab_size,
@@ -164,7 +164,7 @@ fn embedding(m: &Model, r: &Request, tokens: u64, output: bool) -> Vec<Layer> {
     .collect()
 }
 
-fn attention(m: &Model, r: &Request, tokens: u64) -> Vec<Layer> {
+pub(crate) fn attention(m: &Model, r: &Request, tokens: u64) -> Vec<Layer> {
     let tp = r.tensor_parallel * r.expert_parallel;
     let sp = r.sequence_parallel;
     let h = m.num_attention_heads.div_ceil(tp).max(1);
@@ -198,7 +198,7 @@ fn attention(m: &Model, r: &Request, tokens: u64) -> Vec<Layer> {
                 ("Attend Pre", r.input_tokens / sp, 10),
                 ("Attend Suf", r.output_tokens, 5),
             ] {
-                add(name, h, 1, k, kv, 5, kind);
+                add(name, h, tokens, k, kv, 5, kind);
             }
         }
         _ => {
@@ -252,11 +252,11 @@ fn ffn(m: &Model, r: &Request, tokens: u64) -> Result<Vec<Layer>> {
     let decode = r.stage == "decode";
     let seq = if decode { 1 } else { tokens / sp };
     let res = if decode { 5 } else { 0 };
-    let deep = r.stage == "chunked" && m.ffn_implementation == "deepseek";
+    let deep = m.ffn_implementation == "deepseek";
     if r.stage == "chunked" && !deep && m.ffn_implementation != "default" {
         return Err(format!("Unknown FFN {}", m.ffn_implementation));
     }
-    let width = if deep && e > 1 {
+    let width = if e > 1 {
         m.moe_intermediate_size
     } else {
         m.intermediate_size
@@ -284,10 +284,10 @@ fn ffn(m: &Model, r: &Request, tokens: u64) -> Result<Vec<Layer>> {
         if ep > 1 {
             v.push(Layer::sync("Dispatch A2A", seq, k * d, ep, 2))
         }
-        let active = if deep {
-            (k * tokens).min(e)
-        } else if decode {
+        let active = if decode {
             k
+        } else if deep {
+            k.saturating_mul(seq).min(e)
         } else {
             e
         };
@@ -307,7 +307,7 @@ fn ffn(m: &Model, r: &Request, tokens: u64) -> Result<Vec<Layer>> {
         if ep > 1 {
             v.push(Layer::sync("Collect A2A", seq, k * d, ep, 2))
         }
-        if deep && m.n_shared_experts > 0 {
+        if m.n_shared_experts > 0 {
             let shared = m.shared_expert_intermediate_size.div_ceil(tp).max(1) * m.n_shared_experts;
             v.push(Layer::gemm("shared up+gate", shared * m.num_ffi, seq, d, 0));
             v.push(Layer::gemm("shared down", d, seq, shared, 0));
@@ -317,6 +317,46 @@ fn ffn(m: &Model, r: &Request, tokens: u64) -> Result<Vec<Layer>> {
         v.push(Layer::sync("FFN AR", seq, d, tp, 1))
     }
     Ok(v)
+}
+
+fn repeated(out: &mut Vec<Layer>, body: &[Layer], count: u64) {
+    if count > 0 {
+        out.push(Layer::repeat(count, false));
+        out.extend_from_slice(body);
+        out.push(Layer::repeat(count, true));
+    }
+}
+
+// Build a pipeline stage using global, zero-based layer indices. Compact the
+// recurring MoE + dense pattern so large models need only a few graph blocks.
+fn scheduled_stage(
+    out: &mut Vec<Layer>,
+    layers: std::ops::Range<u64>,
+    prefix: u64,
+    freq: u64,
+    dense: &[Layer],
+    moe: &[Layer],
+) {
+    let start = layers.start.max(prefix);
+    let first_moe = start
+        .saturating_add((freq - start % freq) % freq)
+        .min(layers.end);
+    repeated(out, dense, first_moe - layers.start);
+    let remaining = layers.end - first_moe;
+    if freq == 1 {
+        repeated(out, moe, remaining);
+        return;
+    }
+    if remaining >= freq {
+        let mut period = moe.to_vec();
+        repeated(&mut period, dense, freq - 1);
+        repeated(out, &period, remaining / freq);
+    }
+    let tail = remaining % freq;
+    if tail > 0 {
+        out.extend_from_slice(moe);
+        repeated(out, dense, tail - 1);
+    }
 }
 
 fn mamba(m: &Model, r: &Request, l: u64) -> Result<Vec<Layer>> {
@@ -381,6 +421,15 @@ fn mamba(m: &Model, r: &Request, l: u64) -> Result<Vec<Layer>> {
 
 /// scope: full transformer, attention+FFN layer, or Mamba+FFN layer.
 pub fn generate(r: &Request, scope: &str) -> Result<Vec<Layer>> {
+    Ok(generate_with_stage_ends(r, scope)?.0)
+}
+
+/// Mixed FFN stages have different resident weights. Record their boundaries
+/// as they are emitted so the capacity check can use the heaviest stage.
+pub(crate) fn generate_with_stage_ends(
+    r: &Request,
+    scope: &str,
+) -> Result<(Vec<Layer>, Vec<usize>)> {
     r.validate()?;
     let m = Model::resolve(&r.model)?;
     let prefill: u64 = if r.stage == "chunked" {
@@ -415,31 +464,26 @@ pub fn generate(r: &Request, scope: &str) -> Result<Vec<Layer>> {
     } else {
         attention(&m, r, tokens)
     };
+    let attention_len = body.len();
     body.extend(ffn(&m, r, tokens)?);
     if !full {
-        return Ok(body);
+        return Ok((body, vec![]));
     }
     let mut v = if r.stage == "decode" {
         vec![]
     } else {
         embedding(&m, r, prefill, false)
     };
-    let add_block = |v: &mut Vec<Layer>, count| {
-        v.push(Layer::repeat(count, false));
-        v.extend_from_slice(&body);
-        v.push(Layer::repeat(count, true));
-    };
     let pp = r.pipeline_parallel;
-    if pp > 1 {
-        let count = m.num_decoder_layers.div_ceil(pp);
-        let last = m
-            .num_decoder_layers
-            .checked_sub(count * (pp - 1))
-            .filter(|x| *x > 0)
-            .ok_or("empty or negative final pipeline stage")?;
-        v.push(Layer::repeat(pp - 1, false));
-        add_block(&mut v, count);
-        v.push(Layer::sync(
+    let mut stage_ends = Vec::new();
+    let count = m.num_decoder_layers.div_ceil(pp);
+    let last = count
+        .checked_mul(pp - 1)
+        .and_then(|used| m.num_decoder_layers.checked_sub(used))
+        .filter(|n| *n > 0)
+        .ok_or("empty or negative final pipeline stage")?;
+    let message = || {
+        Layer::sync(
             "Message Pass",
             if r.stage == "decode" {
                 1
@@ -449,14 +493,51 @@ pub fn generate(r: &Request, scope: &str) -> Result<Vec<Layer>> {
             m.hidden_size,
             1,
             5,
-        ));
+        )
+    };
+    let prefix = m.first_k_dense_replace.unwrap_or(0);
+    let freq = m.moe_layer_freq.unwrap_or(1);
+    if freq == 0 || prefix > m.num_decoder_layers {
+        return Err("Invalid dense prefix or MoE layer frequency".into());
+    }
+    if m.num_experts > 1 && (prefix > 0 || freq > 1) {
+        let mut dense = body[..attention_len].to_vec();
+        // Dense FFNs are TP-sharded and replicated across expert groups.
+        let dense_model = Model {
+            num_experts: 1,
+            ..m.clone()
+        };
+        let dense_request = Request {
+            expert_parallel: 1,
+            ..r.clone()
+        };
+        dense.extend(ffn(&dense_model, &dense_request, tokens)?);
+        for stage in 0..pp {
+            let start = stage * count;
+            scheduled_stage(
+                &mut v,
+                start..(start + count).min(m.num_decoder_layers),
+                prefix,
+                freq,
+                &dense,
+                &body,
+            );
+            if stage + 1 < pp {
+                v.push(message());
+                stage_ends.push(v.len());
+            }
+        }
+    } else if pp > 1 {
+        v.push(Layer::repeat(pp - 1, false));
+        repeated(&mut v, &body, count);
+        v.push(message());
         v.push(Layer::repeat(pp - 1, true));
-        add_block(&mut v, last);
+        repeated(&mut v, &body, last);
     } else {
-        add_block(&mut v, m.num_decoder_layers)
+        repeated(&mut v, &body, m.num_decoder_layers);
     }
     v.extend(embedding(&m, r, tokens, true));
-    Ok(v)
+    Ok((v, stage_ends))
 }
 
 /// Construct one block in isolation, as used by custom model profilers.

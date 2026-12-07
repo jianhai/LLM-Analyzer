@@ -95,13 +95,12 @@ def get_inference_system(
     **kwargs,
 ):
     if isinstance(system_name, str):
-        from Systems.system_configs import system_configs
+        from Systems.system_configs import system_by_name
 
-        if system_name not in system_configs:
-            system_configs.update(call("systems"))
-        if system_name not in system_configs:
+        try:
+            system_name = system_by_name(system_name)
+        except KeyError:
             raise ValueError(f"Unknown system {system_name}") from None
-        system_name = system_configs[system_name]
     if isinstance(system_name, NPU):
         system = system_name
     elif isinstance(system_name, dict) and system_name.get("real_values"):
