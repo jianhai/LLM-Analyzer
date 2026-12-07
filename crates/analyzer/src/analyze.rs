@@ -216,6 +216,12 @@ impl Analysis {
             if moe.top_k > moe.experts {
                 return invalid("moe.top_k", "不得大于专家数(moe.experts)");
             }
+            if moe.dense_layers >= m.num_decoder_layers {
+                return invalid(
+                    "moe.dense_layers",
+                    "必须小于层数(num_decoder_layers):至少留一层 MoE",
+                );
+            }
         }
         if let Some(sp) = &m.sparse_attn {
             if sp.budget_tokens < 1 {
@@ -227,11 +233,36 @@ impl Analysis {
                     ("indexer.key_heads", ix.key_heads),
                     ("indexer.dim", ix.dim),
                     ("indexer.compress", ix.compress),
+                    ("indexer.share_every", ix.share_every),
                 ] {
                     if value < 1 {
                         return invalid(field, "必须 ≥ 1");
                     }
                 }
+                // 跨层共享 top-k 只支持纯全注意力模型(`ModelConfig::indexer_layers` 对混合模型按每层一个算)
+                if m.hybrid.is_some() && (ix.share_every > 1 || ix.skip_offset > 0) {
+                    return invalid(
+                        "indexer.share_every",
+                        "跨层共享 top-k(share_every > 1 或 skip_offset > 0)不能用于混合注意力模型",
+                    );
+                }
+            }
+        }
+        // MLA:各维不能为 0(0 会让降维 / 升维投影消失、KV 归零);与混合注意力互斥(没有这样的模型)
+        if let Some(ml) = &m.mla {
+            for (field, value) in [
+                ("mla.q_rank", ml.q_rank),
+                ("mla.kv_rank", ml.kv_rank),
+                ("mla.qk_nope_dim", ml.qk_nope_dim),
+                ("mla.qk_rope_dim", ml.qk_rope_dim),
+                ("mla.v_dim", ml.v_dim),
+            ] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
+            if m.hybrid.is_some() {
+                return invalid("mla", "不能与混合注意力(hybrid)同时设置");
             }
         }
         if let Some(r) = &m.residual {
@@ -699,6 +730,7 @@ mod tests {
             num_attention_heads: 4,
             num_key_value_heads: 8, // > heads
             head_dim: 8,
+            mla: None,
             hybrid: None,
             moe: None,
             sparse_attn: None,
@@ -1781,5 +1813,208 @@ mod tests {
         m.sparse_attn.as_mut().unwrap().indexer = None;
         let r = analyze(&m, &h100(), &base()).unwrap();
         assert!(!r.per_op.iter().any(|o| o.name == "Indexer Pre"));
+    }
+
+    fn glm53() -> &'static ModelConfig {
+        models::get("zai-org/GLM-5.3").unwrap()
+    }
+
+    /// GLM-5.3 在 8×GH200(H200 级 144 GiB)上的报告。
+    fn glm_case(tp: u32, bits: Bits, batch: u64, input: u64, output: u64) -> Report {
+        analyze(
+            glm53(),
+            &systems::get("GH200_GPU").unwrap(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens: input,
+                output_tokens: output,
+                tp,
+                bits,
+            },
+        )
+        .unwrap()
+    }
+
+    /// 官方推荐部署的等价物(8×H200 级的 GH200 · FP8 · TP8 · 8K 输入 + 1K 输出):
+    /// 每卡权重 87.8 GiB;KV(潜在向量)每卡整份复制、不随 tp 缩小;没有线性注意力状态与主机内存。
+    #[test]
+    fn glm53_report_on_eight_gh200() {
+        let r = glm_case(8, Bits::Fp8, 1, 8192, 1024);
+        assert!(
+            r.fits_in_memory,
+            "{} vs {}",
+            r.total_bytes, r.mem_size_bytes
+        );
+        assert_eq!(r.weight_bytes, 94_297_718_784);
+        assert_eq!(r.kv_bytes_per_seq, 47_616 * 9216);
+        assert_eq!(r.kv_bytes, r.kv_bytes_per_seq);
+        assert_eq!(r.active_weight_bytes, 6_412_959_744);
+        assert_eq!((r.state_bytes, r.host_weight_bytes), (0, 0));
+        assert_eq!(r.total_bytes, r.weight_bytes + r.kv_bytes);
+        // batch 4:KV × 4,权重不变
+        assert_eq!(
+            glm_case(8, Bits::Fp8, 4, 8192, 1024).kv_bytes,
+            4 * r.kv_bytes
+        );
+        // TP 1:692 GiB 权重,单卡放不下;bf16 在 TP8 下也要 175.6 GiB,144 GiB 的卡同样放不下,
+        // 256 GiB 的 MI325X 放得下
+        assert!(!glm_case(1, Bits::Fp8, 1, 8192, 1024).fits_in_memory);
+        let bf16 = glm_case(8, Bits::Bf16, 1, 8192, 1024);
+        assert!(!bf16.fits_in_memory);
+        assert_eq!(bf16.weight_bytes, 2 * r.weight_bytes);
+        assert!(
+            analyze(
+                glm53(),
+                &systems::get("MI325X").unwrap(),
+                &Analysis {
+                    batch_size: 1,
+                    input_tokens: 8192,
+                    output_tokens: 1024,
+                    tp: 8,
+                    bits: Bits::Bf16,
+                },
+            )
+            .unwrap()
+            .fits_in_memory
+        );
+    }
+
+    /// MLA 的算子统计:Attend 在片上复用潜在向量(片外流量 0、强度 0),潜在向量只在 Logit 里读;
+    /// `Indexer q` 是 QKVO 投影、只在 21 层出现;256K 上下文下 TPOT 几乎不涨(稀疏注意力)。
+    #[test]
+    fn glm53_mla_ops_and_long_context() {
+        let (short, long) = (
+            glm_case(8, Bits::Fp8, 1, 8192, 1024),
+            glm_case(8, Bits::Fp8, 1, 262_144, 1024),
+        );
+        fn find<'a>(r: &'a Report, name: &str) -> &'a OpStat {
+            r.per_op
+                .iter()
+                .find(|o| o.name == name && o.phase == Phase::Decode)
+                .unwrap()
+        }
+        // Logit Pre:78 层 × 2048 个被选 token × 576 × 1 B(fp8);与 TP 分掉的头数无关
+        let logit = find(&short, "Logit Pre");
+        assert_eq!(logit.count, 78);
+        assert_eq!(logit.offchip_bytes, 78 * 2048 * 576);
+        // Attend Pre:78 层、全在片上;每卡 8 个头的 MACs 仍在
+        let attend = find(&short, "Attend Pre");
+        assert_eq!((attend.count, attend.offchip_bytes), (78, 0));
+        assert_eq!(attend.intensity, 0.0);
+        assert_eq!(attend.macs, 78 * 8 * 2048 * 512);
+        // Indexer Pre:21 层对全部 8192 个键打分(不压缩);Indexer q 是 QKVO 投影
+        let indexer = find(&short, "Indexer Pre");
+        assert_eq!(indexer.offchip_bytes, 21 * 8192 * 128);
+        assert_eq!(indexer.category, OpCategory::Attention);
+        let idx_q = find(&short, "Indexer q");
+        assert_eq!((idx_q.count, idx_q.category), (21, OpCategory::QKVO));
+        for name in ["QKV down", "Q up", "KV up", "router", "experts"] {
+            assert!(
+                short.per_op.iter().any(|o| o.name == name),
+                "缺少算子 {name}"
+            );
+        }
+        assert!(!short
+            .per_op
+            .iter()
+            .any(|o| o.name == "QKV" || o.name == "GDN core"));
+        // 256K 上下文:KV ≈ 11.7 GiB/序列(每卡复制,仍然放得下),TPOT 涨幅 < 25%
+        assert_eq!(long.kv_bytes_per_seq, 47_616 * 263_168);
+        assert!(long.fits_in_memory);
+        assert!(long.ttft_ms > short.ttft_ms);
+        assert!(
+            long.tpot_ms < 1.25 * short.tpot_ms,
+            "tpot {} → {}",
+            short.tpot_ms,
+            long.tpot_ms
+        );
+    }
+
+    /// MLA / 跨层共享 indexer / 稠密首层的非法字段必须被拒绝(文案是中文)。
+    #[test]
+    fn invalid_mla_and_layout_fields_are_rejected() {
+        let proto = *glm53();
+        let mut cases: Vec<(&str, ModelConfig)> = Vec::new();
+        let mut m = proto;
+        m.mla.as_mut().unwrap().q_rank = 0;
+        cases.push(("mla.q_rank", m));
+        let mut m = proto;
+        m.mla.as_mut().unwrap().kv_rank = 0;
+        cases.push(("mla.kv_rank", m));
+        let mut m = proto;
+        m.mla.as_mut().unwrap().v_dim = 0;
+        cases.push(("mla.v_dim", m));
+        let mut m = proto;
+        m.moe.as_mut().unwrap().dense_layers = 78;
+        cases.push(("moe.dense_layers", m));
+        let mut m = proto;
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .indexer
+            .as_mut()
+            .unwrap()
+            .share_every = 0;
+        cases.push(("indexer.share_every", m));
+        // MLA 与混合注意力互斥(先关掉 indexer 的跨层共享,免得被下一条规则拦下)
+        let mut m = proto;
+        {
+            let ix = m.sparse_attn.as_mut().unwrap().indexer.as_mut().unwrap();
+            ix.share_every = 1;
+            ix.skip_offset = 0;
+        }
+        m.hybrid = models::get("Qwen/Qwen3.8-27B").unwrap().hybrid;
+        cases.push(("mla", m));
+        // 跨层共享 top-k 不能用于混合模型
+        let mut m = *qwen4();
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .indexer
+            .as_mut()
+            .unwrap()
+            .share_every = 4;
+        cases.push(("indexer.share_every", m));
+        for (field, m) in cases {
+            match analyze(&m, &h100(), &base()) {
+                Err(AnalysisError::InvalidConfig {
+                    field: f, reason, ..
+                }) => {
+                    assert_eq!(f, field);
+                    assert!(
+                        reason
+                            .chars()
+                            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                        "{reason}"
+                    );
+                }
+                other => panic!("字段 {field} 应被拒绝,得到 {:?}", other.map(|r| r.ttft_ms)),
+            }
+        }
+        // 合法变体:全部层都是 MoE(多出 3 层 × (MoE − 稠密) 的参数)、没有 indexer 的 MLA
+        let mut m = proto;
+        m.moe.as_mut().unwrap().dense_layers = 0;
+        assert_eq!(
+            m.total_params(),
+            743_375_831_040 + 3 * (9_702_998_016 - 226_492_416)
+        );
+        let r = analyze(&m, &h100(), &base()).unwrap();
+        assert_eq!(r.weight_bytes, 2 * m.total_params());
+        let mut m = proto;
+        m.sparse_attn.as_mut().unwrap().indexer = None;
+        assert_eq!(m.kv_elems_per_token(), 78 * 576);
+        let r = analyze(&m, &h100(), &base()).unwrap();
+        assert!(!r.per_op.iter().any(|o| o.name.starts_with("Indexer")));
+    }
+
+    /// 自定义 MLA 模型算术溢出时报 Overflow,而不是回绕成「看似正常」的报告。
+    #[test]
+    fn absurd_mla_model_reports_overflow_not_wraparound() {
+        let mut m = *glm53();
+        m.hidden_size = u64::MAX;
+        assert!(matches!(
+            analyze(&m, &h100(), &base()),
+            Err(AnalysisError::Overflow { .. })
+        ));
     }
 }

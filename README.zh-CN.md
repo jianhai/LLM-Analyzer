@@ -185,14 +185,16 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 例,和上面那条专门的 int4 金标准互为补充。重跑 `tools/refresh_parity.py` 即可重新
 生成 fixture 并同步本节引用的数字。
 
-**混合注意力与 MoE 模型不在这组 parity 里。** GenZ 既没有线性注意力也没有专家算子,
-Qwen3.8-27B 与 Qwen4-35B-A3B 因此没有 GenZ parity;公式由闭式单测钉住(参数量
-26,893,352,960 与 35,033,268,224 对官方 `config.json` 和 safetensors 形状,KV / 状态 /
-专家流量字节等于逐算子求和,一个解码步命中的专家数,稀疏注意力的窗口封顶),见[建模假设](#建模假设)。
+**混合注意力、MoE 与 MLA 模型不在这组 parity 里。** GenZ 既没有线性注意力、专家算子,
+也没有潜在注意力算子,Qwen3.8-27B、Qwen4-35B-A3B 与 GLM-5.3 因此没有 GenZ parity;
+公式由闭式单测钉住(参数量 26,893,352,960、35,033,268,224 与 743,375,831,040 对官方
+`config.json` 和 safetensors 形状,KV / 状态 / 专家流量字节等于逐算子求和,一个解码步命中的
+专家数,稀疏注意力的窗口封顶,哪些层跑 DSA indexer),见[建模假设](#建模假设)。
 
 ## 内置目录
 
-**10 个 dense/GQA 模型 + 2 个混合模型**(Qwen3.8-27B、Qwen4-35B-A3B)—— 编辑器另支持完全自定义架构:
+**10 个 dense/GQA 模型 + 2 个混合模型**(Qwen3.8-27B、Qwen4-35B-A3B)**+ 1 个 MLA/DSA 模型**
+(GLM-5.3)—— 编辑器另支持完全自定义架构:
 
 | 模型 | 参数量¹ | 层数 | 隐维 | 注意力 H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -213,11 +215,13 @@ Qwen3.8-27B 与 Qwen4-35B-A3B 因此没有 GenZ parity;公式由闭式单测钉�
 | Qwen 3.8 27B(混合注意力)³ | 26.9 B | 64(48 GDN + 16 全注意力) | 5120 | 24 / 4 | 17408 | 64 KiB |
 | **阿里 · Qwen 4** | | | | | | |
 | Qwen 4 35B-A3B(MoE)⁴ | 35.0 B | 40(30 GDN + 10 稀疏注意力) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 21 KiB |
+| **智谱 · GLM** | | | | | | |
+| GLM-5.3(MLA · DSA · MoE)⁵ | 743.4 B | 78(3 稠密 + 75 MoE) | 6144 | 64 / MLA | MoE 256 × 8 + 1 · 2048 | 93 KiB |
 
 ¹ 未共享 lm_head 口径(含 embedding + head),与 App 内显示一致。
 ² bf16 下每 token 的 KV cache(K + V,**只有全注意力层**、TP 分片前;dense/GQA 模型
    是全部层,Qwen3.8-27B 是 64 层里的 16 层,Qwen4-35B-A3B 是 40 层里的 10 层
-   并含 indexer 键)。
+   并含 indexer 键;MLA 模型 GLM-5.3 是每层一份潜在向量,另含 indexer 键)。
    (Llama-3.1-8B:128 KiB/token × 2304 token = 288 MiB,与 GenZ parity fixture
    报的每卡数值完全一致。)
 ³ 混合注意力(`model_type = qwen3_5`):48 层 Gated DeltaNet(16 键头 × 128、48 值头 × 128、
@@ -233,6 +237,15 @@ Qwen3.8-27B 与 Qwen4-35B-A3B 因此没有 GenZ parity;公式由闭式单测钉�
    会改变这些数字的部署开关:SGLang 可以把 n-gram 表**留在 GPU 上**
    (`--no-ple-offload-embedding`:bf16 下多 38.1 GiB),默认还把 GDN 状态存成 bf16
    (`--mamba-ssm-dtype bfloat16`:每序列 30.7 MiB 而不是 61.4 MiB)。
+⁵ GLM-5.3(`model_type = glm_moe_dsa`):每层都是 **MLA**(Q 秩 2048、KV 秩 512 + 64 RoPE,
+   64 头、192 + 256 维),按权重吸收形态计 —— KV cache 每层每 token 只存一份 576 维的
+   潜在向量,并在 TP 下**每卡复制**(不随 TP 缩小)。**DSA**:lightning indexer
+   (32 头 × 128)给全部 token 打分、取 top-2048;78 层里只有 21 层自己跑(第 0–2 层,
+   之后每 4 层一层),其余 57 层复用上一次的选择。前 3 层是稠密 FFN,后 75 层是 MoE
+   (256 个路由专家 top-8 + 1 共享,中间维 2048)。「40B 激活」≈ 一个解码步读到的权重
+   (`active_weight_bytes`)。归一化与约 9.95B 的 MTP 层不计;checkpoint 的 FP8 分块缩放
+   因子只多 0.024%。KV/token 含那 21 层的 indexer 键(每层 128 个元素)。SGLang 在
+   Blackwell 上把这个模型的 KV cache 存成 fp8、Hopper 上存成 bf16;本工具按所选模型精度计。
 
 **17 款加速器**:
 
@@ -320,8 +333,10 @@ sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而�
 | GDN prefill 分块 | C = 64;状态每块读 + 写一次;块内中间矩阵视为片上,不计片外流量 | FLA / vLLM 内核的常用分块 |
 | GDN 计算量 | decode 每头每 token `3·Dk + 2·Dv + 3·Dk·Dv`;prefill 每 token `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6`,`c = min(S, C)`;按**模型精度的峰值算力**计 —— 实际内核的状态运算是 fp32,这一项的耗时是下界(约占 prefill 的 5%) | 分块 gated delta 规则(WY 表示)的矩阵乘计数 |
 | GDN decode 状态流量 | 每步从 HBM 读 + 写状态:每层每序列 `2 × Hv·Dk·Dv × 4 B`,随 batch 线性增长 | vLLM `fused_recurrent_gated_delta_rule` 内核 |
-| MoE 路由 | 全部专家常驻,每个 token 只过 top-k 个;一个解码步读「被任一 token 命中」的专家:均匀路由下 `E × (1 − (1 − k/E)^batch)`(batch 1 命中 8 个、batch 32 命中 163 个、prefill 全部);真实路由更倾斜、命中更少,所以这是上界。TP 分片专家中间维;路由、indexer 投影与 PLE 投影在每卡**复制** | Qwen4 的 `experts.gate_up_proj [256, 1024, 2048]` / `down_proj [256, 2048, 512]`、`mlp.gate [256, 2048]`、`shared_expert_gate [1, 2048]` |
+| MoE 路由 | 全部专家常驻,每个 token 只过 top-k 个;一个解码步读「被任一 token 命中」的专家:均匀路由下 `E × (1 − (1 − k/E)^batch)`(batch 1 命中 8 个、batch 32 命中 163 个、prefill 全部);真实路由更倾斜、命中更少,所以这是上界。TP 分片专家中间维;路由、indexer 投影与 PLE 投影在每卡**复制** | Qwen4 的 `experts.gate_up_proj [256, 1024, 2048]` / `down_proj [256, 2048, 512]`、`mlp.gate [256, 2048]`、`shared_expert_gate [1, 2048]`;GLM-5.3 的 `experts.{gate,up,down}_proj [2048, 6144]` / `[6144, 2048]`、`mlp.gate [256, 6144]`(没有共享专家门那一列) |
 | 稀疏注意力(QSA) | 每个查询只看至多 2048 个 token(512 块);KV 缓存仍存整个上下文,只是读被封顶。indexer 对全部压缩块打分(4 个 token 压成 1 个 128 维的键),其键缓存计入 KV/token | Qwen4 config `indexer_budget 2048`、`indexer_compress_ratio 4`、`indexer_head_dim 128`;`index_qk_proj [640, 2048]` |
+| MLA(GLM-5.3) | 两个相位都按权重吸收形态计:`QKV down`(Q 秩 2048 + KV 秩 512 + 64 RoPE,从隐状态出发的一个 GEMM)、`Q up`(16384 × 2048)、`KV up`(28672 × 512 —— 既把 q 吸收到潜在空间,又把聚合后的潜在向量投回值维,MACs 恰为每查询 m × k)、`Logit` 在 576 维潜在向量上打分、`Attend` 在 512 维潜在向量上聚合并**复用 `Logit` 刚读入的数据**(不出第二次片外,KV 里不重复计)。KV/token = 576 × 层数。TP 下只有 `Q up` / `KV up` / `OutProj` 按头分片;降维投影、indexer 与 **KV cache 在每卡复制** | GLM-5.3 `config.json`(`q_lora_rank 2048`、`kv_lora_rank 512`、`qk_nope_head_dim 192`、`qk_rope_head_dim 64`、`v_head_dim 256`),safetensors `q_a_proj [2048, 6144]` / `q_b_proj [16384, 2048]` / `kv_a_proj_with_mqa [576, 6144]` / `kv_b_proj [28672, 512]`;SGLang 的 DSA 内核(`flashmla_sparse` prefill、`flashmla_kv` decode)直接吃压缩 KV |
+| DSA indexer 与稠密首层(GLM-5.3) | 每个查询的 top-k 预算 2048 token;indexer(32 头 × 128,不压缩)只在自带它的 21 层运行(`index_topk_freq 4`、`index_skip_topk_offset 3`),其余 57 层复用上一次的选择;top-k 排序本身不建模,prefill 的 KV 读与其他模型一样按每层一遍计。前 3 层是稠密 FFN(`first_k_dense_replace 3`),后 75 层是 MoE 块。MTP 投机解码与 DP attention 不建模 | GLM-5.3 `config.json`(`index_topk`、`indexer_types = FFFsssFsss…`、`first_k_dense_replace`、`mlp_layer_types`),transformers `glm_moe_dsa` |
 | 门控残差与 n-gram 表 | 超连接混合器 = 各两个 GEMM(秩 256 × 宽度 8192),类别 *Residual*;`block_inject` / 归一化与 PLE 的卷积不计(< 权重的 0.02%)。20.5B 的 n-gram 表是主机内存里的查表:无 MACs、不占加速器显存,以 `host_weight_bytes` 单独报告 | `*_hyper_connection.input_mix_{down,up}`、`ple.key_proj [8192, 2048]`;模型卡「35B 总 / 3B 激活,另加 20B n-gram 嵌入」 |
 
 其中 `onchip_bw = 18000` 最值得留意:它实质影响 decode 阶段的屋顶线(decode 把激活与
@@ -365,8 +380,8 @@ CI 在每次推送到 `main` 与每个 PR 上跑 `cargo fmt --check`、
 真实 attention kernel 的非线性等效应。目标误差 ±5–10%——适合架构探索与量级判断,
 不适合精确性能承诺。
 
-具体来说,目前不建模:MoE、流水线并行、chunked prefill、投机解码、continuous
-batching,以及 KV cache 的分级卸载。
+具体来说,目前不建模:专家 / 流水线并行、DP attention、chunked prefill、投机解码
+(含 MTP)、continuous batching,以及 KV cache 的分级卸载。
 
 ## FAQ
 
@@ -390,7 +405,8 @@ TP」:70B 在 H100 上 TP 8 时,权重从约 141 GB(约 131 GiB)降到每卡约 
 
 ## Roadmap
 
-- [ ] MoE 算子与专家并行
+- [x] MoE 算子(仅张量并行)
+- [ ] 专家并行
 - [ ] 流水线并行与策略自动搜索
 - [ ] Chunked prefill / 投机解码建模
 - [ ] Pareto 前沿(延迟 vs 吞吐,扫 batch/TP)

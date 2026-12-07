@@ -195,12 +195,14 @@ Regenerate the fixtures yourself (needs the GenZ package installed):
 GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 ```
 
-**The hybrid-attention and MoE models are outside this set.** GenZ has neither a
-linear-attention nor an expert operator, so Qwen3.8-27B and Qwen4-35B-A3B have no
-GenZ parity; their formulas are pinned by closed-form unit tests instead (parameter
-counts 26,893,352,960 and 35,033,268,224 against the official `config.json` and the
+**The hybrid-attention, MoE and MLA models are outside this set.** GenZ has neither a
+linear-attention, an expert nor a latent-attention operator, so Qwen3.8-27B,
+Qwen4-35B-A3B and GLM-5.3 have no GenZ parity; their formulas are pinned by
+closed-form unit tests instead (parameter counts 26,893,352,960, 35,033,268,224 and
+743,375,831,040 against the official `config.json` and the
 safetensors shapes, KV / state / expert-traffic bytes equal to the per-operator sums,
-the number of experts a decode step hits, the sparse-attention window cap). See
+the number of experts a decode step hits, the sparse-attention window cap, the layers
+that run the DSA indexer). See
 [Modeling assumptions](#modeling-assumptions).
 
 `tools/gen_parity.py` does the generation alone; `tools/refresh_parity.py` wraps it and
@@ -215,7 +217,8 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 
 ## Built-in catalog
 
-**10 dense/GQA models + 2 hybrid models** (Qwen3.8-27B, Qwen4-35B-A3B) — plus fully custom architectures via the editor:
+**10 dense/GQA models + 2 hybrid models** (Qwen3.8-27B, Qwen4-35B-A3B) **+ 1 MLA/DSA
+model** (GLM-5.3) — plus fully custom architectures via the editor:
 
 | Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -236,11 +239,14 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 | Qwen 3.8 27B (hybrid)³ | 26.9 B | 64 (48 GDN + 16 attn) | 5120 | 24 / 4 | 17408 | 64 KiB |
 | **Alibaba · Qwen 4** | | | | | | |
 | Qwen 4 35B-A3B (MoE)⁴ | 35.0 B | 40 (30 GDN + 10 sparse attn) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 21 KiB |
+| **Z.ai · GLM** | | | | | | |
+| GLM-5.3 (MLA · DSA · MoE)⁵ | 743.4 B | 78 (3 dense + 75 MoE) | 6144 | 64 / MLA | MoE 256 × 8 + 1 · 2048 | 93 KiB |
 
 ¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
 ² KV cache per token at bf16 — K and V over the **full-attention layers**, before TP
    sharding (all layers for the dense/GQA models; 16 of 64 for Qwen3.8-27B; 10 of 40
-   for Qwen4-35B-A3B, plus its indexer keys).
+   for Qwen4-35B-A3B, plus its indexer keys; one latent vector per layer for the
+   MLA model GLM-5.3, plus its indexer keys).
    (Llama-3.1-8B: 128 KiB/token × 2304 tokens = 288 MiB, exactly the per-card
    figure the GenZ parity fixtures report.)
 ³ Hybrid attention (`model_type = qwen3_5`): 48 Gated DeltaNet layers
@@ -260,6 +266,19 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
    Deployment knobs that change these numbers: SGLang can keep the n-gram table **on
    the GPU** (`--no-ple-offload-embedding`: +38.1 GiB at bf16) and keeps the GDN
    state in bf16 (`--mamba-ssm-dtype bfloat16`: 30.7 MiB/seq instead of 61.4).
+⁵ GLM-5.3 (`model_type = glm_moe_dsa`): every layer uses **MLA** (Q rank 2048,
+   KV rank 512 + 64 RoPE, 64 heads with 192 + 256 dims) in its weight-absorbed
+   form, so the KV cache holds one 576-element latent per layer per token and is
+   **replicated** on every TP rank — it does not shrink with TP. **DSA**: a
+   lightning indexer (32 heads × 128) scores every token and keeps the top-2048;
+   only 21 of the 78 layers run it (layers 0–2, then every 4th), the other 57
+   reuse the previous selection. The first 3 layers have a dense FFN, the other
+   75 a MoE (256 routed experts top-8 + 1 shared, intermediate 2048). "40B
+   activated" ≈ the weights a decode step reads (`active_weight_bytes`). Norms and
+   the ≈ 9.95 B MTP layer are not modeled; the checkpoint's FP8 block scales add
+   0.024 %. KV/token includes the indexer keys of those 21 layers (128 elements
+   each). SGLang keeps this model's KV cache in fp8 on Blackwell and bf16 on
+   Hopper; this tool uses the selected model precision.
 
 **17 accelerators**:
 
@@ -351,8 +370,10 @@ from GenZ so that the outputs stay comparable, but they are worth stating plainl
 | GDN prefill chunk | C = 64; the state is read and written once per chunk; intra-chunk matrices stay on-chip (not counted as off-chip traffic) | Common chunk size of the FLA / vLLM kernels |
 | GDN compute | decode: `3·Dk + 2·Dv + 3·Dk·Dv` MACs per head per token; prefill: `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6` per token, `c = min(S, C)`; counted at the **model precision's** peak — the kernels do the state math in fp32, so this op's time is a lower bound (≈5 % of prefill) | Chunked gated delta rule (WY representation) matrix count |
 | GDN decode state traffic | state read + written from HBM every decode step, i.e. `2 × Hv · Dk · Dv × 4 B` per layer per sequence per step — scales with batch | vLLM `fused_recurrent_gated_delta_rule` kernels |
-| MoE routing | all experts are resident; each token goes through top-k of them. A decode step reads the experts hit by **any** of its tokens: `E × (1 − (1 − k/E)^(batch))` under uniform routing (8 of 256 at batch 1, 163 at batch 32, 256 at prefill) — skewed real routing hits fewer, so this is an upper bound. TP shards the expert intermediate dimension; the router, the indexer projection and the PLE projection are **replicated** per card | Qwen4 `experts.gate_up_proj [256, 1024, 2048]` / `down_proj [256, 2048, 512]`, `mlp.gate [256, 2048]`, `shared_expert_gate [1, 2048]` |
+| MoE routing | all experts are resident; each token goes through top-k of them. A decode step reads the experts hit by **any** of its tokens: `E × (1 − (1 − k/E)^(batch))` under uniform routing (8 of 256 at batch 1, 163 at batch 32, 256 at prefill) — skewed real routing hits fewer, so this is an upper bound. TP shards the expert intermediate dimension; the router, the indexer projection and the PLE projection are **replicated** per card | Qwen4 `experts.gate_up_proj [256, 1024, 2048]` / `down_proj [256, 2048, 512]`, `mlp.gate [256, 2048]`, `shared_expert_gate [1, 2048]`; GLM-5.3 `experts.{gate,up,down}_proj [2048, 6144]` / `[6144, 2048]`, `mlp.gate [256, 6144]` (no shared-expert gate column) |
 | Sparse attention (QSA) | each query attends to at most 2048 tokens (512 blocks); the KV cache still holds the whole context, only the reads are capped. The indexer scores every compressed block (4 tokens → 1 key of 128 dims) and its key cache is counted in KV/token | Qwen4 config `indexer_budget 2048`, `indexer_compress_ratio 4`, `indexer_head_dim 128`; `index_qk_proj [640, 2048]` |
+| MLA (GLM-5.3) | weight-absorbed form in **both** phases: `QKV down` (Q rank 2048 + KV rank 512 + 64 RoPE, one GEMM from the hidden state), `Q up` (16384 × 2048), `KV up` (28672 × 512 — absorbs q into the latent space and projects the aggregated latent back, so its MACs are exactly m × k per query), `Logit` over 576-dim latents, `Attend` over 512-dim latents **reusing what `Logit` just read** (no second off-chip pass, not counted twice in KV). KV/token = 576 × layers. Under TP only `Q up` / `KV up` / `OutProj` shard by heads; the down-projections, the indexer and the **KV cache are replicated on every rank** | GLM-5.3 `config.json` (`q_lora_rank 2048`, `kv_lora_rank 512`, `qk_nope_head_dim 192`, `qk_rope_head_dim 64`, `v_head_dim 256`), safetensors `q_a_proj [2048, 6144]` / `q_b_proj [16384, 2048]` / `kv_a_proj_with_mqa [576, 6144]` / `kv_b_proj [28672, 512]`; SGLang's DSA kernels (`flashmla_sparse` prefill, `flashmla_kv` decode) work on the compressed KV directly |
+| DSA indexer + dense-first MoE (GLM-5.3) | top-k budget 2048 tokens per query; the indexer (32 heads × 128, no compression) runs only on the 21 layers that have their own (`index_topk_freq 4`, `index_skip_topk_offset 3`), the other 57 layers reuse the previous selection; the top-k sort itself is not modeled, and prefill KV reads are counted once per layer as everywhere else. The first 3 layers use a dense FFN (`first_k_dense_replace 3`), the other 75 the MoE block. MTP speculative decoding and DP attention are not modeled | GLM-5.3 `config.json` (`index_topk`, `indexer_types = FFFsssFsss…`, `first_k_dense_replace`, `mlp_layer_types`), transformers `glm_moe_dsa` |
 | Gated residual & n-gram table | hyper-connection mixers = two GEMMs each (rank 256 × width 8192), category *Residual*; `block_inject` / norms and the PLE conv are not counted (< 0.02 % of weights). The 20.5B n-gram table is a host-memory lookup: no MACs, no accelerator memory, reported as `host_weight_bytes` | `*_hyper_connection.input_mix_{down,up}`, `ple.key_proj [8192, 2048]`; model card: "35B with 3B activated, plus 20B n-gram embedding" |
 
 The `onchip_bw = 18000` assumption is the one to be most aware of: it materially affects
@@ -402,8 +423,9 @@ fusion, no CUDA-graph effects, no non-linear attention kernels. Target error is
 ±5–10% versus real serving — right for architecture exploration and order-of-magnitude
 decisions, not for performance contracts.
 
-Concretely, it does not model: MoE, pipeline parallelism, chunked prefill, speculative
-decoding, continuous batching, or the KV-cache offload hierarchy.
+Concretely, it does not model: expert / pipeline parallelism, DP attention,
+chunked prefill, speculative decoding (including MTP), continuous batching, or the
+KV-cache offload hierarchy.
 
 ## FAQ
 
@@ -432,7 +454,8 @@ whole model on every change.
 
 ## Roadmap
 
-- [ ] MoE operators & expert parallelism
+- [x] MoE operators (tensor-parallel only)
+- [ ] Expert parallelism
 - [ ] Pipeline parallelism & automatic strategy search
 - [ ] Chunked prefill & speculative decoding
 - [ ] Pareto frontier (latency vs. throughput over batch/TP)

@@ -28,6 +28,7 @@ const DISPLAY: &[(&str, &str)] = &[
     ("Qwen 2.5 32B", "Qwen/Qwen2.5-32B"),
     ("Qwen 3.8 27B", "Qwen/Qwen3.8-27B"),
     ("Qwen 4 35B-A3B", "Qwen/Qwen4-35B-A3B"),
+    ("GLM-5.3", "zai-org/GLM-5.3"),
 ];
 
 const READMES: &[&str] = &["README.md", "README.zh-CN.md"];

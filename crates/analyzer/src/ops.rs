@@ -32,6 +32,19 @@ impl Residency {
         w_on: false,
         o_on: false,
     };
+    /// prefill Attend(MLA 吸收形态):激活在片上;w 是紧挨着的 `Logit` 刚读入的潜在向量,
+    /// 留在片上直接复用 —— 每个被选 token 的 KV 每层只出一次片外
+    pub const PREFILL_ATTEND_KV_ONCHIP: Self = Self {
+        a_on: true,
+        w_on: true,
+        o_on: false,
+    };
+    /// decode Attend(MLA 吸收形态):激活、输出在片上,w 同上复用 `Logit` 读入的潜在向量
+    pub const DECODE_KV_ONCHIP: Self = Self {
+        a_on: true,
+        w_on: true,
+        o_on: true,
+    };
 }
 
 /// Attn 的两种代数形态
@@ -87,6 +100,11 @@ pub enum Op {
         res: Residency,
         cat: OpCategory,
     },
+    /// 注意力核心(Q·Kᵀ 或 P·V)。
+    ///
+    /// GQA:`h` / `hkv` 是查询头 / KV 头数,`d` 是头维,w = 被读的 K 或 V。
+    /// MLA(权重吸收形态):`Logit` 的 d = KV 秩 + RoPE 维、`Attend` 的 d = KV 秩,`hkv = 1` ——
+    /// w 是每个被选 token 的低秩潜在向量(全头共享一份),`Attend` 以 `w_on` 表示复用 `Logit` 的读入。
     Attn {
         name: &'static str,
         kind: AttnKind,
@@ -383,10 +401,21 @@ impl Op {
         }
     }
 
-    /// KV 元素数(含 batch,KV 统计用):Attn 的 w 张量(Logit 贡献 K,Attend 贡献 V);其余 0
+    /// 本次调用从**片外**读到的 KV 元素数(含 batch,KV 统计用):Attn 的 w 张量
+    /// (Logit 贡献 K,Attend 贡献 V);其余 0。
+    ///
+    /// 驻留片上的 w(`w_on`)不计:MLA 的 `Attend` 复用 `Logit` 已读入的潜在向量
+    /// (见 [`Residency::PREFILL_ATTEND_KV_ONCHIP`]),缓存里只有一份,再计一次会把 KV 统计翻倍。
+    /// GQA / 混合模型的 Attn 算子 `w_on` 恒为 false,数值不变。
     pub fn kv_elems(&self, batch: u64) -> u64 {
         match self {
-            Op::Attn { hkv, n, d, .. } => batch
+            Op::Attn {
+                hkv,
+                n,
+                d,
+                res: Residency { w_on: false, .. },
+                ..
+            } => batch
                 .saturating_mul(*hkv)
                 .saturating_mul(*n)
                 .saturating_mul(*d),
@@ -543,6 +572,69 @@ mod tests {
         // KV 元素数随 batch 缩放:2*8*8*64 与 8*8*64(元素数,×2B 后即 16_384/8_192 字节)
         assert_eq!(op.kv_elems(2), 8_192);
         assert_eq!(op.kv_elems(1), 4_096);
+    }
+
+    /// MLA 吸收形态(GLM-5.3 的一层,decode 一步,2048 个被选 token):`Logit` 的 d = 512 + 64、
+    /// `Attend` 的 d = 512,都是 hkv = 1。潜在向量只在 `Logit` 里读一次;`Attend` 复用它:
+    /// 片外流量为 0、不计 KV,但 w 张量仍计入总流量。
+    #[test]
+    fn mla_absorbed_attention_reads_the_latent_once() {
+        let logit = Op::Attn {
+            name: "Logit Pre",
+            kind: AttnKind::Logit,
+            h: 64,
+            m: 1,
+            n: 2048,
+            d: 576,
+            hkv: 1,
+            res: Residency::DECODE,
+        };
+        let attend = Op::Attn {
+            name: "Attend Pre",
+            kind: AttnKind::Attend,
+            h: 64,
+            m: 1,
+            n: 2048,
+            d: 512,
+            hkv: 1,
+            res: Residency::DECODE_KV_ONCHIP,
+        };
+        // MACs:64 头 × 2048 token × (576 / 512)
+        assert_eq!(logit.macs(1), 64 * 2048 * 576);
+        assert_eq!(attend.macs(1), 64 * 2048 * 512);
+        // w:每个被选 token 一份 576 维潜在向量(Attend 的张量形状仍是 n × 512)
+        assert_eq!(logit.tensors(1).w_bytes(Bits::Bf16), 2048 * 576 * 2);
+        assert_eq!(attend.tensors(1).w_bytes(Bits::Bf16), 2048 * 512 * 2);
+        // decode 的 Logit:q 在片上,只有潜在向量出片外
+        assert_eq!(
+            logit.offchip_bytes(1, Bits::Bf16),
+            logit.tensors(1).w_bytes(Bits::Bf16)
+        );
+        // Attend:全部在片上,不出片外
+        assert_eq!(attend.offchip_bytes(1, Bits::Bf16), 0);
+        // KV 统计只认片外读到的:Logit 贡献 2048 × 576,Attend 复用不重复计
+        assert_eq!(logit.kv_elems(1), 2048 * 576);
+        assert_eq!(attend.kv_elems(1), 0);
+        // 总流量(不论驻留)仍含 Attend 的 w
+        let t = attend.tensors(1);
+        assert_eq!(
+            t.total_bytes(Bits::Bf16),
+            (64 * 2048 + 2048 * 512 + 64 * 512) * 2
+        );
+        // prefill 形态:Attend 只有输出出片外
+        let pre = Op::Attn {
+            name: "Attend",
+            kind: AttnKind::Attend,
+            h: 64,
+            m: 8192,
+            n: 2048,
+            d: 512,
+            hkv: 1,
+            res: Residency::PREFILL_ATTEND_KV_ONCHIP,
+        };
+        let tp = pre.tensors(1);
+        assert_eq!(pre.offchip_bytes(1, Bits::Bf16), tp.o_bytes(Bits::Bf16));
+        assert_eq!(pre.kv_elems(1), 0);
     }
 
     #[test]
