@@ -208,7 +208,7 @@ impl Sweep {
                 }
                 transfer_gib = bytes / crate::analysis::GIB;
                 handoff = 1000. * transfer_gib / self.link_gib_s.unwrap();
-                total.work.record("P→D KV transfer", handoff, 0.);
+                total.work.record_transfer("P→D KV transfer", handoff);
             }
             tpot = Some(total.latency_ms() / steps as f64);
             profiles["decode"] = total.report(&decode.system, steps, true)?;

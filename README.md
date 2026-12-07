@@ -39,7 +39,9 @@ python -m streamlit run Website/pages/5_Deployment.py --server.address 0.0.0.0 -
 
 单卡算力图可切换有效算力（TFLOP/s）与峰值利用率（%）。每段按代表卡实际参与的算子运算量除以该段执行时间，一次乘加计 2 次运算，再取各段最高值。MTP 按预计执行轮数累计运算量和耗时。分母包含段内访存、通信耗时，跨池交接单独计量。利用率使用该资源池在当前计算精度下的模型峰值，GLM-5.3 W4A8C8 使用 FP16 峰值。
 
-**算子耗时对照** 在每个阶段的一张折线图中展示所选算子和通信项，共用并发度横轴和耗时纵轴。悬停在某个并发点可同时查看各条曲线的耗时和阶段占比，点击图例可隐藏或恢复曲线。Prefill 按整批累计，Decode 按每个后续输出 token 均摊，MTP 使用与 TPOT 相同的期望轮数加权。各项相加分别得到 TTFT 和 TPOT，后者包含 PD 交接。JSON `deployment_sweep` 的 `stages.prefill` 和 `stages.decode` 提供分阶段的容量、带宽与 `operators_ms`。
+**单卡 Roofline 与算子耗时对照** 在 Prefill 和 Decode 标签页内并排显示，共用算子选择和颜色。左图默认显示该阶段最大可行并发点，可以切换并发数，PP 大于 1 时还可选择流水段。每个点汇总该段代表卡上同名算子的 FLOPs、HBM 读写字节和执行时间，再计算算术强度（FLOP/B）和有效算力（TFLOP/s）。硬件上限为单卡峰值算力与「强度 × 峰值 HBM 带宽」中的较小值，带宽从 GiB/s 换算为 B/s。纯通信项在右图展示耗时。
+
+右图按并发数展示所选算子和通信项在各流水段的累计耗时，竖线标记左图所选并发点。Prefill 按整批累计，Decode 按每个后续输出 token 均摊，MTP 使用与 TPOT 相同的期望轮数加权。各项相加分别得到 TTFT 和 TPOT，后者包含 PD 交接。JSON `deployment_sweep` 的各阶段结果通过 `operators_ms` 提供耗时，通过 `roofline_by_pp` 按流水段顺序提供各算子的 `flops`、`hbm_bytes` 和 `ms`，三项使用同一均摊口径。
 
 每个点模拟一批同时到达、长度相同的请求，采用单束解码和单批 PP 调度。首 token 在 Prefill 完成时返回。常规解码按首、末 Decode 步的平均耗时估算，末步使用最长 KV 检查容量。PD 分离会把整批提示词的逻辑 KV 字节数除以跨池有效总带宽，将一次传输的时间均摊进 TPOT。只生成一个 token 时，TPOT 留空，跨池传输为零。
 

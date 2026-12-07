@@ -105,16 +105,30 @@ def pool_controls(title, key, systems, experts):
     return pool, st.empty()
 
 
+def add_limit_line(fig, xs, limit, label, *, align="left"):
+    if not xs:
+        return
+    start, end = min(xs), max(xs)
+    fig.add_shape(type="line", xref="x", x0=start, x1=end, yref="y", y0=limit, y1=limit,
+                  line=dict(color="#868B95", dash="dot"))
+    # Plotly annotations use log coordinates on this axis, while shapes use data coordinates.
+    fig.add_annotation(xref="x", x=math.log10(start if align == "left" else end),
+                       yref="y", y=limit, text=label, showarrow=False,
+                       xanchor=align, yanchor="bottom")
+
+
 def curve(rows, key, title, unit, color, limit=None, height=240):
     xs = [row["concurrency"] for row in rows]
+    ys = [row.get(key) for row in rows]
     fig = go.Figure(go.Scatter(
-        x=xs, y=[row.get(key) for row in rows], mode="lines+markers",
+        x=xs, y=ys, mode="lines+markers",
         connectgaps=False, line=dict(color=color, width=3),
         marker=dict(size=7, color=color),
         hovertemplate=f"并发 %{{x}}<br>{title} %{{y:,.2f}} {unit}<extra></extra>",
     ))
     if limit is not None:
-        fig.add_hline(y=limit, line_dash="dot", annotation_text=f"有效总带宽 {limit:,.1f} {unit}")
+        add_limit_line(fig, [x for x, y in zip(xs, ys) if y is not None], limit,
+                       f"有效总带宽 {limit:,.1f} {unit}", align="right")
     fig.update_layout(
         height=height, margin=dict(l=8, r=12, t=25 if limit is not None else 8, b=8), showlegend=False,
         font=dict(family='"Inter", "Noto Sans CJK SC", sans-serif', size=13),
@@ -140,13 +154,14 @@ def resource_curve(rows, metric, limit_key, unit):
     for stage, (name, color) in STAGES.items():
         samples = [row.get("stages", {}).get(stage, {}) for row in rows]
         ys = [s.get(metric) for s in samples]
-        if all(y is None for y in ys):
+        valid_xs = [x for x, y in zip(xs, ys) if y is not None]
+        if not valid_xs:
             continue
         limit = next((s[limit_key] for s in samples if s.get(limit_key)), None)
         if metric == "compute_utilization_pct":
             limit = 100.0
         if limit is not None:
-            limits.setdefault(limit, []).append(name)
+            limits.setdefault(limit, {})[name] = valid_xs
         custom = []
         marker = "circle" if stage == "prefill" else "diamond"
         symbols = []
@@ -169,9 +184,8 @@ def resource_curve(rows, metric, limit_key, unit):
         st.caption("当前并发点没有可展示的阶段数据。")
         return
     for limit, stages in limits.items():
-        fig.add_hline(y=limit, line_dash="dot", line_color="#868B95",
-                      annotation_text=f"{' / '.join(stages)} 上限 {limit:,.1f} {unit}",
-                      annotation_position="top left")
+        limit_xs = [x for stage_xs in stages.values() for x in stage_xs]
+        add_limit_line(fig, limit_xs, limit, f"{' / '.join(stages)} 上限 {limit:,.1f} {unit}")
     fig.update_layout(height=RESOURCE_CHART_HEIGHT, margin=dict(l=8, r=12, t=25, b=6),
                       legend=dict(orientation="h", y=-0.24), yaxis=dict(title=unit, rangemode="tozero"))
     concurrency_axis(fig, xs)
@@ -183,40 +197,94 @@ def concurrency_axis(fig, xs):
                      tickvals=xs if len(xs) <= 8 else None, ticktext=list(map(str, xs)) if len(xs) <= 8 else None)
 
 
-def operator_comparison(rows, stage):
-    name, _ = STAGES[stage]
-    xs = [row["concurrency"] for row in rows]
-    samples = [row.get("stages", {}).get(stage, {}).get("operators_ms") for row in rows]
-    totals = [sum(s.values()) if s else 0. for s in samples]
-    peaks = {}
-    for sample in samples:
-        for op, ms in (sample or {}).items():
-            peaks[op] = max(ms, peaks.get(op, 0.0))
-    if not peaks:
-        st.caption(f"当前配置没有可展示的 {name} 算子耗时。")
-        return
-    ranked = sorted(peaks, key=peaks.get, reverse=True)
-    selected = st.multiselect(f"{name} 算子与通信", ranked, default=ranked[:6], key=f"{stage}_operators",
-                              help="默认显示在可行并发点上耗时峰值最高的六项，可添加其他算子或通信项。")
-    if not selected:
-        return
-    unit = "ms/批" if stage == "prefill" else "ms/token"
+def operator_roofline(profile, pp_index, selected, styles, unit, stage):
+    card = profile["roofline_by_pp"][pp_index]
+    points = {op: card[op] for op in selected if op in card}
+    peak = profile["peak_compute_tflops"]
+    bandwidth = profile["peak_bandwidth_gib_s"]
+    slope = bandwidth * 2**30 / 1e12  # TFLOP/s per FLOP/B
+    ridge = peak / slope
+    intensities = {op: work["flops"] / work["hbm_bytes"] for op, work in points.items()}
+    x_values = [ridge, *intensities.values()]
+    start, end = min(x_values) / 2, max(x_values) * 2
     fig = go.Figure()
-    ranks = {op: index for index, op in enumerate(ranked)}
-    dashes = ("solid", "dash", "dot")
+    fig.add_scatter(x=[start, ridge, end], y=[slope * start, peak, peak], mode="lines",
+                    name="硬件上限", line=dict(color="#868B95", dash="dot"), hoverinfo="skip")
+    for op, work in points.items():
+        intensity = intensities[op]
+        rate = work["flops"] / (work["ms"] * 1e9)
+        ceiling = min(peak, intensity * slope)
+        fig.add_scatter(x=[intensity], y=[rate], mode="markers", name=op,
+                        marker=dict(color=styles[op]["color"], size=10),
+                        customdata=[[work["ms"], 100 * rate / ceiling]],
+                        hovertemplate=(f"{op}<br>算术强度 %{{x:,.2f}} FLOP/B<br>有效算力 %{{y:,.2f}} TFLOP/s"
+                                       f"<br>占该强度上限 %{{customdata[1]:.1f}}%<br>单卡耗时 %{{customdata[0]:,.3f}} {unit}<extra></extra>"))
+    fig.update_layout(height=440, showlegend=False, hovermode="x unified",
+                      xaxis=dict(type="log", title="算术强度（FLOP/B）"),
+                      yaxis=dict(type="log", title="单卡有效算力（TFLOP/s）"),
+                      margin=dict(l=8, r=12, t=18, b=12))
+    st.plotly_chart(fig, key=f"{stage}_roofline", config={"displayModeBar": False})
+    st.caption(f"虚线按单卡 HBM 带宽 {bandwidth:,.1f} GiB/s 和峰值算力 {peak:,.1f} TFLOP/s 绘制。"
+               f"拐点为 {ridge:,.2f} FLOP/B，左侧受带宽上限约束，右侧受算力上限约束。")
+    if not points:
+        st.caption("所选项在这张代表卡上没有可绘制的算术强度。纯通信项可在耗时图中查看。")
+
+
+def operator_timing(xs, samples, selected, styles, unit, concurrency, stage):
+    totals = [sum(s.values()) if s else 0. for s in samples]
+    fig = go.Figure()
     for op in selected:
-        rank = ranks[op]
         ys = [s.get(op, 0.0) if s is not None else None for s in samples]
         shares = [100 * y / total if total else None for y, total in zip(ys, totals)]
         fig.add_scatter(x=xs, y=ys, customdata=shares, name=op, mode="lines+markers", connectgaps=False,
-                        line=dict(color=qualitative.T10[rank % len(qualitative.T10)], dash=dashes[rank % len(dashes)]),
+                        line=styles[op],
                         hovertemplate=f"{op}　%{{y:,.3f}} {unit}（%{{customdata:.1f}}%）<extra></extra>")
+    fig.add_vline(x=concurrency, line=dict(color="#868B95", width=1, dash="dot"), layer="below")
     concurrency_axis(fig, xs)
     fig.update_layout(height=440, hovermode="x unified", showlegend=True,
                       yaxis=dict(title=f"耗时（{unit}）", rangemode="tozero"),
                       legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"),
                       margin=dict(l=8, r=12, t=18, b=12))
-    st.plotly_chart(fig, config={"displayModeBar": False})
+    st.plotly_chart(fig, key=f"{stage}_operator_timing", config={"displayModeBar": False})
+
+
+def operator_comparison(rows, stage):
+    name, _ = STAGES[stage]
+    xs = [row["concurrency"] for row in rows]
+    profiles = [row.get("stages", {}).get(stage, {}) for row in rows]
+    samples = [p.get("operators_ms") for p in profiles]
+    available = {x: p for x, p in zip(xs, profiles) if p.get("operators_ms")}
+    if not available:
+        st.caption(f"当前配置没有可展示的 {name} 算子耗时。")
+        return
+    peaks = {}
+    for profile in available.values():
+        for op, ms in profile["operators_ms"].items():
+            peaks[op] = max(ms, peaks.get(op, 0.0))
+    ranked = sorted(peaks, key=peaks.get, reverse=True)
+    dashes = ("solid", "dash", "dot")
+    styles = {op: dict(color=qualitative.T10[i % len(qualitative.T10)], dash=dashes[i % len(dashes)])
+              for i, op in enumerate(ranked)}
+    pp = len(next(iter(available.values()))["roofline_by_pp"])
+    controls = st.columns([3, 1, 1] if pp > 1 else [3, 1])
+    selected = controls[0].multiselect(f"{name} 算子与通信", ranked, default=ranked[:6], key=f"{stage}_operators",
+                                       help="两图共用算子选项和颜色，默认选择耗时峰值最高的六项。")
+    concurrency = controls[1].selectbox("Roofline 并发数", list(available), index=len(available) - 1,
+                                        key=f"{stage}_roofline_concurrency")
+    pp_stage = 1
+    if pp > 1:
+        pp_stage = controls[2].selectbox("Roofline 流水段", range(1, pp + 1), key=f"{stage}_roofline_pp")
+    if not selected:
+        return
+    unit = "ms/批" if stage == "prefill" else "ms/token"
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**单卡 Roofline**")
+        operator_roofline(available[concurrency], pp_stage - 1, selected, styles, unit, stage)
+    with right:
+        st.markdown("**算子耗时对照**")
+        operator_timing(xs, samples, selected, styles, unit, concurrency, stage)
+        st.caption("耗时累计各流水段的同名算子，竖虚线标记左图所选并发数。")
 
 
 with st.sidebar:
@@ -341,8 +409,9 @@ if split and output_len > 1 and valid:
               limit=bandwidth, height=RESOURCE_CHART_HEIGHT)
         st.caption("整池平均带宽等于交接数据量除以首 token 后的整批耗时，包含链路空闲时间。虚线为传输期间采用的有效总带宽。")
 
-st.subheader("算子耗时对照")
-st.caption("每条曲线表示一个算子或通信项在各层的累计耗时。悬停在同一并发点可对照各项耗时和阶段占比。Prefill 按整批计，Decode 按首 token 后每个输出 token 均摊。")
+st.subheader("算子 Roofline 与耗时对照")
+st.caption("左图按所选流水段代表卡的算子 FLOPs、HBM 读写字节和执行时间估算。两图中同色表示同一算子。"
+           "Prefill 耗时按整批计，Decode 按首 token 后每个输出 token 均摊。")
 prefill_tab, decode_tab = st.tabs(["Prefill 算子", "Decode 算子"])
 with prefill_tab:
     operator_comparison(rows, "prefill")

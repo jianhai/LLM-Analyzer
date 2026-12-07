@@ -27,7 +27,7 @@ if args.suite == "website":
         if page.name.startswith("4"):
             assert any(t.value == "Coming Soon." for t in app.title)
         elif page.name == "5_Deployment.py":
-            assert len(app.get("plotly_chart")) == 8
+            assert len(app.get("plotly_chart")) == 10
             baseline = app.dataframe[0].value
             app.radio(key="deployment_mode").set_value("PD 分离").run()
             app.selectbox(key="decode_system").select("A100_80GB_GPU").run()
@@ -45,10 +45,18 @@ if args.suite == "website":
             def chart_spec(index):
                 return json.loads(app.get("plotly_chart")[index].proto.spec)
 
+            def assert_limit_span(index, start, end):
+                shapes = chart_spec(index)["layout"]["shapes"]
+                assert shapes
+                for shape in shapes:
+                    assert shape["xref"] == "x" and shape["line"]["dash"] == "dot"
+                    assert (shape["x0"], shape["x1"]) == (start, end), shape
+
             capacity = chart_spec(3)
             assert [trace["name"] for trace in capacity["data"]] == ["Prefill", "Decode"]
             assert capacity["data"][0]["y"] == (split["Prefill 单卡权重 (GiB)"] + split["Prefill 单卡 KV (GiB)"]).tolist()
-            assert capacity["layout"]["shapes"]
+            for index in (3, 4, 5, 6):
+                assert_limit_span(index, split["并发数"].min(), split["并发数"].max())
             assert all(trace["y"][0] > 0 for trace in chart_spec(4)["data"])
             for stage, trace in zip(("Prefill", "Decode"), chart_spec(5)["data"]):
                 assert trace["name"] == stage
@@ -58,9 +66,24 @@ if args.suite == "website":
                 assert trace["y"] == split[f"{stage} 单卡算力利用率 (%)"].tolist()
             assert chart_spec(5)["layout"]["shapes"][0]["y0"] == 100
             default_operators = app.multiselect(key="decode_operators").value
-            reference = {trace["name"]: trace for trace in chart_spec(8)["data"]}
-            for index, unit in [(7, "ms/批"), (8, "ms/token")]:
+            reference = {trace["name"]: trace for trace in chart_spec(10)["data"]}
+            from GenZ._bridge import call
+            devices = call("systems", builtin_only=True)
+            for tab, index, unit, device in zip(app.tabs, (8, 10), ("ms/批", "ms/token"),
+                                                ("H100_GPU", "A100_80GB_GPU")):
+                peak, bw = devices[device]["Flops"], devices[device]["Memory_BW"]
+                columns = tab.get("flex_container")[-1].get("column")
+                roof, timing = [col.get("plotly_chart")[0] for col in columns]
+                assert roof.proto.id.endswith("_roofline") and timing.proto.id.endswith("_operator_timing")
+                roof_spec = json.loads(roof.proto.spec)
                 spec = chart_spec(index)
+                assert roof_spec["layout"]["height"] == spec["layout"]["height"]
+                assert all(roof_spec["layout"][axis]["type"] == "log" for axis in ("xaxis", "yaxis"))
+                envelope, *points = roof_spec["data"]
+                assert envelope["y"][1:] == [peak, peak]
+                assert abs(envelope["x"][1] * bw * 2**30 / 1e12 - peak) < 1e-9
+                timing_colors = {t["name"]: t["line"]["color"] for t in spec["data"]}
+                assert points and all(p["marker"]["color"] == timing_colors[p["name"]] for p in points)
                 axes = {k for k in spec["layout"] if k.startswith(("xaxis", "yaxis"))}
                 assert axes == {"xaxis", "yaxis"}
                 assert spec["layout"]["xaxis"]["title"]["text"] == "并发数"
@@ -69,37 +92,57 @@ if args.suite == "website":
                 assert len({trace["line"]["color"] for trace in spec["data"]}) == len(spec["data"])
             for selected in [[], default_operators[:1], default_operators[1:4], default_operators]:
                 app.multiselect(key="decode_operators").set_value(selected).run()
-                assert len(app.get("plotly_chart")) == (9 if selected else 8)
+                assert len(app.get("plotly_chart")) == (11 if selected else 9)
                 if selected:
-                    assert chart_spec(8)["data"] == [reference[name] for name in selected]
+                    assert chart_spec(10)["data"] == [reference[name] for name in selected]
+            app.selectbox(key="decode_roofline_concurrency").select(1).run()
+            qkv = next(p for p in chart_spec(9)["data"] if p["name"] == "QKV")
+            assert qkv["x"] == [1.]  # BF16 weight-only traffic at batch 1
+            assert chart_spec(10)["layout"]["shapes"][0]["x0"] == 1
+            app.selectbox(key="decode_roofline_concurrency").select(4).run()
+            assert next(p for p in chart_spec(9)["data"] if p["name"] == "QKV")["x"] == [4.]
             app.multiselect(key="decode_operators").set_value(["P→D KV transfer"]).run()
-            transfer_trace = chart_spec(8)["data"][0]
+            assert [t["name"] for t in chart_spec(9)["data"]] == ["硬件上限"]
+            transfer_trace = chart_spec(10)["data"][0]
             assert transfer_trace["name"] == "P→D KV transfer"
             assert all(abs(a - b / 127) < 1e-10 for a, b in zip(transfer_trace["y"], split["KV 传输 (ms)"]))
             app.multiselect(key="decode_operators").set_value(default_operators).run()
             next(w for w in app.number_input if w.label == "输出 tokens").set_value(1).run()
             assert app.metric[2].value == "—" and app.dataframe[0].value[speed].isna().all()
-            assert len(app.get("plotly_chart")) == 5
+            assert len(app.get("plotly_chart")) == 6
             next(w for w in app.number_input if w.label == "输出 tokens").set_value(128).run()
-            app.text_input[0].set_value("1，65536").run()
+            app.text_input[0].set_value("3，11，65536").run()
             mixed = app.dataframe[0].value
-            assert mixed["并发数"].tolist() == [1, 65536]
-            assert mixed["失败原因"].notna().tolist() == [False, True]
-            assert mixed[speed].isna().tolist() == [False, True]
+            assert mixed["并发数"].tolist() == [3, 11, 65536]
+            assert mixed["失败原因"].notna().tolist() == [False, False, True]
+            assert mixed[speed].isna().tolist() == [False, False, True]
             assert chart_spec(3)["data"][0]["marker"]["symbol"][-1] == "x"
             assert chart_spec(4)["data"][0]["y"][-1] is None
             assert chart_spec(5)["data"][0]["y"][-1] is None
-            assert all(trace["y"][-1] is None and not trace["connectgaps"] for trace in chart_spec(8)["data"])
+            assert all(trace["y"][-1] is None and not trace["connectgaps"] for trace in chart_spec(10)["data"])
+            assert app.selectbox(key="decode_roofline_concurrency").options == ["3", "11"]
+            assert_limit_span(3, 3, 65536)
+            for index in (4, 5, 6):
+                assert_limit_span(index, 3, 11)
+            app.text_input[0].set_value("7").run()
+            for index in (3, 4, 5, 6):
+                assert_limit_span(index, 7, 7)
             app.text_input[0].set_value("0").run()
             assert app.error and not app.get("plotly_chart")
             app.text_input[0].set_value("1,4").run()
+            app.number_input(key="prefill_pp").set_value(2).run()
+            app.multiselect(key="prefill_operators").set_value(["QKV", "classifier"]).run()
+            assert [p["name"] for p in chart_spec(7)["data"][1:]] == ["QKV"]
+            app.selectbox(key="prefill_roofline_pp").select(2).run()
+            assert [p["name"] for p in chart_spec(7)["data"][1:]] == ["QKV", "classifier"]
+            app.number_input(key="prefill_pp").set_value(1).run()
             example = ROOT / "data/import-example.json"
             app.file_uploader[0].set_value((example.name, example.read_bytes(), "application/json")).run()
             app.button[0].click().run()
             assert app.selectbox(key="deployment_model").value == "lab/Demo-Decoder"
             assert app.selectbox(key="prefill_system").value == "Lab-Accelerator"
             app.selectbox(key="decode_system").select("Lab-Accelerator").run()
-            assert len(app.get("plotly_chart")) == 9 and not app.error
+            assert len(app.get("plotly_chart")) == 11 and not app.error
             imported_metrics = app.dataframe[0].value
             for category, name in [("设备", "Lab-Accelerator"), ("模型", "lab/Demo-Decoder")]:
                 app.selectbox(key="delete_selection").select(f"{category} · {name}").run()
@@ -124,7 +167,7 @@ if args.suite == "website":
             assert (updated["TTFT (ms)"] > imported_metrics["TTFT (ms)"]).all()
             assert (updated["TPOT (ms/token)"] > imported_metrics["TPOT (ms/token)"]).all()
             assert (updated[speed] < imported_metrics[speed]).all()
-            assert len(app.get("plotly_chart")) == 9 and not app.error
+            assert len(app.get("plotly_chart")) == 11 and not app.error
             app.radio(key="deployment_mode").set_value("PD 共置").run()
             glm = ROOT / "data/glm-5.3-w4a8c8-ascend-910b3.json"
             legacy = json.loads(glm.read_bytes())
@@ -142,7 +185,9 @@ if args.suite == "website":
             assert glm_frame["Prefill 单卡 KV (GiB)"].tolist() == [468 / 1024] * 2
             assert any("共 16 张卡" in msg.value for msg in app.caption)
             assert any("Attention DP 4" in msg.value for msg in app.caption)
-            assert len(app.get("plotly_chart")) == 8 and not app.error
+            assert len(app.get("plotly_chart")) == 10 and not app.error
+            for index in (6, 8):
+                assert chart_spec(index)["data"][0]["y"][1:] == [313., 313.]
             precision.select("int8").run()
             assert (app.dataframe[0].value["Prefill 单卡权重 (GiB)"] == 2 * glm_frame["Prefill 单卡权重 (GiB)"]).all()
             precision.select("w4a8c8").run()

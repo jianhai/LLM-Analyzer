@@ -94,11 +94,11 @@ impl Estimator<'_> {
         let s = analysis::summary(&rows, false)?;
         let mut work = Execution::default();
         analysis::visit(&rows, |row, repeats| {
-            work.total.flops += repeats * number(row, analysis::OPS)? * 1e6;
             work.record(
                 row["Layer Name"].as_str().ok_or("Missing layer name")?,
                 repeats * number(row, LATENCY)?,
                 repeats * number(row, "HBM bytes")?,
+                repeats * number(row, analysis::OPS)? * 1e6,
             );
             Ok(())
         })?;
@@ -237,21 +237,18 @@ impl Estimator<'_> {
                 vectors * m.head_dim as f64 * tensor_precision(&self.system.bits)?.activation_bytes;
             let partial = bytes + vectors * 8.;
             if suffix.is_some() {
-                attention.work.record(
+                attention.work.record_transfer(
                     "CP AllReduce",
                     1000. * collective_seconds(1, partial, p.cp, &self.system)?,
-                    0.,
                 );
             } else {
-                attention.work.record(
+                attention.work.record_transfer(
                     "CP AllGather",
                     1000. * collective_seconds(3, bytes, p.cp, &self.system)?,
-                    0.,
                 );
-                attention.work.record(
+                attention.work.record_transfer(
                     "CP ReduceScatter",
                     1000. * collective_seconds(3, partial, p.cp, &self.system)?,
-                    0.,
                 );
             }
         }
@@ -334,6 +331,7 @@ impl Estimator<'_> {
                 1000. * bytes_read
                     / (analysis::GIB * self.system.offchip_mem_bw * self.system.memory_efficiency),
                 bytes_read,
+                0.,
             );
             if suffix.is_some() {
                 let mut proposal = std::mem::take(&mut extra.work);
@@ -370,17 +368,16 @@ impl Estimator<'_> {
             }
             result.record_capacity(cost.weights, cost.kv);
             result.work.add(&cost.work, 1.);
-            result.cards.push(cost.work.total);
+            result.cards.push(cost.work);
         }
         if p.pp > 1 {
             let bytes = batch as f64
                 * seq as f64
                 * m.hidden_size as f64
                 * tensor_precision(&self.system.bits)?.activation_bytes;
-            result.work.record(
+            result.work.record_transfer(
                 "PP transfer",
                 (p.pp - 1) as f64 * 1000. * collective_seconds(5, bytes, 1, &self.system)?,
-                0.,
             );
         }
         Ok(result)

@@ -174,6 +174,7 @@ fn capacity_failure_is_local_to_one_point_and_bad_configs_are_rejected() {
     let failed = &rows[1]["stages"]["prefill"];
     assert!(value(failed, "hbm_gib") > value(failed, "capacity_gib"));
     assert!(failed.get("operators_ms").is_none());
+    assert!(failed.get("roofline_by_pp").is_none());
     assert!(failed.get("hbm_bandwidth_gib_s").is_none());
     q["prefill"]["ep"] = json!(2);
     assert!(execute(&q).is_err());
@@ -250,6 +251,38 @@ fn phase_profiles_reconcile_with_latency_and_track_the_correct_device() {
                 .unwrap()
                 > 0.
         );
+        let prefill = &row["stages"]["prefill"];
+        let cards = prefill["roofline_by_pp"].as_array().unwrap();
+        assert_eq!(cards.len(), 2);
+        let batch = value(row, "concurrency");
+        // Local QKV GEMM: 512 prompt tokens, 4096 input and 3072 output channels, 16 layers.
+        let flops = 16. * 2. * batch * 512. * 4096. * 3072.;
+        let bytes = 16. * 2. * (batch * 512. * (4096. + 3072.) + 4096. * 3072.);
+        for card in cards {
+            close(value(&card["QKV"], "flops"), flops);
+            close(value(&card["QKV"], "hbm_bytes"), bytes);
+            close(
+                value(&card["QKV"], "ms"),
+                value(&prefill["operators_ms"], "QKV") / 2.,
+            );
+            assert!(card.get("CP AllGather").is_none());
+        }
+        assert!(cards[0].get("MTP · QKV").is_none());
+        assert!(cards[1]["MTP · QKV"]["flops"].as_f64().unwrap() > 0.);
+        let decode = &row["stages"]["decode"];
+        let card = &decode["roofline_by_pp"][0];
+        assert!(card.get("P→D KV transfer").is_none());
+        let draft = &card["MTP · QKV"];
+        close(
+            value(draft, "ms"),
+            value(&decode["operators_ms"], "MTP · QKV"),
+        );
+        // In each round, main QKV verifies one more position than draft QKV proposes.
+        let one_position_flops = 2. * batch * 4096. * 6144.;
+        close(
+            value(&card["QKV"], "flops") / 32. - value(draft, "flops"),
+            one_position_flops * value(row, "mtp_expected_rounds") / 16.,
+        );
         close(
             value(&row["stages"]["decode"]["operators_ms"], "P→D KV transfer"),
             value(row, "kv_transfer_ms") / 16.,
@@ -265,6 +298,7 @@ fn phase_profiles_reconcile_with_latency_and_track_the_correct_device() {
     assert!(failed["decode"].get("hbm_bandwidth_gib_s").is_none());
     assert!(failed["decode"].get("compute_tflops").is_none());
     assert!(failed["decode"].get("compute_utilization_pct").is_none());
+    assert!(failed["decode"].get("roofline_by_pp").is_none());
     q["output_tokens"] = json!(1);
     let single = execute(&q).unwrap();
     assert!(single[0]["stages"].get("decode").is_none());

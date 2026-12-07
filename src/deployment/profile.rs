@@ -24,31 +24,56 @@ impl CardWork {
 #[derive(Clone, Default)]
 pub(super) struct Execution {
     pub total: CardWork,
-    pub operators: BTreeMap<String, f64>,
+    operators: BTreeMap<String, CardWork>,
 }
 
 impl Execution {
-    pub fn record(&mut self, name: &str, ms: f64, bytes: f64) {
-        self.total.ms += ms;
-        self.total.bytes += bytes;
+    pub fn record(&mut self, name: &str, ms: f64, bytes: f64, flops: f64) {
+        let op = CardWork { ms, bytes, flops };
+        self.total.add(&op, 1.);
         if ms > 0. {
-            *self.operators.entry(name.to_owned()).or_default() += ms;
+            self.operators
+                .entry(name.to_owned())
+                .or_default()
+                .add(&op, 1.);
         }
     }
 
     pub fn add(&mut self, other: &Self, factor: f64) {
         if factor > 0. {
             self.total.add(&other.total, factor);
-            for (name, ms) in &other.operators {
-                *self.operators.entry(name.clone()).or_default() += ms * factor;
+            for (name, op) in &other.operators {
+                self.operators
+                    .entry(name.clone())
+                    .or_default()
+                    .add(op, factor);
             }
         }
+    }
+
+    pub fn record_transfer(&mut self, name: &str, ms: f64) {
+        self.record(name, ms, 0., 0.);
+    }
+
+    fn roofline(&self, tokens: f64) -> Value {
+        self.operators
+            .iter()
+            .filter(|(_, op)| op.flops > 0. && op.bytes > 0.)
+            .map(|(name, op)| {
+                let work = json!({
+                    "flops": op.flops / tokens,
+                    "hbm_bytes": op.bytes / tokens,
+                    "ms": op.ms / tokens,
+                });
+                (name.clone(), work)
+            })
+            .collect()
     }
 
     pub fn prefix(&mut self, prefix: &str) {
         self.operators = std::mem::take(&mut self.operators)
             .into_iter()
-            .map(|(name, ms)| (format!("{prefix} · {name}"), ms))
+            .map(|(name, op)| (format!("{prefix} · {name}"), op))
             .collect();
     }
 }
@@ -56,7 +81,7 @@ impl Execution {
 #[derive(Default)]
 pub(super) struct StageResult {
     pub work: Execution,
-    pub cards: Vec<CardWork>, // representative critical rank of each PP stage
+    pub cards: Vec<Execution>, // representative critical rank of each PP stage
     pub weights_mib: f64,
     pub kv_mib: f64,
 }
@@ -75,7 +100,8 @@ impl StageResult {
     pub fn add_sample(&mut self, sample: &Self, rounds: f64) {
         self.record_capacity(sample.weights_mib, sample.kv_mib);
         self.work.add(&sample.work, rounds);
-        self.cards.resize(sample.cards.len(), CardWork::default());
+        self.cards
+            .resize_with(sample.cards.len(), Execution::default);
         for (total, card) in self.cards.iter_mut().zip(&sample.cards) {
             total.add(card, rounds);
         }
@@ -99,19 +125,22 @@ impl StageResult {
         if feasible {
             let mut bandwidth = 0_f64;
             let mut tflops = 0_f64;
-            for card in self.cards.iter().filter(|c| c.ms > 0.) {
+            for card in self.cards.iter().map(|c| &c.total).filter(|c| c.ms > 0.) {
                 bandwidth = bandwidth.max(1000. * card.bytes / (GIB * card.ms));
                 tflops = tflops.max(card.flops / (1e9 * card.ms));
             }
             result["hbm_bandwidth_gib_s"] = json!(bandwidth);
             result["compute_tflops"] = json!(tflops);
             result["compute_utilization_pct"] = json!(100. * tflops / peak_tflops);
+            let tokens = tokens as f64;
             result["operators_ms"] = self
                 .work
                 .operators
                 .iter()
-                .map(|(name, ms)| (name.clone(), json!(ms / tokens as f64)))
+                .map(|(name, op)| (name.clone(), json!(op.ms / tokens)))
                 .collect();
+            result["roofline_by_pp"] =
+                Value::Array(self.cards.iter().map(|c| c.roofline(tokens)).collect());
         }
         Ok(result)
     }
