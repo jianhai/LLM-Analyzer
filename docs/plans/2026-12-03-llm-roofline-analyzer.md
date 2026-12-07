@@ -971,3 +971,29 @@ QSA 预算 2048 token、indexer 4 查询头 / 1 键头 × 128、压缩比 4;门�
 - 验证:workspace 测试 171 项(parity 28 组不动);clippy host + wasm32 零警告;浏览器验收 Qwen4 24/24、
   混合 32/32、原有 37 + 18 项不回归(根路径与 `/Analyzer/` 的 release 构建各一遍)。
 
+## 2026-12-07 GLM-5.3:MLA + DSA(跨层共享 indexer)+ 前 3 层稠密的 MoE
+
+用户「继续增加Zai/GLM5.3 模型」。查到是 `zai-org/GLM-5.3`(`model_type glm_moe_dsa`,FP8 块量化 checkpoint,
+官方口径 744B 总 / 40B 激活):78 层全是 MLA(H 64、Q 秩 2048、KV 秩 512 + 64 RoPE、192 / 256 维)+ DSA
+(lightning indexer 32 头 × 128、top-2048、每 4 层选一次 top-k → 21 层自带 indexer、57 层复用);
+`first_k_dense_replace 3`:前 3 层稠密 FFN(12288),后 75 层 MoE(256 专家 top-8 + 1 共享,中间维 2048)。
+按 safetensors 形状逐项求和 = 743,375,831,040,加归一化与 MTP 层(约 9.95B)恰好等于 checkpoint 全部张量。
+用户选「完整建模」+「两个 fp8 8 卡预设」。设计文档 `docs/plans/2026-12-07-glm53-mla-dsa-design.md`
+(§7.1 公开实测锚点取自 SGLang cookbook,§8 实施偏差),分支 `feat/glm53-mla-dsa`(基于 `main`)。
+
+- analyzer:`ModelConfig.mla`(`MlaAttn`:两个相位都按权重吸收形态计)、`MoeConfig.{shared_expert_gate, dense_layers}`、
+  `Indexer.{share_every, skip_offset}`;新算子 `QKV down / Q up / KV up / Indexer q`;`Logit` 的 d = KV 秩 + RoPE、
+  `Attend` 的 d = KV 秩并以 `w_on` 复用 `Logit` 刚读入的潜在向量(新驻留态 `PREFILL_ATTEND_KV_ONCHIP` /
+  `DECODE_KV_ONCHIP`);`Op::kv_elems` 改为只计片外读到的 KV;KV 闭式按「每层 576 + 21 层 indexer 键」,
+  **TP 下每卡复制不缩小**;`validate` 查 MLA 各维、稠密层数、indexer 共享频率,并拒绝 MLA + 混合注意力。
+- 模型表加 `zai-org/GLM-5.3`(743,375,831,040 参数、40,297,758,720 激活、93 KiB KV/token bf16)。
+- UI:概要加「注意力 MLA 秩 2048/512」与「indexer 层 21 / 78」(文案实测折行后改短);预设「GLM-5.3 8卡」
+  「GLM-5.3 32K」(8×GH200 · fp8 · TP 8,共 14);自定义编辑器提示 MLA 与稠密首层。
+- README(两份):目录 13 行、脚注 ⁵、预设 14 个、建模假设加 2 行(MLA / DSA indexer 与稠密首层);
+  顺手改正「不建模 MoE」与 roadmap。
+- 验证:workspace 测试 187 项(parity 28 组不动);clippy host + wasm32 零警告;浏览器验收 GLM 32/32
+  (根路径与 `/Analyzer/`),Qwen4 24 / 混合 32 / 原有 37 + 18 项不回归。
+- 分析结论(8×GH200 fp8 TP8):8K/1K、batch 1 → TTFT 87.2 ms、TPOT 4.24 ms、236 tok/s、88.23 GiB;
+  32K → TPOT 4.25 ms(几乎不涨),256K → 5.05 s 里 indexer 占 59%;batch 128 → 4,921 tok/s;
+  对照 SGLang cookbook(8×H200 FP8 + MTP)每步快 1.9–2.0×,roofline 是上界。
+
