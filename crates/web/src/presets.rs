@@ -23,7 +23,7 @@ pub struct Preset {
     pub bits: Bits,
 }
 
-/// 预设清单。顺序即按钮顺序:从「单卡基线」到「多卡 / 混合注意力 / 量化 / 长上下文 / 高并发」;
+/// 预设清单。顺序即按钮顺序:从「单卡基线」到「多卡 / 混合注意力 / MoE / 量化 / 长上下文 / 高并发」;
 /// 相邻两个一行,新增预设成对加以保持网格整齐。
 pub const PRESETS: &[Preset] = &[
     Preset {
@@ -85,6 +85,28 @@ pub const PRESETS: &[Preset] = &[
         label: "Qwen3.8 32K",
         hint: "Qwen3.8-27B · 单卡 H100 · bf16 · 32K 输入 + 1K 输出(KV 只算 16 层,长上下文显存几乎不涨)",
         model: "Qwen/Qwen3.8-27B",
+        system: "H100_GPU",
+        batch: 1,
+        in_len: 32768,
+        out_len: 1024,
+        tp: 1,
+        bits: Bits::Bf16,
+    },
+    Preset {
+        label: "Qwen4 35B",
+        hint: "Qwen4-35B-A3B(MoE 256×8 + 1 共享 · 稀疏注意力 · GDN)· 单卡 H100 · bf16 · 2K 上下文",
+        model: "Qwen/Qwen4-35B-A3B",
+        system: "H100_GPU",
+        batch: 1,
+        in_len: 2048,
+        out_len: 256,
+        tp: 1,
+        bits: Bits::Bf16,
+    },
+    Preset {
+        label: "Qwen4 35B 32K",
+        hint: "Qwen4-35B-A3B · 单卡 H100 · bf16 · 32K 输入 + 1K 输出(稀疏注意力只读预算内 2048 token)",
+        model: "Qwen/Qwen4-35B-A3B",
         system: "H100_GPU",
         batch: 1,
         in_len: 32768,

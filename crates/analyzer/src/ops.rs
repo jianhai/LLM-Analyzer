@@ -55,10 +55,12 @@ pub enum OpCategory {
     QKVO,
     /// 注意力(Q·Kᵀ、P·V 与线性注意力核心)
     Attention,
-    /// FFN(up+gate 与 down)
+    /// FFN(up+gate 与 down;MoE 的 router / 专家 / 共享专家也归这里)
     FFN,
     /// 集合通信
     Comm,
+    /// 门控残差(hyper-connections):残差流的低秩混合,既不是注意力也不是 FFN
+    Residual,
 }
 
 impl OpCategory {
@@ -70,6 +72,7 @@ impl OpCategory {
             OpCategory::Attention => "Attention",
             OpCategory::FFN => "FFN",
             OpCategory::Comm => "通信",
+            OpCategory::Residual => "Residual",
         }
     }
 }
@@ -100,6 +103,24 @@ pub enum Op {
         coll: Collective,
         elems: u64,
         nodes: u32,
+    },
+    /// MoE 的一组路由专家(整层)。
+    ///
+    /// 常驻权重是**全部** E 个专家(`weight_elems`);但每个 token 只过 top-k 个,
+    /// 一步之内只有被至少一个 token 命中的专家才从片外读一遍:
+    /// `E_eff = E × (1 − (1 − k/E)^(batch·n))`(均匀路由假设,流量的上界)。
+    /// batch·n = 1 时恰为 k 个;prefill 整段序列时 ≈ E(全部专家各读一遍)。
+    Experts {
+        name: &'static str,
+        /// 专家数(不按 TP 分片)
+        experts: u64,
+        top_k: u64,
+        /// 专家中间维(已按 TP 分片:Dm′ = ⌈Dm/tp⌉)
+        dim: u64,
+        d: u64,
+        /// 每序列本次调用的 token 数:prefill 为序列长度,decode 为 1
+        n: u64,
+        res: Residency,
     },
     /// 线性注意力(Gated DeltaNet)核心:因果卷积 + 门控 delta 规则的状态读写。
     ///
@@ -201,6 +222,15 @@ impl Op {
                     );
                 batch.saturating_mul(seq)
             }
+            // 路由专家:每 token 只过 top-k 个,每个专家 3·Dm′·D(up+gate 与 down)
+            Op::Experts {
+                top_k, dim, d, n, ..
+            } => batch
+                .saturating_mul(*n)
+                .saturating_mul(*top_k)
+                .saturating_mul(3)
+                .saturating_mul(*dim)
+                .saturating_mul(*d),
             Op::Sync { .. } => 0,
         }
     }
@@ -297,6 +327,29 @@ impl Op {
                     s,
                 }
             }
+            Op::Experts {
+                experts,
+                top_k,
+                dim,
+                d,
+                n,
+                ..
+            } => {
+                let active = active_experts(*experts, *top_k, batch.saturating_mul(*n));
+                let io = batch
+                    .saturating_mul(*n)
+                    .saturating_mul(*top_k)
+                    .saturating_mul(*d);
+                Tensors {
+                    a: io,
+                    w: active
+                        .saturating_mul(3)
+                        .saturating_mul(*dim)
+                        .saturating_mul(*d),
+                    o: io,
+                    s: 0,
+                }
+            }
             Op::Sync { .. } => Tensors {
                 a: 0,
                 w: 0,
@@ -306,10 +359,26 @@ impl Op {
         }
     }
 
-    /// 权重元素数(不含 batch,Weights 统计用):Gemm w=(m,k);其余 0
+    /// 权重元素数(不含 batch,Weights 统计用):Gemm w=(m,k);Experts 为全部专家;其余 0
     pub fn weight_elems(&self) -> u64 {
         match self {
             Op::Gemm { m, k, .. } => m.saturating_mul(*k),
+            Op::Experts {
+                experts, dim, d, ..
+            } => experts
+                .saturating_mul(3)
+                .saturating_mul(*dim)
+                .saturating_mul(*d),
+            _ => 0,
+        }
+    }
+
+    /// 本次调用实际从片外读到的**权重**元素数(含 batch):Gemm 为 m·k(每步都读整块),
+    /// Experts 为命中专家的那部分(见 `active_experts`);Attn / Gdn 的 w 是 KV / 状态,不算权重。
+    pub fn weight_read_elems(&self, batch: u64) -> u64 {
+        match self {
+            Op::Gemm { m, k, .. } => m.saturating_mul(*k),
+            Op::Experts { .. } => self.tensors(batch).w,
             _ => 0,
         }
     }
@@ -363,7 +432,10 @@ impl Op {
     /// 逐张量取整字节再相加,与 `roofline::tensor_time` 的计时口径一致。
     pub fn offchip_bytes(&self, batch: u64, b: Bits) -> u64 {
         let res = match self {
-            Op::Gemm { res, .. } | Op::Attn { res, .. } | Op::Gdn { res, .. } => *res,
+            Op::Gemm { res, .. }
+            | Op::Attn { res, .. }
+            | Op::Gdn { res, .. }
+            | Op::Experts { res, .. } => *res,
             Op::Sync { .. } => return 0,
         };
         let t = self.tensors(batch);
@@ -379,7 +451,8 @@ impl Op {
             Op::Gemm { name, .. }
             | Op::Attn { name, .. }
             | Op::Sync { name, .. }
-            | Op::Gdn { name, .. } => name,
+            | Op::Gdn { name, .. }
+            | Op::Experts { name, .. } => name,
         }
     }
 
@@ -390,8 +463,26 @@ impl Op {
             Op::Gemm { cat, .. } => *cat,
             Op::Attn { .. } | Op::Gdn { .. } => OpCategory::Attention,
             Op::Sync { .. } => OpCategory::Comm,
+            Op::Experts { .. } => OpCategory::FFN,
         }
     }
+}
+
+/// 一步之内被至少一个 token 命中的专家数(期望值,均匀且独立的路由):
+/// `E × (1 − (1 − k/E)^tokens)`。tokens = 0 → 0;tokens = 1 → k;tokens 很大 → E。
+///
+/// 真实路由更倾斜(少数专家承担更多 token),命中的专家只会更少 —— 所以它是流量的**上界**。
+fn active_experts(experts: u64, top_k: u64, tokens: u64) -> u64 {
+    if experts == 0 || tokens == 0 {
+        return 0;
+    }
+    let k = top_k.min(experts);
+    // 指数很大时 (1 − k/E)^tokens 直接下溢为 0;这里提前返回,省掉 powi 的精度 / 开销问题
+    if k == experts || tokens >= 10_000 {
+        return experts;
+    }
+    let hit = 1.0 - (1.0 - k as f64 / experts as f64).powi(tokens as i32);
+    (experts as f64 * hit).round() as u64
 }
 
 #[cfg(test)]
@@ -679,6 +770,81 @@ mod tests {
         let t = op.tensors(2);
         assert_eq!(t.a, 2 * (2048 * (10_240 + 48 * 128) + 3 * 10_240));
         assert_eq!(t.o, 2 * 2048 * 48 * 128);
+    }
+
+    /// Qwen4-35B-A3B 的一层路由专家:E=256、k=8、Dm=512、D=2048。
+    fn experts(n: u64, res: Residency) -> Op {
+        Op::Experts {
+            name: "experts",
+            experts: 256,
+            top_k: 8,
+            dim: 512,
+            d: 2048,
+            n,
+            res,
+        }
+    }
+
+    /// 路由专家:常驻权重是全部专家,decode 一步只读命中的 k 个(均匀路由期望)。
+    #[test]
+    fn experts_read_only_active_experts() {
+        let op = experts(1, Residency::DECODE);
+        // 常驻:256 × 3 × 512 × 2048 = 805,306,368(权重统计用)
+        assert_eq!(op.weight_elems(), 805_306_368);
+        // batch 1:恰好 8 个专家 × 3 × 512 × 2048 = 25,165,824 MAC / 元素
+        assert_eq!(op.macs(1), 25_165_824);
+        let t = op.tensors(1);
+        assert_eq!(t.w, 25_165_824);
+        assert_eq!(t.a, 8 * 2048);
+        assert_eq!(t.o, 8 * 2048);
+        // decode:只有 w 出芯片(激活在片上);状态为 0
+        assert_eq!(op.offchip_bytes(1, Bits::Bf16), t.w_bytes(Bits::Bf16));
+        assert_eq!(t.s, 0);
+        // batch 增大:命中的专家数按 E·(1 − (1 − k/E)^B) 上升,逐步逼近 E
+        for (b, active) in [(2u64, 16u64), (8, 57), (32, 163), (128, 252), (256, 256)] {
+            assert_eq!(op.tensors(b).w, active * 3 * 512 * 2048, "batch {b}");
+            assert_eq!(
+                op.macs(b),
+                b * 25_165_824,
+                "MACs 随 batch 线性,与命中数无关"
+            );
+        }
+        // prefill(整段 2048 token):全部专家各读一遍,MACs = S × k × 3·Dm·D
+        let pre = experts(2048, Residency::ALL_OFF);
+        assert_eq!(pre.tensors(1).w, 805_306_368);
+        assert_eq!(pre.macs(1), 2048 * 8 * 3 * 512 * 2048);
+        // prefill 全片外:激活(读入 + 写出)也出芯片
+        let tp = pre.tensors(2);
+        assert_eq!(pre.offchip_bytes(2, Bits::Bf16), tp.total_bytes(Bits::Bf16));
+        assert_eq!(pre.kv_elems(4), 0);
+        assert_eq!(pre.state_bytes(1, Bits::Bf16), 0);
+        assert_eq!(pre.category(), OpCategory::FFN);
+        assert_eq!(pre.name(), "experts");
+        // TP 分片中间维(Dm′ = 64):常驻权重与 MACs 都按 1/8
+        let sharded = Op::Experts {
+            name: "experts",
+            experts: 256,
+            top_k: 8,
+            dim: 64,
+            d: 2048,
+            n: 1,
+            res: Residency::DECODE,
+        };
+        assert_eq!(sharded.weight_elems(), 805_306_368 / 8);
+        assert_eq!(sharded.macs(1), 25_165_824 / 8);
+        // 饱和不回绕
+        let absurd = Op::Experts {
+            experts: u64::MAX,
+            top_k: u64::MAX,
+            dim: u64::MAX,
+            d: u64::MAX,
+            n: u64::MAX,
+            res: Residency::DECODE,
+            name: "experts",
+        };
+        assert_eq!(absurd.weight_elems(), u64::MAX);
+        assert_eq!(absurd.macs(1), u64::MAX);
+        assert_eq!(absurd.tensors(1).w, u64::MAX);
     }
 
     /// 常驻状态(decode 口径):状态矩阵 fp32 + 卷积窗口(按模型精度)。

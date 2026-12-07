@@ -18,6 +18,7 @@ pub const CATEGORIES: &[(OpCategory, &str)] = &[
     (OpCategory::Attention, "#3aa89b"),
     (OpCategory::FFN, "#d4b25e"),
     (OpCategory::Comm, "#ef5350"),
+    (OpCategory::Residual, "#a3b18a"),
 ];
 
 // 编译期提醒:`OpCategory` 新增变体时,这个 match 不再穷尽、编译失败 —— 改到这里的时候
@@ -29,7 +30,18 @@ const _: () = match OpCategory::Embedding {
     OpCategory::Attention => (),
     OpCategory::FFN => (),
     OpCategory::Comm => (),
+    OpCategory::Residual => (),
 };
+
+/// 图例只列这份报告里出现过的类别:没有通信算子(TP=1)或没有门控残差时,
+/// 对应的图例项点了没有反应,读者会以为它被关掉了(与「容量」孤儿项同一类问题)。
+fn legend_categories(report: &Report) -> Vec<&'static str> {
+    CATEGORIES
+        .iter()
+        .filter(|(c, _)| report.per_op.iter().any(|o| o.category == *c))
+        .map(|(c, _)| c.label())
+        .collect()
+}
 
 fn category_color(cat: OpCategory) -> &'static str {
     CATEGORIES
@@ -177,7 +189,7 @@ pub fn option(report: &Report) -> Value {
             "formatter": "fn:brkTip",
             "confine": true,
         },
-        "legend": { "top": 4, "data": CATEGORIES.iter().map(|(c, _)| c.label()).collect::<Vec<_>>() },
+        "legend": { "top": 4, "data": legend_categories(report) },
         "grid": [
             { "left": 72, "width": "36%", "top": 44, "bottom": 36 },
             { "left": "57%", "width": "36%", "top": 44, "bottom": 36 },
@@ -312,6 +324,50 @@ mod tests {
             .unwrap()
             .iter()
             .all(|d| d.as_str().unwrap() != "合计"));
+    }
+
+    /// 图例只列这份报告里出现过的类别:TP=1 没有通信算子就不列「通信」;
+    /// 门控残差(Residual)只在 Qwen4 这类模型里出现。
+    #[test]
+    fn legend_lists_only_present_categories() {
+        let legend = |r: &Report| -> Vec<String> {
+            option(r)["legend"]["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            legend(&report(1)),
+            ["Embedding", "QKVO", "Attention", "FFN"]
+        );
+        assert_eq!(
+            legend(&report(8)),
+            ["Embedding", "QKVO", "Attention", "FFN", "通信"]
+        );
+        let qwen4 = analyze(
+            models::get("Qwen/Qwen4-35B-A3B").unwrap(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: 1,
+                input_tokens: 2048,
+                output_tokens: 256,
+                tp: 1,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            legend(&qwen4),
+            ["Embedding", "QKVO", "Attention", "FFN", "Residual"]
+        );
+        // 系列仍然按全部类别生成(含 0 值的通信),只是不进图例
+        let o = option(&qwen4);
+        assert_eq!(
+            o["series"].as_array().unwrap().len(),
+            CATEGORIES.len() * 2 + 2
+        );
     }
 
     #[test]

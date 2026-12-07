@@ -47,7 +47,7 @@ Two crates, no framework between them and the math:
 
 - `crates/analyzer` — the modeling core. **Zero dependencies.** Pure functions over
   `ModelConfig` × `NpuSpec` × `Analysis` → `Report`. Runs and tests on the host.
-- `crates/web` — a Leptos 0.8 CSR app that renders it. Ships as **≈480 KB** of WASM.
+- `crates/web` — a Leptos 0.8 CSR app that renders it. Ships as **≈500 KB** of WASM.
 
 ## Features
 
@@ -70,9 +70,14 @@ Two crates, no framework between them and the math:
 - **Full what-if editing** — any model architecture, any hardware spec, any
   precision (fp32 → int2), TP 1 / 2 / 4 / 8. Built-in tables never get polluted by
   your edits.
-- **One-click presets** — ten realistic deployment shapes (70B on 8×H100, 405B on
-  8×B100, Qwen3.8-27B hybrid attention, int4 quantization, 32K long context,
-  batch 64, …) in a single click.
+- **MoE, sparse attention, gated residual** — Qwen4-35B-A3B is modeled block by
+  block: 256 routed experts with top-8 (a decode step reads only the experts it
+  actually hits) plus a shared expert, a 2048-token sparse-attention budget with
+  its indexer, hyper-connection mixers as their own operator category, and the
+  20B n-gram table counted as host memory rather than accelerator memory.
+- **One-click presets** — twelve realistic deployment shapes (70B on 8×H100, 405B on
+  8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, int4 quantization,
+  32K long context, batch 64, …) in a single click.
 - **Copy a summary** — one button turns the current configuration and its metrics into
   plain text you can paste into an issue or a chat window.
 - **Instant everything** — no requests, no loading states; the model rebuilds in
@@ -100,7 +105,7 @@ Two crates, no framework between them and the math:
 └────────────────────────────────┬─────────────────────────────────────┘
                                  │  trunk build --release
 ┌────────────────────────────────┴─────────────────────────────────────┐
-│   crates/web/dist/ — index.html + wasm (≈480 KB) + js + css + fonts   │
+│   crates/web/dist/ — index.html + wasm (≈500 KB) + js + css + fonts   │
 │   Pure static files: deploy anywhere, compute in the browser.        │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -121,8 +126,8 @@ ModelConfig + NpuSpec + Analysis
           │
           ▼
   Report { ttft_ms, tpot_ms, decode_throughput_tps, weight_bytes, kv_bytes,
-           kv_bytes_per_seq, state_bytes, state_bytes_per_seq,
-           total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
+           kv_bytes_per_seq, state_bytes, state_bytes_per_seq, active_weight_bytes,
+           host_weight_bytes, total_bytes, mem_size_bytes, fits_in_memory, per_op[] }
           │
           ├──▶ fmt::*           → metric cards
           ├──▶ charts/roofline  → log-log scatter against the roof
@@ -190,11 +195,13 @@ Regenerate the fixtures yourself (needs the GenZ package installed):
 GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 ```
 
-**The hybrid-attention model is outside this set.** GenZ has no linear-attention
-operator, so Qwen3.8-27B has no GenZ parity; its formulas are pinned by closed-form
-unit tests instead (parameter count 26,893,352,960 against the official
-`config.json`, KV and state bytes equal to the per-operator sums, GDN state traffic
-per decode step and per prefill chunk). See [Modeling assumptions](#modeling-assumptions).
+**The hybrid-attention and MoE models are outside this set.** GenZ has neither a
+linear-attention nor an expert operator, so Qwen3.8-27B and Qwen4-35B-A3B have no
+GenZ parity; their formulas are pinned by closed-form unit tests instead (parameter
+counts 26,893,352,960 and 35,033,268,224 against the official `config.json` and the
+safetensors shapes, KV / state / expert-traffic bytes equal to the per-operator sums,
+the number of experts a decode step hits, the sparse-attention window cap). See
+[Modeling assumptions](#modeling-assumptions).
 
 `tools/gen_parity.py` does the generation alone; `tools/refresh_parity.py` wraps it and
 also refreshes the numbers quoted in this section, so the docs cannot drift away from
@@ -208,7 +215,7 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 
 ## Built-in catalog
 
-**10 dense/GQA models + 1 hybrid-attention model** — plus fully custom architectures via the editor:
+**10 dense/GQA models + 2 hybrid models** (Qwen3.8-27B, Qwen4-35B-A3B) — plus fully custom architectures via the editor:
 
 | Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -227,10 +234,13 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 | Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 256 KiB |
 | **Alibaba · Qwen 3.8** | | | | | | |
 | Qwen 3.8 27B (hybrid)³ | 26.9 B | 64 (48 GDN + 16 attn) | 5120 | 24 / 4 | 17408 | 64 KiB |
+| **Alibaba · Qwen 4** | | | | | | |
+| Qwen 4 35B-A3B (MoE)⁴ | 35.0 B | 40 (30 GDN + 10 sparse attn) | 2048 | 16 / 2 | MoE 256 × 8 + 1 · 512 | 21 KiB |
 
 ¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
 ² KV cache per token at bf16 — K and V over the **full-attention layers**, before TP
-   sharding (all layers for the dense/GQA models; 16 of 64 for Qwen3.8-27B).
+   sharding (all layers for the dense/GQA models; 16 of 64 for Qwen3.8-27B; 10 of 40
+   for Qwen4-35B-A3B, plus its indexer keys).
    (Llama-3.1-8B: 128 KiB/token × 2304 tokens = 288 MiB, exactly the per-card
    figure the GenZ parity fixtures report.)
 ³ Hybrid attention (`model_type = qwen3_5`): 48 Gated DeltaNet layers
@@ -239,6 +249,14 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
    fp32 state of 146.8 MiB per sequence (144 MiB state matrices + 2.8 MiB conv
    windows) that does not grow with context — the memory readout shows it as
    its own segment. Vision tower and MTP draft head are not modeled; no GenZ parity.
+⁴ Qwen4-35B-A3B (`model_type = qwen4_moe`): every layer's FFN is a MoE — 256 routed
+   experts (top-8, intermediate 512) plus one shared expert; the 10 full-attention
+   layers are *sparse* (each query attends to at most 2048 tokens chosen by a
+   lightning indexer); 4-branch gated residual. "3B activated" ≈ the weights a
+   decode step reads (`active_weight_bytes`). The 20.5B n-gram embedding table lives
+   in **host memory** (official statement: no accelerator memory overhead) and is
+   reported separately; the 2B MTP head and the vision tower are not modeled.
+   KV/token includes the indexer's compressed keys (32 elements per layer).
 
 **17 accelerators**:
 
@@ -296,7 +314,7 @@ would silently zero out the whole memory model.
 
 ## Presets
 
-Ten one-click configurations, each a shape you would actually deploy:
+Twelve one-click configurations, each a shape you would actually deploy:
 
 | Preset | Configuration |
 |---|---|
@@ -306,6 +324,8 @@ Ten one-click configurations, each a shape you would actually deploy:
 | Qwen 32B | Qwen2.5-32B · 4×H100 (TP 4) · bf16 · 2K context |
 | Qwen3.8 27B | Qwen3.8-27B (hybrid GDN + attention) · 1×H100 · bf16 · 2K context |
 | Qwen3.8 32K | Qwen3.8-27B · 1×H100 · bf16 · 32K input + 1K output |
+| Qwen4 35B | Qwen4-35B-A3B (MoE 256×8 + 1 shared · sparse attention · GDN) · 1×H100 · bf16 · 2K context |
+| Qwen4 35B 32K | Qwen4-35B-A3B · 1×H100 · bf16 · 32K input + 1K output |
 | 405B 8卡 | Llama-3.1-405B · 8×B100 (TP 8) · bf16 · 2K context |
 | int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K context |
 | 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K input + 1K output |
@@ -328,6 +348,9 @@ from GenZ so that the outputs stay comparable, but they are worth stating plainl
 | GDN prefill chunk | C = 64; the state is read and written once per chunk; intra-chunk matrices stay on-chip (not counted as off-chip traffic) | Common chunk size of the FLA / vLLM kernels |
 | GDN compute | decode: `3·Dk + 2·Dv + 3·Dk·Dv` MACs per head per token; prefill: `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6` per token, `c = min(S, C)`; counted at the **model precision's** peak — the kernels do the state math in fp32, so this op's time is a lower bound (≈5 % of prefill) | Chunked gated delta rule (WY representation) matrix count |
 | GDN decode state traffic | state read + written from HBM every decode step, i.e. `2 × Hv · Dk · Dv × 4 B` per layer per sequence per step — scales with batch | vLLM `fused_recurrent_gated_delta_rule` kernels |
+| MoE routing | all experts are resident; each token goes through top-k of them. A decode step reads the experts hit by **any** of its tokens: `E × (1 − (1 − k/E)^(batch))` under uniform routing (8 of 256 at batch 1, 163 at batch 32, 256 at prefill) — skewed real routing hits fewer, so this is an upper bound. TP shards the expert intermediate dimension; the router, the indexer projection and the PLE projection are **replicated** per card | Qwen4 `experts.gate_up_proj [256, 1024, 2048]` / `down_proj [256, 2048, 512]`, `mlp.gate [256, 2048]`, `shared_expert_gate [1, 2048]` |
+| Sparse attention (QSA) | each query attends to at most 2048 tokens (512 blocks); the KV cache still holds the whole context, only the reads are capped. The indexer scores every compressed block (4 tokens → 1 key of 128 dims) and its key cache is counted in KV/token | Qwen4 config `indexer_budget 2048`, `indexer_compress_ratio 4`, `indexer_head_dim 128`; `index_qk_proj [640, 2048]` |
+| Gated residual & n-gram table | hyper-connection mixers = two GEMMs each (rank 256 × width 8192), category *Residual*; `block_inject` / norms and the PLE conv are not counted (< 0.02 % of weights). The 20.5B n-gram table is a host-memory lookup: no MACs, no accelerator memory, reported as `host_weight_bytes` | `*_hyper_connection.input_mix_{down,up}`, `ple.key_proj [8192, 2048]`; model card: "35B with 3B activated, plus 20B n-gram embedding" |
 
 The `onchip_bw = 18000` assumption is the one to be most aware of: it materially affects
 decode-phase rooflines (decode puts activations and outputs on-chip), and no public
@@ -360,7 +383,7 @@ any static host works, and the WASM must be served with `Content-Type: applicati
 (most hosts and `trunk serve` already do; otherwise the browser falls back to a slower
 `instantiate` path).
 
-A release build is **≈480 KB** of WASM plus ~35 KB of JS; the whole `dist/` (fonts and
+A release build is **≈500 KB** of WASM plus ~35 KB of JS; the whole `dist/` (fonts and
 the vendored ECharts included) is about 1.5 MB. A debug build is roughly 25× larger —
 always pass `--release` when you deploy.
 

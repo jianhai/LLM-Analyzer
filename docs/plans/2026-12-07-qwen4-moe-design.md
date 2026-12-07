@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B:MoE + 稀疏注意力 + 门控残差 + n-gram 表 — 设计文档
 
 日期:2026-12-07
-状态:已与用户确认(完整建模;两个 bf16 单卡预设),实施中
+状态:已与用户确认(完整建模;两个 bf16 单卡预设),已实施
 范围:`analyzer`(`model.rs` / `ops.rs` / `analyze.rs` / `lib.rs`)、`web`(`panels.rs` 概要、`charts/breakdown.rs` 类别、`presets.rs`、`app.rs` 显存说明)、两份 README
 分支:`feat/qwen4-moe`(基于 `feat/hybrid-attention`,复用混合注意力 / GDN 的全部机制)
 
@@ -83,4 +83,25 @@ ModelConfig {
 
 ## 8. 实施中与设计不同的地方
 
-(实施后补)
+- **KV cache 改为闭式计算**:设计稿只写了「稀疏注意力下窗口封顶」,实施时发现封顶后 decode 算子的
+  `w` 求和不再等于缓存大小,于是把 `kv_bytes` 的来源从「逐算子求和」换成
+  `ModelConfig::kv_elems_per_card(in, out, tp)`(每卡 ⌈Hkv/tp⌉ 个头 + 复制的 indexer 键)。
+  纯 GQA / 混合模型下两者逐位相等,28 组 GenZ parity 不动。
+- **参数量**:按张量形状逐项求和是 35,033,268,224(比全部张量之和少 0.016%:门控残差的
+  `block_inject` / 归一化、PLE 的卷积与归一化不计);设计稿 §1 的 35,038,710,016 是全部张量的和。
+- **TP 下的复制件**:路由(E + 1 列)、indexer 投影(640 列)、PLE 投影与门控残差的秩按**每卡复制**计
+  (宽度按 D 分片),所以 Qwen4 的「每卡权重 × tp」略高于总量(TP 8:4,435,263,488 × 8 B)——
+  与稠密模型「整除时恰好相等」不同,单测把这个差别钉住了。
+- **小投影折叠**:`shared_expert_gate [1, D]` 并进 router(m = E + 1),`index_qk_proj` 并进 `QKV+gate`
+  (算子名不变);PLE 的 key / value 投影合成一个 `PLE proj`。
+- **门控残差**:每个混合器是两个 GEMM(down / up,同名聚合),新类别 `OpCategory::Residual`;
+  分解图的图例改为「只列这份报告里出现的类别」—— 否则稠密模型的图例会多一个点不动的 Residual。
+  副作用:TP 1 的稠密模型图例从 5 项变 4 项(没有通信算子就不列「通信」)。
+- **新增 `Report.active_weight_bytes`**(batch 1 每个解码步读到的权重,Qwen4 为 6.18 GiB ≈ 官方「3B 激活」)
+  与 `Report.host_weight_bytes`;UI 的模型概要多「专家」「激活权重 / token」「稀疏注意力」「主机内存」四行,
+  摘要文本多「激活」「主机」两行。概要里的长值曾折行(「256 × top-8 + 1 共享」),改短并把说明放进 title。
+- **自定义编辑器提示**泛化为 `inherited_features`:列出混合注意力 / MoE / 稀疏注意力 / 门控残差 / PLE / n-gram 表
+  全部继承项(之前只写混合注意力)。
+- **验证数字**:workspace 测试 171 项(analyzer 95 + parity 1 + 目录 4 + web 71);浏览器验收新增
+  `/tmp/roofline_ui/check_qwen4.cjs` 24 项,混合 32 项、原有 37 + 18 项不回归(根路径与 `/Analyzer/` 的 release 构建各一遍);
+  release wasm 495 KB(README 改为「≈500 KB」)。

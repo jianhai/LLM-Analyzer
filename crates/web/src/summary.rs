@@ -18,6 +18,19 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
     } else {
         "✗ OOM"
     };
+    // MoE:每个解码步读到的权重(远小于常驻权重);n-gram 表等主机侧权重
+    let moe_line = (r.active_weight_bytes > 0 && model.moe.is_some()).then(|| {
+        format!(
+            "激活    {} 每卡(batch 1 每个 token 读的权重)\n",
+            fmt::bytes(r.active_weight_bytes as f64)
+        )
+    });
+    let host_line = (r.host_weight_bytes > 0).then(|| {
+        format!(
+            "主机    {}(n-gram 表等,不占加速器显存)\n",
+            fmt::bytes(r.host_weight_bytes as f64)
+        )
+    });
     // 显存拆分:纯 GQA 模型「权重 / KV」,混合注意力模型多一段固定的「状态」
     let (state_part, state) = if r.state_bytes > 0 {
         (
@@ -41,7 +54,7 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
          TPOT    {}\n\
          吞吐    {} tok/s\n\
          显存    {} 每卡(权重 {}{} / KV {})\n\
-         {}容量    {} 每卡 · {}\n",
+         {}{}{}容量    {} 每卡 · {}\n",
         model.name,
         system.name,
         ctx.bits.get().label(),
@@ -57,6 +70,8 @@ pub fn summary_text(ctx: &AppCtx, r: &Report) -> String {
         state_part,
         fmt::bytes(r.kv_bytes as f64),
         state,
+        moe_line.unwrap_or_default(),
+        host_line.unwrap_or_default(),
         fmt::bytes(r.mem_size_bytes as f64),
         fits,
     )

@@ -79,7 +79,10 @@ pub fn cost(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64, comm_s: f64) -> OpCo
 /// 逐张量(a/w/o)按驻留选带宽的访存时间;状态流量(`Tensors::s`)恒走片外带宽。
 fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
     let res = match op {
-        Op::Gemm { res, .. } | Op::Attn { res, .. } | Op::Gdn { res, .. } => *res,
+        Op::Gemm { res, .. }
+        | Op::Attn { res, .. }
+        | Op::Gdn { res, .. }
+        | Op::Experts { res, .. } => *res,
         // 仅防御;cost() 的 MACs==0 守卫先返回
         Op::Sync { .. } => Residency::ALL_OFF,
     };

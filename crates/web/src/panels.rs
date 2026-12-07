@@ -182,7 +182,8 @@ pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView 
 
 /// 模型概要:参数量 / KV 每 token / 每卡权重 —— 这几个数在别处看不到,
 /// 但它们决定了权重能否装进显存、KV 每 token 占多少。
-/// 混合注意力模型另给两行:层排布(全注意力 / 线性)与每序列固定状态。
+/// 混合注意力模型另给「层排布」「状态 / 序列」;MoE 模型再给「专家」与「激活权重 / token」
+/// (常驻的是全部专家,每个 token 只读命中的几个);稀疏注意力给预算;n-gram 表给主机内存。
 #[component]
 fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
     let ctx = use_context::<AppCtx>().expect("AppCtx 已注入");
@@ -201,6 +202,20 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         fmt::bytes(m.state_bytes_per_seq(bits) as f64),
                     )
                 });
+                let moe = m.moe.map(|mo| {
+                    (
+                        mo.experts,
+                        mo.top_k,
+                        mo.shared_expert_dim,
+                        report
+                            .get()
+                            .ok()
+                            .map(|r| fmt::bytes(r.active_weight_bytes as f64)),
+                    )
+                });
+                let sparse = m.sparse_attn.map(|sp| sp.budget_tokens);
+                let host = (m.host_weight_elems > 0)
+                    .then(|| fmt::bytes(m.host_weight_bytes(bits) as f64));
                 view! {
                     <dl class="summary-list">
                         <dt>"参数量"</dt>
@@ -215,10 +230,36 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                                 <dd>{state}</dd>
                             </>
                         })}
+                        {moe.map(|(experts, top_k, shared, active)| view! {
+                            <>
+                                <dt title=format!(
+                                    "路由专家每个 token 只过 top-{top_k} 个,但全部 {experts} 个都常驻显存;+ 1 = 共享专家(中间维 {shared}),每个 token 都过"
+                                )>"专家"</dt>
+                                <dd>{format!("{experts} × top-{top_k} + 1")}</dd>
+                                {active.map(|a| view! {
+                                    <>
+                                        <dt title="batch 1 时每个解码步读到的权重(每卡);MoE 只读命中的专家,远小于每卡权重">"激活权重 / token"</dt>
+                                        <dd>{a}</dd>
+                                    </>
+                                })}
+                            </>
+                        })}
+                        {sparse.map(|budget| view! {
+                            <>
+                                <dt title="每个查询只看 indexer 选出的预算内 token;KV 缓存仍存整个上下文">"稀疏注意力"</dt>
+                                <dd>{format!("预算 {budget} token")}</dd>
+                            </>
+                        })}
                         {weight.map(|w| view! {
                             <>
                                 <dt>"每卡权重"</dt>
                                 <dd>{w}</dd>
+                            </>
+                        })}
+                        {host.map(|h| view! {
+                            <>
+                                <dt title="n-gram 嵌入表等主机侧常驻权重:不占加速器显存(官方口径),不参与 OOM 判定">"主机内存"</dt>
+                                <dd>{h}</dd>
                             </>
                         })}
                     </dl>

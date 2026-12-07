@@ -2,7 +2,7 @@
 //! 顶栏选中「自定义…」后,左栏下方展开对应表单;
 //! 数字输入 blur(change)提交,非法值红框不写入,语义错误就地红字。
 
-use analyzer::{ModelConfig, NpuSpec};
+use analyzer::{Bits, ModelConfig, NpuSpec};
 use leptos::prelude::*;
 
 use crate::fmt;
@@ -221,26 +221,12 @@ pub fn ModelEditor() -> impl IntoView {
             .map(|m| (m.total_params(), m.kv_bytes_per_token(ctx_i.bits.get())))
             .unwrap_or((0, 0.0))
     });
-    // 混合注意力参数(层排布 / GDN 头数 / 状态精度)没有表单字段,沿用进入自定义时的起点模型
-    // (内置表里只有 Qwen3.8-27B 是混合模型);这里把「继承了什么」写出来,免得用户以为
-    // 层数一改 KV 就该按全部层算。
+    // 混合注意力 / MoE / 稀疏注意力 / 门控残差 / PLE 这些参数没有表单字段,沿用进入自定义时的
+    // 起点模型(内置表里只有 Qwen3.8-27B 与 Qwen4-35B-A3B 带这些结构);这里把「继承了什么」
+    // 写出来,免得用户以为层数一改 KV 就该按全部层算、或者 FFN 该按 intermediate_size 算。
     let ctx_h = ctx.clone();
-    let hybrid_note: Memo<Option<String>> = Memo::new(move |_| {
-        let m = ctx_h.custom_model.get()?;
-        let h = m.hybrid?;
-        let l = &h.linear;
-        Some(format!(
-            "混合注意力(沿用起点模型,不可编辑):每 {} 层 1 个全注意力层 → {} 全 / {} 线性 · 线性层 {} 键头 × {} / {} 值头 × {} · 状态 {} / 序列",
-            h.full_attention_interval,
-            m.full_attention_layers(),
-            m.linear_attention_layers(),
-            l.key_heads,
-            l.key_dim,
-            l.value_heads,
-            l.value_dim,
-            fmt::bytes(m.state_bytes_per_seq(ctx_h.bits.get()) as f64)
-        ))
-    });
+    let inherited_note: Memo<Option<String>> =
+        Memo::new(move |_| inherited_features(&ctx_h.custom_model.get()?, ctx_h.bits.get()));
 
     view! {
         <section class="panel panel--side editor">
@@ -257,10 +243,55 @@ pub fn ModelEditor() -> impl IntoView {
                 {move || format!("参数量: {}", fmt::count(derived.get().0 as f64))}
                 <br/>
                 {move || format!("KV / token: {}", fmt::bytes(derived.get().1))}
-                {move || hybrid_note.get().map(|n| view! { <br/> <span class="editor-note">{n}</span> })}
+                {move || {
+                    inherited_note
+                        .get()
+                        .map(|n| view! { <br/> <span class="editor-note">{n}</span> })
+                }}
             </div>
         </section>
     }
+}
+
+/// 自定义模型从起点模型继承、但没有表单字段的结构:拼成一句提示(没有则 None)。
+pub fn inherited_features(m: &ModelConfig, bits: Bits) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(h) = &m.hybrid {
+        let l = &h.linear;
+        parts.push(format!(
+            "混合注意力:每 {} 层 1 个全注意力层 → {} 全 / {} 线性,线性层 {} 键头 × {} / {} 值头 × {},状态 {} / 序列",
+            h.full_attention_interval,
+            m.full_attention_layers(),
+            m.linear_attention_layers(),
+            l.key_heads,
+            l.key_dim,
+            l.value_heads,
+            l.value_dim,
+            fmt::bytes(m.state_bytes_per_seq(bits) as f64)
+        ));
+    }
+    if let Some(moe) = &m.moe {
+        parts.push(format!(
+            "MoE:{} 专家 × top-{} + 共享专家(intermediate_size 不生效)",
+            moe.experts, moe.top_k
+        ));
+    }
+    if let Some(sp) = &m.sparse_attn {
+        parts.push(format!("稀疏注意力:预算 {} token", sp.budget_tokens));
+    }
+    if let Some(r) = &m.residual {
+        parts.push(format!("门控残差:{} 分支 × 秩 {}", r.branches, r.rank));
+    }
+    if let Some(p) = &m.ple {
+        parts.push(format!("n-gram 嵌入投影:第 {} 层", p.layer));
+    }
+    if m.host_weight_elems > 0 {
+        parts.push(format!(
+            "n-gram 表 {} 在主机内存",
+            fmt::bytes(m.host_weight_bytes(bits) as f64)
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("沿用起点模型(不可编辑):{}", parts.join(" · ")))
 }
 
 /// 系统表单单个字段。

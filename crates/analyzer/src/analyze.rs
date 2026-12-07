@@ -118,6 +118,11 @@ pub struct Report {
     pub state_bytes_per_seq: u64,
     /// 每卡总需求 = weight_bytes + state_bytes + kv_bytes(与 `mem_size_bytes` 比较得出 fits_in_memory)
     pub total_bytes: u64,
+    /// 一个解码步(batch 1)读到的权重字节(**每卡**):稠密模型 ≈ 每卡权重减去输入词嵌入表;
+    /// MoE 只读命中的 top-k 个专家,远小于常驻的 weight_bytes。
+    pub active_weight_bytes: u64,
+    /// 主机侧常驻权重字节(n-gram 表等):不占加速器显存,不参与 fits_in_memory
+    pub host_weight_bytes: u64,
     pub mem_size_bytes: u64,
     pub fits_in_memory: bool,
     pub per_op: Vec<OpStat>,
@@ -196,6 +201,58 @@ impl Analysis {
                 "num_decoder_layers",
                 &format!("不得超过 {MAX_DECODER_LAYERS}"),
             );
+        }
+        // MoE / 稀疏注意力 / 门控残差 / PLE:各维不能为 0(0 会让专家命中数 / 分块除零 / 投影消失)
+        if let Some(moe) = &m.moe {
+            for (field, value) in [
+                ("moe.experts", moe.experts),
+                ("moe.top_k", moe.top_k),
+                ("moe.expert_dim", moe.expert_dim),
+            ] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
+            if moe.top_k > moe.experts {
+                return invalid("moe.top_k", "不得大于专家数(moe.experts)");
+            }
+        }
+        if let Some(sp) = &m.sparse_attn {
+            if sp.budget_tokens < 1 {
+                return invalid("sparse_attn.budget_tokens", "必须 ≥ 1");
+            }
+            if let Some(ix) = &sp.indexer {
+                for (field, value) in [
+                    ("indexer.heads", ix.heads),
+                    ("indexer.key_heads", ix.key_heads),
+                    ("indexer.dim", ix.dim),
+                    ("indexer.compress", ix.compress),
+                ] {
+                    if value < 1 {
+                        return invalid(field, "必须 ≥ 1");
+                    }
+                }
+            }
+        }
+        if let Some(r) = &m.residual {
+            for (field, value) in [("residual.branches", r.branches), ("residual.rank", r.rank)] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
+        }
+        if let Some(p) = &m.ple {
+            if p.layer >= m.num_decoder_layers {
+                return invalid("ple.layer", "必须小于层数(num_decoder_layers)");
+            }
+            for (field, value) in [
+                ("ple.key_cols", p.key_cols),
+                ("ple.value_cols", p.value_cols),
+            ] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
         }
         // 混合注意力:层排布与线性层参数同样不能为 0(0 会让层型判定 / 分块除零 / 状态归零)
         if let Some(h) = &m.hybrid {
@@ -347,17 +404,15 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
     let weight_elems = sum_checked(prefill.iter().map(|op| op.weight_elems()), "weight_bytes")?;
     let weight_bytes = unsaturated(mem_bytes(weight_elems, a.bits), "weight_bytes")?;
 
-    let kv_elems = sum_checked(
-        decode.iter().map(|op| op.kv_elems(a.batch_size)),
-        "kv_bytes",
-    )?;
+    // KV cache 大小按闭式算(ModelConfig::kv_elems_per_card,唯一真源:每卡 ⌈Hkv/tp⌉ 个头、
+    // indexer 压缩键复制),**不**用 decode 算子的 w 张量求和 —— 稀疏注意力下算子只读预算内的
+    // token,缓存却存着整个上下文。纯 GQA / 混合模型(无稀疏注意力)下两者逐位相等
+    // (model.rs 的 kv_elems_per_token_matches_operator_sum / qwen4_kv_and_state_closed_forms 交叉验证)。
+    let kv_elems = m
+        .kv_elems_per_card(a.input_tokens, out, a.tp)
+        .saturating_mul(a.batch_size);
     let kv_bytes = unsaturated(mem_bytes(kv_elems, a.bits), "kv_bytes")?;
-    // 闭式公式(单序列、未分片):元素数取自 ModelConfig::kv_elems_per_token(唯一真源)。
-    // tp=1 时与上面 Op::kv_elems 的逐算子求和相等(llama8b_memory_report 交叉验证);
-    // tp>1 时逐算子求和按每卡 ⌈Hkv/tp⌉ 个头算,二者相差 ⌈Hkv/tp⌉·tp/Hkv 倍。
-    let kv_elems_per_seq = m
-        .kv_elems_per_token()
-        .saturating_mul(a.input_tokens.saturating_add(out));
+    let kv_elems_per_seq = m.kv_elems_per_seq(a.input_tokens, out);
     let kv_bytes_per_seq = unsaturated(mem_bytes(kv_elems_per_seq, a.bits), "kv_bytes_per_seq")?;
 
     // 常驻状态:逐算子聚合(decode 的每个 GDN core 带一层的状态矩阵 + 卷积窗口,已按 TP 分片)
@@ -374,6 +429,18 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         .ok_or(AnalysisError::Overflow {
             field: "total_bytes",
         })?;
+    // 一个解码步读到的权重(每卡):MoE 只读命中的专家,稠密模型 ≈ 每卡权重 − 输入词嵌入表
+    let active_weight_bytes = unsaturated(
+        mem_bytes(
+            sum_checked(
+                decode.iter().map(|op| op.weight_read_elems(1)),
+                "active_weight_bytes",
+            )?,
+            a.bits,
+        ),
+        "active_weight_bytes",
+    )?;
+    let host_weight_bytes = unsaturated(m.host_weight_bytes(a.bits), "host_weight_bytes")?;
     // 四舍五入而不是截断:非整数 GiB 的自定义系统(如 79.5)不该平白少算半字节。
     // 超出 u64 时按溢出报错,而不是 `as u64` 饱和到 u64::MAX ——
     // 那正好是 unsaturated 的饱和哨兵,却没人检查它,fits_in_memory 会恒真。
@@ -453,6 +520,8 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
         state_bytes,
         state_bytes_per_seq,
         total_bytes,
+        active_weight_bytes,
+        host_weight_bytes,
         mem_size_bytes,
         fits_in_memory,
         per_op,
@@ -631,6 +700,11 @@ mod tests {
             num_key_value_heads: 8, // > heads
             head_dim: 8,
             hybrid: None,
+            moe: None,
+            sparse_attn: None,
+            residual: None,
+            ple: None,
+            host_weight_elems: 0,
         };
         assert!(matches!(
             analyze(&bad_kv, &h100(), &base()),
@@ -1468,5 +1542,244 @@ mod tests {
         let r = analyze(&m, &h100(), &base()).unwrap();
         assert_eq!(r.kv_bytes, 0);
         assert_eq!(r.state_bytes_per_seq, 64 * (3_145_728 + 61_440));
+    }
+
+    fn qwen4() -> &'static ModelConfig {
+        models::get("Qwen/Qwen4-35B-A3B").unwrap()
+    }
+
+    fn moe_case(tp: u32, batch: u64, input: u64, output: u64) -> Report {
+        analyze(
+            qwen4(),
+            &h100(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens: input,
+                output_tokens: output,
+                tp,
+                bits: Bits::Bf16,
+            },
+        )
+        .unwrap()
+    }
+
+    /// MoE 的显存与「激活权重」:全部专家常驻(35.03 B 参数),每个解码步只读命中的 8 个专家。
+    #[test]
+    fn qwen4_memory_report_and_active_weights() {
+        let r = moe_case(1, 4, 2048, 256);
+        assert_eq!(r.weight_bytes, 35_033_268_224 * 2);
+        assert_eq!(r.state_bytes_per_seq, 64_389_120);
+        assert_eq!(r.state_bytes, 4 * 64_389_120);
+        assert_eq!(r.kv_bytes_per_seq, 24_330_240 * 2);
+        assert_eq!(r.kv_bytes, 4 * 24_330_240 * 2);
+        assert_eq!(r.total_bytes, r.weight_bytes + r.state_bytes + r.kv_bytes);
+        // 65.3 GiB 权重 + 状态 / KV:单卡 H100 放得下
+        assert!(
+            r.fits_in_memory,
+            "{} vs {}",
+            r.total_bytes, r.mem_size_bytes
+        );
+        // n-gram 表在主机内存(bf16 40.96 GB),不参与显存判定
+        assert_eq!(r.host_weight_bytes, 40_960_917_504);
+        // 激活权重 = 每卡权重 − 输入词嵌入表 − 全部专家 + 每层命中的 8 个专家
+        let (embed, experts_all, experts_active) = (
+            248_320 * 2048,
+            40 * 256 * 3 * 512 * 2048,
+            40 * 8 * 3 * 512 * 2048,
+        );
+        assert_eq!(
+            r.active_weight_bytes,
+            (35_033_268_224 - embed - experts_all + experts_active) * 2
+        );
+        // 约每 token 3.3 B 参数(官方「3B 激活」)
+        assert!(
+            (r.active_weight_bytes / 2 > 3_200_000_000)
+                && (r.active_weight_bytes / 2 < 3_400_000_000)
+        );
+        // 稠密 / 混合模型:激活权重 = 每卡权重 − 输入词嵌入表(decode 不查输入词嵌入);主机内存 0
+        let r38 = hybrid_case(1, 1, 2048, 256);
+        assert_eq!(
+            r38.active_weight_bytes,
+            r38.weight_bytes - 248_320 * 5120 * 2
+        );
+        assert_eq!(r38.host_weight_bytes, 0);
+    }
+
+    /// TP 下专家中间维 / 共享专家 / 残差宽度 / KV 头 / 状态都分片,路由 / indexer / PLE 投影复制。
+    #[test]
+    fn qwen4_tp_sharding() {
+        let (r1, r8) = (moe_case(1, 1, 2048, 256), moe_case(8, 1, 2048, 256));
+        assert_eq!(r1.weight_bytes, 70_066_536_448);
+        assert_eq!(r8.weight_bytes, 4_435_263_488 * 2);
+        // KV 头 ⌈2/8⌉ = 1:每卡 KV ≈ 整机口径的一半(不是 1/8);indexer 压缩键复制不分片
+        assert_eq!(r1.kv_bytes, 10 * (2 * 2 * 256 * 2304 + 128 * 576) * 2);
+        // tp8:每卡 KV 头 ⌈2/8⌉ = 1 → 2·1·256 = 512 列
+        assert_eq!(r8.kv_bytes, 10 * (512 * 2304 + 128 * 576) * 2);
+        assert_eq!(r8.kv_bytes_per_seq, r1.kv_bytes_per_seq);
+        // 状态按 value 头分片(32 → 4):精确 1/8
+        assert_eq!(r8.state_bytes * 8, r1.state_bytes);
+        // 激活权重:专家分片后远小于单卡;复制的小投影让它略高于 1/8
+        assert!(r8.active_weight_bytes * 8 > r1.active_weight_bytes);
+        assert!(r8.active_weight_bytes * 7 < r1.active_weight_bytes);
+        assert!(r8.per_op.iter().any(|o| o.name == "MHA AR"));
+    }
+
+    /// 稀疏注意力:KV 缓存随上下文增长,但 decode 只读预算内的 2048 个 token(indexer 读全部压缩键)。
+    #[test]
+    fn qwen4_sparse_attention_caps_decode_reads() {
+        let (short, long) = (moe_case(1, 1, 2048, 1024), moe_case(1, 1, 261_120, 1024));
+        // 缓存:256K 上下文 ≈ 5.4 GB
+        assert!(long.kv_bytes > 5_000_000_000, "{}", long.kv_bytes);
+        // TPOT 只涨不到 25%(稠密注意力的 Qwen3.8-27B 同场景涨 33%)
+        assert!(
+            long.tpot_ms < 1.25 * short.tpot_ms,
+            "tpot {} → {}",
+            short.tpot_ms,
+            long.tpot_ms
+        );
+        let (d_short, d_long) = (
+            hybrid_case(1, 1, 2048, 1024),
+            hybrid_case(1, 1, 261_120, 1024),
+        );
+        assert!(
+            long.tpot_ms / short.tpot_ms < d_long.tpot_ms / d_short.tpot_ms,
+            "稀疏注意力的 TPOT 涨幅应小于稠密注意力"
+        );
+        fn find<'a>(r: &'a Report, name: &str) -> &'a OpStat {
+            r.per_op
+                .iter()
+                .find(|o| o.name == name && o.phase == Phase::Decode)
+                .unwrap()
+        }
+        // Attend Pre:10 层 × 2 头 × 2048 token × 256 × 2 B
+        assert_eq!(
+            find(&long, "Attend Pre").offchip_bytes,
+            10 * 2 * 2048 * 256 * 2
+        );
+        // Indexer Pre:10 层 × ⌈261120/4⌉ 块 × 128 × 2 B(全上下文的压缩键)
+        assert_eq!(
+            find(&long, "Indexer Pre").offchip_bytes,
+            10 * 65_280 * 128 * 2
+        );
+        // 短上下文(预算内)两者相同
+        assert_eq!(
+            find(&short, "Attend Pre").offchip_bytes,
+            10 * 2 * 2048 * 256 * 2
+        );
+    }
+
+    /// decode 的专家流量随 batch 上升(命中的专家数 8 → 222),但吞吐仍远高于稠密模型。
+    #[test]
+    fn qwen4_expert_traffic_grows_with_batch() {
+        let (b1, b64) = (moe_case(1, 1, 2048, 256), moe_case(1, 64, 2048, 256));
+        let experts = |r: &Report| {
+            r.per_op
+                .iter()
+                .find(|o| o.name == "experts" && o.phase == Phase::Decode)
+                .unwrap()
+                .offchip_bytes
+        };
+        assert_eq!(experts(&b1), 40 * 8 * 3 * 512 * 2048 * 2);
+        assert_eq!(experts(&b64), 40 * 222 * 3 * 512 * 2048 * 2);
+        assert!(b64.tpot_ms > b1.tpot_ms);
+        // 吞吐仍随 batch 明显上升,但命中的专家越来越多(8 → 222 / 256),decode 流量逼近
+        // 「全部专家」—— 这是 MoE 解码吞吐饱和的来源,吞吐倍数远低于 batch 倍数
+        let gain = b64.decode_throughput_tps / b1.decode_throughput_tps;
+        assert!((3.0..12.0).contains(&gain), "batch 64 的吞吐倍数 {gain}");
+        // prefill 的专家权重全读(每层 256 个);全片外,另加每个专家读入 / 写出的激活
+        let pre = b1
+            .per_op
+            .iter()
+            .find(|o| o.name == "experts" && o.phase == Phase::Prefill)
+            .unwrap();
+        assert_eq!(
+            pre.offchip_bytes,
+            40 * (256 * 3 * 512 * 2048 + 2 * 2048 * 8 * 2048) * 2
+        );
+        // 粗检防回归(H100 bf16、batch 1:TTFT 约 30–80 ms,TPOT 约 1–5 ms)
+        assert!((30.0..80.0).contains(&b1.ttft_ms), "ttft={}", b1.ttft_ms);
+        assert!((1.0..5.0).contains(&b1.tpot_ms), "tpot={}", b1.tpot_ms);
+    }
+
+    /// 新算子的类别:router / experts / 共享专家是 FFN,门控残差是 Residual,indexer 是 Attention,PLE 是 Embedding。
+    #[test]
+    fn qwen4_per_op_categories() {
+        let r = moe_case(1, 1, 2048, 256);
+        let cat = |name: &str| r.per_op.iter().find(|o| o.name == name).unwrap().category;
+        assert_eq!(cat("router"), OpCategory::FFN);
+        assert_eq!(cat("experts"), OpCategory::FFN);
+        assert_eq!(cat("up+gate"), OpCategory::FFN);
+        assert_eq!(cat("HC attn mix"), OpCategory::Residual);
+        assert_eq!(cat("HC mlp mix"), OpCategory::Residual);
+        assert_eq!(cat("HC top mix"), OpCategory::Residual);
+        assert_eq!(cat("Indexer Pre"), OpCategory::Attention);
+        assert_eq!(cat("PLE proj"), OpCategory::Embedding);
+        assert_eq!(OpCategory::Residual.label(), "Residual");
+    }
+
+    /// MoE / 稀疏注意力 / 门控残差 / PLE 字段为 0 或越界的自定义模型必须被拒绝。
+    #[test]
+    fn invalid_moe_and_sparse_fields_are_rejected() {
+        let proto = *qwen4();
+        let mut cases: Vec<(&str, ModelConfig)> = Vec::new();
+        let mut m = proto;
+        m.moe.as_mut().unwrap().experts = 0;
+        cases.push(("moe.experts", m));
+        let mut m = proto;
+        m.moe.as_mut().unwrap().top_k = 0;
+        cases.push(("moe.top_k", m));
+        let mut m = proto;
+        m.moe.as_mut().unwrap().top_k = 257;
+        cases.push(("moe.top_k", m));
+        let mut m = proto;
+        m.moe.as_mut().unwrap().expert_dim = 0;
+        cases.push(("moe.expert_dim", m));
+        let mut m = proto;
+        m.sparse_attn.as_mut().unwrap().budget_tokens = 0;
+        cases.push(("sparse_attn.budget_tokens", m));
+        let mut m = proto;
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .indexer
+            .as_mut()
+            .unwrap()
+            .compress = 0;
+        cases.push(("indexer.compress", m));
+        let mut m = proto;
+        m.residual.as_mut().unwrap().rank = 0;
+        cases.push(("residual.rank", m));
+        let mut m = proto;
+        m.ple.as_mut().unwrap().layer = m.num_decoder_layers;
+        cases.push(("ple.layer", m));
+        let mut m = proto;
+        m.ple.as_mut().unwrap().key_cols = 0;
+        cases.push(("ple.key_cols", m));
+        for (field, m) in cases {
+            match analyze(&m, &h100(), &base()) {
+                Err(AnalysisError::InvalidConfig {
+                    field: f, reason, ..
+                }) => {
+                    assert_eq!(f, field);
+                    assert!(
+                        reason
+                            .chars()
+                            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                        "{reason}"
+                    );
+                }
+                other => panic!("字段 {field} 应被拒绝,得到 {:?}", other.map(|r| r.ttft_ms)),
+            }
+        }
+        // 没有共享专家(0)合法
+        let mut m = proto;
+        m.moe.as_mut().unwrap().shared_expert_dim = 0;
+        let r = analyze(&m, &h100(), &base()).unwrap();
+        assert!(!r.per_op.iter().any(|o| o.name == "up+gate"));
+        // 没有 indexer 的稀疏注意力也合法
+        let mut m = proto;
+        m.sparse_attn.as_mut().unwrap().indexer = None;
+        let r = analyze(&m, &h100(), &base()).unwrap();
+        assert!(!r.per_op.iter().any(|o| o.name == "Indexer Pre"));
     }
 }
