@@ -37,6 +37,8 @@ fn defaults(q: &mut Value, values: Value) {
         }
     }
 }
+pub const IMPORT_EXAMPLE: &str = include_str!("../data/import-example.json");
+
 pub fn execute(q: &Value) -> Result<Value> {
     if !q.is_object() {
         return Err("Expected JSON request object".into());
@@ -47,6 +49,7 @@ pub fn execute(q: &Value) -> Result<Value> {
         "systems" if q["builtin_only"] == true => return Ok(config::SYSTEMS.clone()),
         "catalog" => return crate::registry::catalog(),
         "systems" => return crate::registry::systems(),
+        "import_example" => return Ok(json!(IMPORT_EXAMPLE)),
         "imported_catalog" => return Ok(json!(crate::registry::extensions()?)),
         "import_catalog" => return crate::registry::import(&q["bundle"]),
         "delete_catalog" => {

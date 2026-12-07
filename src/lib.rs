@@ -1,5 +1,6 @@
 //! Distributed LLM inference analysis. See README.md for units and the JSON API.
-pub type Result<T> = std::result::Result<T, String>;
+pub use genz_core::{Result, unit};
+mod adapters;
 pub mod analysis;
 pub mod api;
 pub mod backend;
@@ -8,5 +9,5 @@ mod deployment;
 pub mod graph;
 pub mod inference;
 pub mod network;
+mod presets;
 mod registry;
-pub mod unit;

@@ -1,7 +1,6 @@
 """Interactive deployment analysis backed by the Rust deployment_sweep command."""
 import json
 import math
-from pathlib import Path
 import re
 
 import pandas as pd
@@ -9,23 +8,22 @@ import plotly.graph_objects as go
 from plotly.colors import qualitative
 import streamlit as st
 
-from GenZ._bridge import call
+from GenZ import deployment
 
 
-st.set_page_config(page_title="推理部署分析 · Rust_GenZ", layout="wide")
+st.set_page_config(page_title="推理部署分析 · LLM-Analyzer", layout="wide")
 
 
 def import_controls():
     with st.expander("导入模型与设备"):
         st.caption("上传 JSON 配置后，同一服务的用户均可选择新条目。")
-        example = Path(__file__).resolve().parents[2] / "data" / "import-example.json"
-        st.download_button("下载 JSON 示例", example.read_bytes(), file_name=example.name,
+        st.download_button("下载 JSON 示例", deployment.import_example(), file_name="import-example.json",
                            mime="application/json")
         st.caption("设备的 Flops 为 TFLOP/s，Memory_size 为 GiB，Memory_BW 和 ICN 为 GiB/s，ICN_LL 为 µs。")
         upload = st.file_uploader("选择配置文件", type=["json"])
         if st.button("导入配置", disabled=upload is None):
             try:
-                result = call("import_catalog", bundle=json.loads(upload.getvalue()))
+                result = deployment.import_catalog(bundle=json.loads(upload.getvalue()))
             except (ValueError, RuntimeError, RecursionError) as exc:
                 st.error(f"导入失败 · {exc}")
             else:
@@ -39,7 +37,7 @@ def import_controls():
 
 def delete_selected(kind, name, expected):
     try:
-        call("delete_catalog", kind=kind, name=name, expected=expected)
+        deployment.delete_catalog(kind=kind, name=name, expected=expected)
     except (ValueError, RuntimeError) as exc:
         st.session_state["delete_feedback"] = (False, str(exc))
     else:
@@ -71,12 +69,12 @@ def delete_controls(imported):
 
 @st.cache_data(show_spinner=False)
 def builtin_presets():
-    return call("catalog", builtin_only=True)["configs"], call("systems", builtin_only=True)
+    return deployment.catalog(builtin_only=True)["configs"], deployment.systems(builtin_only=True)
 
 
 @st.cache_data(max_entries=128, show_spinner=False)
 def evaluate_builtin(request):
-    return call("deployment_sweep", **request)
+    return deployment.deployment_sweep(**request)
 
 
 def pool_controls(title, key, systems, experts):
@@ -202,21 +200,19 @@ def operator_roofline(profile, pp_index, selected, styles, unit, stage):
     points = {op: card[op] for op in selected if op in card}
     peak = profile["peak_compute_tflops"]
     bandwidth = profile["peak_bandwidth_gib_s"]
-    slope = bandwidth * 2**30 / 1e12  # TFLOP/s per FLOP/B
-    ridge = peak / slope
-    intensities = {op: work["flops"] / work["hbm_bytes"] for op, work in points.items()}
-    x_values = [ridge, *intensities.values()]
+    slope = profile["roofline_slope_tflops_per_flop_per_byte"]
+    ridge = profile["ridge_flop_per_byte"]
+    x_values = [ridge] + [work["intensity_flop_per_byte"] for work in points.values()]
     start, end = min(x_values) / 2, max(x_values) * 2
     fig = go.Figure()
     fig.add_scatter(x=[start, ridge, end], y=[slope * start, peak, peak], mode="lines",
                     name="硬件上限", line=dict(color="#868B95", dash="dot"), hoverinfo="skip")
     for op, work in points.items():
-        intensity = intensities[op]
-        rate = work["flops"] / (work["ms"] * 1e9)
-        ceiling = min(peak, intensity * slope)
+        intensity = work["intensity_flop_per_byte"]
+        rate = work["effective_tflops"]
         fig.add_scatter(x=[intensity], y=[rate], mode="markers", name=op,
                         marker=dict(color=styles[op]["color"], size=10),
-                        customdata=[[work["ms"], 100 * rate / ceiling]],
+                        customdata=[[work["ms"], work["roofline_utilization_pct"]]],
                         hovertemplate=(f"{op}<br>算术强度 %{{x:,.2f}} FLOP/B<br>有效算力 %{{y:,.2f}} TFLOP/s"
                                        f"<br>占该强度上限 %{{customdata[1]:.1f}}%<br>单卡耗时 %{{customdata[0]:,.3f}} {unit}<extra></extra>"))
     fig.update_layout(height=440, showlegend=False, hovermode="x unified",
@@ -290,7 +286,7 @@ def operator_comparison(rows, stage):
 with st.sidebar:
     st.header("部署配置")
     import_controls()
-    imported = call("imported_catalog")
+    imported = deployment.imported_catalog()
     delete_controls(imported)
     models, systems = builtin_presets()
     models.update(imported["models"])
@@ -342,7 +338,7 @@ try:
         concurrency=[int(token) for token in tokens], prefill=prefill, decode=decode, link_gib_s=bandwidth, mtp=mtp,
     )
     mutable = model in imported["models"] or any(p["system"] in imported["systems"] for p in pools)
-    rows = call("deployment_sweep", **request) if mutable else evaluate_builtin(request)
+    rows = deployment.deployment_sweep(**request) if mutable else evaluate_builtin(request)
 except (ValueError, RuntimeError) as exc:
     st.error(str(exc))
     st.stop()

@@ -37,7 +37,7 @@ def _command():
     installed = shutil.which(name)
     if installed:
         return installed
-    raise RuntimeError("Build Rust_GenZ with cargo build --release, or set GENZ_BIN")
+    raise RuntimeError("Build LLM-Analyzer with cargo build --release, or set GENZ_BIN")
 
 
 def _shutdown():

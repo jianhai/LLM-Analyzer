@@ -15,7 +15,7 @@ class Build(build_py):
         root = Path(__file__).parent.resolve()
         target = Path(self.build_lib).resolve().parent / "cargo"
         subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--target-dir", str(target)],
+            ["cargo", "build", "--release", "--workspace", "--locked", "--target-dir", str(target)],
             cwd=root,
             check=True,
         )

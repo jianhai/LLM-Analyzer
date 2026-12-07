@@ -1,0 +1,11 @@
+[package]
+name = "genz-core"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "Operator graphs, analytical timing and deployment estimates for LLM inference"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+csv = "1"

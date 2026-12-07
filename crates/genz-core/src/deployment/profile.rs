@@ -55,12 +55,19 @@ impl Execution {
         self.record(name, ms, 0., 0.);
     }
 
-    fn roofline(&self, tokens: f64) -> Value {
+    fn roofline(&self, tokens: f64, peak: f64, slope: f64) -> Value {
         self.operators
             .iter()
             .filter(|(_, op)| op.flops > 0. && op.bytes > 0.)
             .map(|(name, op)| {
+                let intensity = op.flops / op.bytes;
+                let effective = op.flops / (op.ms * 1e9);
+                let ceiling = peak.min(intensity * slope);
                 let work = json!({
+                    "intensity_flop_per_byte": intensity,
+                    "effective_tflops": effective,
+                    "ceiling_tflops": ceiling,
+                    "roofline_utilization_pct": 100. * effective / ceiling,
                     "flops": op.flops / tokens,
                     "hbm_bytes": op.bytes / tokens,
                     "ms": op.ms / tokens,
@@ -115,7 +122,10 @@ impl StageResult {
     pub fn report(&self, system: &Npu, tokens: u64, feasible: bool) -> Result<Value> {
         let precision = tensor_precision_with_compute(&system.bits, system.w4a8c8_compute_dtype)?;
         let peak_tflops = precision.peak_tflops(system.flops);
+        let slope = system.offchip_mem_bw * GIB / 1e12;
         let mut result = json!({
+            "roofline_slope_tflops_per_flop_per_byte":slope,
+            "ridge_flop_per_byte":peak_tflops / slope,
             "weights_gib":self.weights_mib / 1024., "kv_gib":self.kv_mib / 1024.,
             "hbm_gib":(self.weights_mib + self.kv_mib) / 1024.,
             "capacity_gib":system.off_chip_mem_size.map(|mib| mib / 1024.),
@@ -139,8 +149,12 @@ impl StageResult {
                 .iter()
                 .map(|(name, op)| (name.clone(), json!(op.ms / tokens)))
                 .collect();
-            result["roofline_by_pp"] =
-                Value::Array(self.cards.iter().map(|c| c.roofline(tokens)).collect());
+            result["roofline_by_pp"] = Value::Array(
+                self.cards
+                    .iter()
+                    .map(|c| c.roofline(tokens, peak_tflops, slope))
+                    .collect(),
+            );
         }
         Ok(result)
     }

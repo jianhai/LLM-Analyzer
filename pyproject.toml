@@ -3,11 +3,14 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rust-genz"
+name = "LLM-Analyzer"
 version = "0.1.0"
 description = "ECHELON Rust engine with GenZ-compatible Python bindings"
 requires-python = ">=3.10"
 dependencies = ["pandas>=2.2.1", "numpy>=1.26.3"]
+
+[project.urls]
+Repository = "https://github.com/zhangzhaoju/LLM-Analyzer"
 
 [project.optional-dependencies]
 notebook = ["ipykernel", "nbformat", "nbclient", "ipywidgets", "plotnine", "plotly", "tqdm", "matplotlib", "seaborn"]

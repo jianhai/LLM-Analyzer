@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Mtp {
+pub struct Mtp {
     pub draft_tokens: usize,
     pub acceptance_rate: f64,
 }

@@ -88,11 +88,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "genz-core"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "genz_python"
 version = "0.1.0"
 dependencies = [
+ "genz-core",
+ "llm-analyzer",
  "pyo3",
- "rust_genz",
  "serde_json",
 ]
 
@@ -164,6 +174,18 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "llm-analyzer"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "genz-core",
+ "prost",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "memchr"
@@ -299,17 +321,6 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
-name = "rust_genz"
-version = "0.1.0"
-dependencies = [
- "csv",
- "prost",
- "serde",
- "serde_json",
- "tempfile",
-]
 
 [[package]]
 name = "rustix"

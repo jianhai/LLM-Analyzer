@@ -375,3 +375,43 @@ fn delete_releases_only_the_named_entry_and_rejects_stale_selections() {
     assert!(current["models"].get(name).is_some());
     assert!(current["systems"].get("Other").is_some());
 }
+
+#[test]
+fn renamed_default_catalog_preserves_presets_and_respects_explicit_directory() {
+    let tmp = tempdir().unwrap();
+    let previous = tmp.path().join("rust-genz");
+    let current = tmp.path().join("llm-analyzer");
+    let bundle: Value = serde_json::from_str(EXAMPLE).unwrap();
+    import(&previous, bundle).unwrap();
+
+    let default_cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_genz"))
+            .env_remove("GENZ_CATALOG_DIR")
+            .env("XDG_DATA_HOME", tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let original = run(&previous, &["--list-imported"]).unwrap();
+    assert_eq!(default_cli(&["--list-imported"]), original);
+    assert!(
+        run(&current, &["--list-imported"]).unwrap()["models"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+
+    default_cli(&["--delete", "model", "lab/Demo-Decoder"]);
+    let renamed = default_cli(&["--list-imported"]);
+    assert!(renamed["models"].as_object().unwrap().is_empty());
+    assert_eq!(renamed["systems"], original["systems"]);
+    assert_eq!(run(&current, &["--list-imported"]).unwrap(), renamed);
+    assert_eq!(run(&previous, &["--list-imported"]).unwrap(), original);
+}

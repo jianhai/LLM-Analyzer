@@ -1,9 +1,10 @@
 [package]
-name = "rust_genz"
+name = "llm-analyzer"
 version = "0.1.0"
 edition = "2024"
-include = ["src/**", "tests/*.rs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "VALIDATION.md", "data/*.json", "adapters/sdk.py", "python/GenZ/Astra_sim/fix_chakra_traces.py"]
+include = ["src/**", "tests/*.rs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "VALIDATION.md", "data/*.json", "python/genz_adapters/*.py"]
 license = "MIT"
+repository = "https://github.com/zhangzhaoju/LLM-Analyzer"
 description = "ECHELON / GenZ analytical model of distributed LLM inference"
 
 [[bin]]
@@ -11,6 +12,7 @@ name = "genz"
 path = "src/main.rs"
 
 [dependencies]
+genz-core = { version = "0.1.0", path = "crates/genz-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 csv = "1"
@@ -21,6 +23,6 @@ tempfile = "3"
 overflow-checks = true
 
 [workspace]
-members = ["bindings"]
-default-members = [".", "bindings"]
+members = ["bindings", "crates/genz-core"]
+default-members = [".", "crates/genz-core", "bindings"]
 resolver = "3"

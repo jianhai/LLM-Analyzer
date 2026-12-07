@@ -1,4 +1,4 @@
-use rust_genz::api::execute;
+use llm_analyzer::api::execute;
 use serde_json::{Value, json};
 
 fn pool(system: &str) -> Value {

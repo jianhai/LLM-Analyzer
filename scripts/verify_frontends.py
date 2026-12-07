@@ -14,13 +14,15 @@ p.add_argument("--only", nargs="+", help="notebook file stems")
 args = p.parse_args()
 
 if args.suite == "website":
-    os.chdir(ROOT)
     catalog_dir = tempfile.TemporaryDirectory()
+    # Launch outside the checkout, as a service would.
+    os.chdir(catalog_dir.name)
     os.environ["GENZ_CATALOG_DIR"] = catalog_dir.name
     from streamlit.testing.v1 import AppTest
 
     app = AppTest.from_file(str(ROOT / "Website/Home.py"), default_timeout=60).run()
     assert not app.exception, app.exception
+    assert app.get("image"), "Missing overview image"
     for page in sorted((ROOT / "Website/pages").glob("*.py")):
         app.switch_page(str(page.relative_to(ROOT / "Website"))).run(timeout=60)
         assert not app.exception, app.exception
@@ -67,8 +69,8 @@ if args.suite == "website":
             assert chart_spec(5)["layout"]["shapes"][0]["y0"] == 100
             default_operators = app.multiselect(key="decode_operators").value
             reference = {trace["name"]: trace for trace in chart_spec(10)["data"]}
-            from GenZ._bridge import call
-            devices = call("systems", builtin_only=True)
+            from GenZ import deployment
+            devices = deployment.systems(builtin_only=True)
             for tab, index, unit, device in zip(app.tabs, (8, 10), ("ms/批", "ms/token"),
                                                 ("H100_GPU", "A100_80GB_GPU")):
                 peak, bw = devices[device]["Flops"], devices[device]["Memory_BW"]
@@ -137,7 +139,9 @@ if args.suite == "website":
             assert [p["name"] for p in chart_spec(7)["data"][1:]] == ["QKV", "classifier"]
             app.number_input(key="prefill_pp").set_value(1).run()
             example = ROOT / "data/import-example.json"
-            app.file_uploader[0].set_value((example.name, example.read_bytes(), "application/json")).run()
+            assert deployment.import_example() == example.read_bytes()
+            assert app.get("download_button")
+            app.file_uploader[0].set_value((example.name, deployment.import_example(), "application/json")).run()
             app.button[0].click().run()
             assert app.selectbox(key="deployment_model").value == "lab/Demo-Decoder"
             assert app.selectbox(key="prefill_system").value == "Lab-Accelerator"
@@ -209,6 +213,7 @@ if args.suite == "website":
         else:
             assert app.get("plotly_chart"), f"No comparison chart in {page}"
         print(page.name, "OK", flush=True)
+    os.chdir(ROOT)
     catalog_dir.cleanup()
 else:
     import nbformat

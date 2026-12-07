@@ -1,4 +1,4 @@
-use rust_genz::{Result, api};
+use llm_analyzer::{Result, api};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read};
 
@@ -12,8 +12,12 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "genz [request.json | --json JSON | --stream | --import bundle.json | --list-imported | --delete model|system NAME]\nReads one JSON request from stdin by default. See README.md for commands and fields."
+            "genz [request.json | --json JSON | --stream | --import-example | --import bundle.json | --list-imported | --delete model|system NAME]\nReads one JSON request from stdin by default. See README.md for commands and fields."
         );
+        return Ok(());
+    }
+    if args.as_slice() == ["--import-example"] {
+        print!("{}", api::IMPORT_EXAMPLE);
         return Ok(());
     }
     if args.as_slice() == ["--stream"] {

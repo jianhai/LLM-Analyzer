@@ -1,15 +1,15 @@
 //! CPython entry points for sub-microsecond graph and communication operations.
+use llm_analyzer::{
+    analysis,
+    config::{DecodeContext, Model, Npu},
+    graph::{self, Layer},
+    inference, network,
+};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyTuple};
-use rust_genz::{
-    analysis,
-    config::{DecodeContext, Model, Npu, Request},
-    graph::{self, Layer},
-    inference, network,
-};
 use serde_json::Value;
 
 fn error(e: impl ToString) -> PyErr {
@@ -124,7 +124,7 @@ impl NativeOperator {
         )
         .map_err(error)?;
         if let Some(unit) = unit {
-            let unit: rust_genz::unit::Unit = serde_json::from_str(unit).map_err(error)?;
+            let unit: llm_analyzer::unit::Unit = serde_json::from_str(unit).map_err(error)?;
             unit.convert(std::slice::from_mut(&mut row), false)
                 .map_err(error)?;
         }
@@ -158,7 +158,7 @@ fn candidates(heads: u64, layers: u64, nodes: u64) -> PyResult<Vec<(u64, u64)>> 
 
 #[pyfunction]
 fn offload_bandwidth(required: f64, capacity: f64, bandwidth: f64, external: f64) -> f64 {
-    rust_genz::config::offload_bandwidth(required, capacity, bandwidth, external)
+    llm_analyzer::config::offload_bandwidth(required, capacity, bandwidth, external)
 }
 
 #[pyfunction]
@@ -322,8 +322,8 @@ fn embedding(
 
 #[pyclass]
 struct Blocks {
-    model: Model,
-    request: Request,
+    model: genz_core::config::Model,
+    request: genz_core::config::GraphOptions,
 }
 #[pymethods]
 impl Blocks {
@@ -331,8 +331,8 @@ impl Blocks {
     fn new(config: &str) -> PyResult<Self> {
         let cfg: Value = serde_json::from_str(config).map_err(error)?;
         Ok(Self {
-            model: Model::resolve(&cfg).map_err(error)?,
-            request: Request::default(),
+            model: Model::resolve(&cfg).map_err(error)?.into(),
+            request: genz_core::config::GraphOptions::default(),
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -379,7 +379,7 @@ impl Blocks {
         r.validate().map_err(error)?;
         py_layers(
             py,
-            graph::component_for_model(&self.model, r, name).map_err(error)?,
+            genz_core::graph::component_for_model(&self.model, r, name).map_err(error)?,
         )
     }
 }

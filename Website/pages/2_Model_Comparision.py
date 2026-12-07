@@ -18,9 +18,9 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
     menu_items={
-        'Get Help': 'https://github.com/abhibambhaniya/GenZ-LLM-Analyzer/issues',
-        'Report a bug': "https://github.com/abhibambhaniya/GenZ-LLM-Analyzer/issues",
-        'About': "https://github.com/abhibambhaniya/GenZ-LLM-Analyzer/blob/main/README.md"
+        'Get Help': 'https://github.com/zhangzhaoju/LLM-Analyzer/issues',
+        'Report a bug': "https://github.com/zhangzhaoju/LLM-Analyzer/issues",
+        'About': "https://github.com/zhangzhaoju/LLM-Analyzer/blob/main/README.md"
     }
 )
 
@@ -32,7 +32,7 @@ st.sidebar.subheader("3. Select HW System to run on")
 st.sidebar.info(
     "This app is maintained by Abhimanyu Bambhaniya. ")
 
-st.sidebar.info("If this app helps you, consider giving it a star! [⭐️](https://github.com/abhibambhaniya/GenZ-LLM-Analyzer)")
+st.sidebar.info("If this app helps you, consider giving it a star! [⭐️](https://github.com/zhangzhaoju/LLM-Analyzer)")
 st.title("Compare various Model Performance")
 
 # Define the function to generate the demand curve

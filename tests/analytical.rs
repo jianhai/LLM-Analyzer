@@ -1,4 +1,4 @@
-use rust_genz::{
+use llm_analyzer::{
     analysis::{self, Options},
     api::execute,
     config::{Npu, Request},

@@ -1,7 +1,7 @@
 include Cargo.toml Cargo.lock LICENSE README.md VALIDATION.md
 recursive-include src *.rs
+recursive-include crates *.toml *.rs
 recursive-include data *.json
-recursive-include adapters *.py
 
 recursive-include python *.py
 recursive-include tests *.rs *.py

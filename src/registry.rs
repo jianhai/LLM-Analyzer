@@ -1,7 +1,7 @@
 //! User-supplied analytical presets. Built-ins remain available without a registry.
 use crate::{
     Result,
-    config::{CATALOG, Model, Npu, SYSTEMS, apply_legacy_glm_defaults, integer, model_config},
+    presets::{CATALOG, SYSTEMS, apply_legacy_glm_defaults, integer, normalize_model},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -49,21 +49,25 @@ struct Bundle {
     systems: Vec<Value>,
 }
 
-fn directory() -> PathBuf {
+/// An explicit directory is authoritative. At the default location, older
+/// installations supply the initial catalog until the first successful edit.
+fn directories() -> (PathBuf, Option<PathBuf>) {
     for key in ["GENZ_CATALOG_DIR", "XDG_DATA_HOME", "LOCALAPPDATA", "HOME"] {
         if let Some(path) = env::var_os(key).filter(|p| !p.is_empty()) {
-            let path = PathBuf::from(path);
-            return match key {
-                "GENZ_CATALOG_DIR" => path,
-                "HOME" => path.join(".local/share/rust-genz"),
-                _ => path.join("rust-genz"),
-            };
+            let mut base = PathBuf::from(path);
+            if key == "GENZ_CATALOG_DIR" {
+                return (base, None);
+            }
+            if key == "HOME" {
+                base = base.join(".local/share");
+            }
+            return (base.join("llm-analyzer"), Some(base.join("rust-genz")));
         }
     }
-    PathBuf::from(".genz")
+    (PathBuf::from(".llm-analyzer"), Some(PathBuf::from(".genz")))
 }
 
-fn load(dir: &Path) -> Result<Registry> {
+fn load(dir: &Path, previous: Option<&Path>) -> Result<Registry> {
     let path = dir.join("catalog.json");
     match File::open(&path) {
         Ok(f) => {
@@ -74,13 +78,17 @@ fn load(dir: &Path) -> Result<Registry> {
             }
             Ok(data)
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Registry::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => match previous {
+            Some(old) => load(old, None),
+            None => Ok(Registry::default()),
+        },
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 pub fn extensions() -> Result<Registry> {
-    load(&directory())
+    let (dir, previous) = directories();
+    load(&dir, previous.as_deref())
 }
 
 pub fn catalog() -> Result<Value> {
@@ -124,7 +132,7 @@ fn model_entry(raw: &Value) -> Result<Value> {
             return Err(format!("缺少 {key}"));
         }
     }
-    let defaults = model_config(&json!({}))?;
+    let defaults = normalize_model(&json!({}))?;
     let mut input = raw.clone();
     let values = input.as_object_mut().unwrap();
     // Recompute derived fields and keep only the configuration used for performance.
@@ -151,7 +159,7 @@ fn model_entry(raw: &Value) -> Result<Value> {
                 .as_str()
                 .ok_or("default_precision 须为精度名称")?
                 .to_ascii_lowercase();
-            crate::config::tensor_precision(&bits)?;
+            genz_core::config::tensor_precision(&bits)?;
             *v = json!(if bits == "fp32" { "f32" } else { &bits });
             continue;
         }
@@ -206,8 +214,9 @@ fn model_entry(raw: &Value) -> Result<Value> {
     if input["num_decoder_layers"].as_u64().unwrap() > 65536 {
         return Err("num_decoder_layers 超过导入上限 65536".into());
     }
-    let cfg = model_config(&input)?;
-    let model: Model = serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
+    let cfg = normalize_model(&input)?;
+    let model: genz_core::config::Model =
+        serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
     if model.head_dim == 0
         || (input["head_dim"].is_null()
             && !model.hidden_size.is_multiple_of(model.num_attention_heads))
@@ -265,12 +274,12 @@ fn system_entry(raw: &Value) -> Result<Value> {
     }
     fields.insert("real_values".into(), json!(true));
     let spec = Value::Object(fields);
-    Npu::resolve(&spec)?;
+    genz_core::config::Npu::from_config(&spec)?.validate()?;
     Ok(spec)
 }
 
 fn update(edit: impl FnOnce(&mut Registry) -> Result<(Value, bool)>) -> Result<Value> {
-    let dir = directory();
+    let (dir, previous) = directories();
     let io_error = |e: std::io::Error| format!("扩展目录 {}: {e}", dir.display());
     fs::create_dir_all(&dir).map_err(io_error)?;
     // Lock a separate, stable inode while atomically replacing the data file.
@@ -282,7 +291,7 @@ fn update(edit: impl FnOnce(&mut Registry) -> Result<(Value, bool)>) -> Result<V
         .open(dir.join("catalog.lock"))
         .map_err(io_error)?;
     lock.lock().map_err(io_error)?;
-    let mut store = load(&dir)?;
+    let mut store = load(&dir, previous.as_deref())?;
     let (result, changed) = edit(&mut store)?;
     if changed {
         let mut tmp = NamedTempFile::new_in(&dir).map_err(io_error)?;

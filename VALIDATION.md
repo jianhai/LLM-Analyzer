@@ -1,10 +1,24 @@
 # 测试与验证
 
-以下命令从 Rust_GenZ 目录运行。标准解析后端可独立构建、测试。跨语言差分需要相邻的 GenZ-LLM-Analyzer 源码和 Python 环境。测试分别衡量模型预测值与分析器自身的墙钟耗时。
+以下命令从 LLM-Analyzer 目录运行。标准解析后端可独立构建、测试。跨语言差分需要相邻的 GenZ-LLM-Analyzer 源码和 Python 环境。测试分别衡量模型预测值与分析器自身的墙钟耗时。
+
+## 架构拆分后的复测（2026-12-07）
+
+环境为 Linux x86-64、Intel Core Ultra 5 125H、rustc 1.100.1、CPython 3.10.22、Streamlit 1.65.0。目录操作使用临时的 `GENZ_CATALOG_DIR`。
+
+| 检查 | 实际结果 |
+|---|---|
+| 内核与兼容接口 | 原有 26 项 Rust 测试和新增的内存双池计时后端测试通过，格式与 Clippy 通过。独立 `genz-core` 的依赖树只含 CSV 与 Serde 相关库，Cargo 源码包可独立编译。 |
+| 行为快照 | 重构前后逐字段比较了 GPT-2 CLI、Python DataFrame 和 GLM TP4／EP16 扫描。PD 共置、PD 分离、MTP、超显存、输出 1 token 及无效长度的原有数值、空值与错误一致。新增 Roofline 指标按 FLOPs、HBM 字节和毫秒单独核算。 |
+| 上游差分 | 两种矩阵各有 258 个数值结果一致、6 个双方拒绝的组合。Python 公开调用的 pandas 结构和数值一致，27 项短调用含网络辅助函数通过。 |
+| 发布包与前端 | 从 sdist 构建 Linux cp310-abi3 wheel，独立虚拟环境加载包内 CLI 与扩展。首页及五个子页回归、15 个 Notebook 通过。从源码目录以外启动真实 Streamlit 服务，两次健康检查成功，首页图片与下载内容通过 HTTP 校验。重启后可查询并使用导入条目，同名替换改变了 TTFT，删除后目录恢复为空。 |
+| 可选后端 | ASTRA-sim `4ce9ecfe746a` 四种集合通信与非均匀 AllToAll 测试生成器的逐 rank 周期匹配。SCALE-Sim 的 9 组表查询匹配。AIConfigurator `d5fb9da2e643` 的 H100 SOL 规格、算子和四种完整推理匹配。PyTorch 2.5.1+cpu 重放了 75 个 CUDA API 事件，30 个 FP16 输出校验和一致。本机无 NVIDIA GPU，真实 CUDA 内核耗时和原作者私有 Chakra 生成器均未实测。 |
 
 ## 构建和快速检查
 
 ```bash
+cargo test -p genz-core --locked
+cargo tree -p genz-core --locked
 cargo fmt --all --check
 cargo test --release --workspace --locked
 cargo clippy --all-targets --workspace --locked -- -D warnings
@@ -21,6 +35,7 @@ cargo build --release --locked
 
 ```bash
 export GENZ_REFERENCE="$(cd ../GenZ-LLM-Analyzer && pwd)"
+export GENZ_CATALOG_DIR="$(mktemp -d)"
 python -m venv /tmp/genz-validation-venv
 . /tmp/genz-validation-venv/bin/activate
 python -m pip install "$GENZ_REFERENCE" pytest
@@ -90,7 +105,7 @@ PYTHONPATH="$PWD/python" python scripts/verify_frontends.py website
 PYTHONPATH="$PWD/python" python scripts/verify_frontends.py notebooks
 ```
 
-网页检查首页和四个子页面，其中三个比较页须生成 Plotly 图，第四页须展示原有的占位标题。Notebook 测试在临时目录从头执行 15 个示例。Colab 示例的安装单元在本地运行时跳过，后续计算单元正常执行。
+网页在临时工作目录检查首页图片和五个子页面。三个比较页须生成 Plotly 图，技术比较页保留占位标题。部署页核对样例资源、配置增删与替换、PD/MTP、容量失败、首 token 后速度、流水段与算子联动。Notebook 测试在临时目录从头执行 15 个示例。Colab 示例的安装单元在本地运行时跳过，后续计算单元正常执行。
 
 ## 可选后端
 

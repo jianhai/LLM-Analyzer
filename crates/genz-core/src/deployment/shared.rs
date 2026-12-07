@@ -2,8 +2,8 @@
 use super::{Pool, StageResult, profile::Execution};
 use crate::{
     Result,
-    analysis::{self, LATENCY, Options, collective_seconds, number},
-    config::{Model, Npu, Request, tensor_precision},
+    analysis::{self, LATENCY, Options, number},
+    config::{GraphOptions, Model, Npu, tensor_precision},
     graph::{self, Layer},
 };
 
@@ -72,7 +72,8 @@ impl Cost {
 pub(super) struct Estimator<'a> {
     pub model: &'a Model,
     pub pool: &'a Pool,
-    pub system: Npu,
+    pub system: &'a Npu,
+    pub timing: &'a dyn crate::timing::Timing,
     pub layout: &'a Layout,
     pub batch: u64,
     pub prompt: u64,
@@ -83,13 +84,14 @@ impl Estimator<'_> {
     fn measure(&self, layers: &[Layer], batch: u64) -> Result<Cost> {
         let rows = analysis::analyze_with_hbm(
             layers,
-            &self.system,
+            self.system,
             Options {
                 batch,
                 beam: 1,
                 on_chip: true,
                 ..Default::default()
             },
+            self.timing,
         )?;
         let s = analysis::summary(&rows, false)?;
         let mut work = Execution::default();
@@ -210,7 +212,7 @@ impl Estimator<'_> {
         let local_seq = if suffix.is_some() { q } else { local_prompt };
         let queries = if suffix.is_some() { q } else { self.prompt };
         let padded = local_prompt * p.cp;
-        let req = Request {
+        let req = GraphOptions {
             tensor_parallel: p.tp,
             sequence_parallel: p.cp,
             input_tokens: padded,
@@ -239,16 +241,16 @@ impl Estimator<'_> {
             if suffix.is_some() {
                 attention.work.record_transfer(
                     "CP AllReduce",
-                    1000. * collective_seconds(1, partial, p.cp, &self.system)?,
+                    1000. * self.timing.transfer(self.system, 1, partial, p.cp)?,
                 );
             } else {
                 attention.work.record_transfer(
                     "CP AllGather",
-                    1000. * collective_seconds(3, bytes, p.cp, &self.system)?,
+                    1000. * self.timing.transfer(self.system, 3, bytes, p.cp)?,
                 );
                 attention.work.record_transfer(
                     "CP ReduceScatter",
-                    1000. * collective_seconds(3, partial, p.cp, &self.system)?,
+                    1000. * self.timing.transfer(self.system, 3, partial, p.cp)?,
                 );
             }
         }
@@ -262,7 +264,7 @@ impl Estimator<'_> {
         if m.num_experts > 1 {
             moe.add(&self.experts(queries, local_seq, batch, res)?, 1);
         }
-        let embed_req = Request {
+        let embed_req = GraphOptions {
             sequence_parallel: 1,
             ..req
         };
@@ -377,7 +379,7 @@ impl Estimator<'_> {
                 * tensor_precision(&self.system.bits)?.activation_bytes;
             result.work.record_transfer(
                 "PP transfer",
-                (p.pp - 1) as f64 * 1000. * collective_seconds(5, bytes, 1, &self.system)?,
+                (p.pp - 1) as f64 * 1000. * self.timing.transfer(self.system, 5, bytes, 1)?,
             );
         }
         Ok(result)
