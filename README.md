@@ -87,9 +87,10 @@ Two crates, no framework between them and the math:
   without RoPE whose KV cache is a single 512-element latent plus a key-pool
   indexer entry (16.5 KiB per token in total), manifold-constrained
   hyper-connections as their own operator, and 288 routed experts with top-8.
-- **One-click presets** — fourteen realistic deployment shapes (70B on 8×H100, 405B on
+- **One-click presets** — sixteen realistic deployment shapes (70B on 8×H100, 405B on
   8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, GLM-5.3 on 8×GH200,
-  int4 quantization, 32K long context, batch 64, …) in a single click.
+  GLM-5.3-Flash on 8×H100, int4 quantization, 32K long context, batch 64, …) in a
+  single click.
 - **Copy a summary** — one button turns the current configuration and its metrics into
   plain text you can paste into an issue or a chat window.
 - **Instant everything** — no requests, no loading states; the model rebuilds in
@@ -373,7 +374,7 @@ would silently zero out the whole memory model.
 
 ## Presets
 
-Fourteen one-click configurations, each a shape you would actually deploy:
+Sixteen one-click configurations, each a shape you would actually deploy:
 
 | Preset | Configuration |
 |---|---|
@@ -387,6 +388,8 @@ Fourteen one-click configurations, each a shape you would actually deploy:
 | Qwen4 35B 32K | Qwen4-35B-A3B · 1×H100 · bf16 · 32K input + 1K output |
 | GLM-5.3 8卡 | GLM-5.3 (MLA + DSA sparse attention · MoE 256×8 + 1 shared) · 8×GH200 (TP 8) · **fp8** · 8K input + 1K output |
 | GLM-5.3 32K | GLM-5.3 · 8×GH200 (TP 8) · fp8 · 32K input + 1K output |
+| GLM-Flash 8卡 | GLM-5.3-Flash (KDA + MLA/DSA hybrid attention · MoE 288×8 + 1 shared) · 8×H100 (TP 8) · **fp8** · 8K input + 1K output |
+| GLM-Flash 32K | GLM-5.3-Flash · 8×H100 (TP 8) · fp8 · 32K input + 1K output |
 | 405B 8卡 | Llama-3.1-405B · 8×B100 (TP 8) · bf16 · 2K context |
 | int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K context |
 | 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K input + 1K output |

@@ -221,8 +221,8 @@ pub fn ModelEditor() -> impl IntoView {
             .map(|m| (m.total_params(), m.kv_bytes_per_token(ctx_i.bits.get())))
             .unwrap_or((0, 0.0))
     });
-    // MLA / 混合注意力 / MoE / 稀疏注意力 / 门控残差 / PLE 这些参数没有表单字段,沿用进入自定义时的
-    // 起点模型(内置表里只有 Qwen3.8-27B、Qwen4-35B-A3B 与 GLM-5.3 带这些结构);这里把「继承了什么」
+    // MLA / 混合注意力 / MoE / 稀疏注意力 / 门控残差 / mHC / PLE 这些参数没有表单字段,沿用进入自定义时的
+    // 起点模型(内置表里只有 Qwen3.8-27B、Qwen4-35B-A3B、GLM-5.3 与 GLM-5.3-Flash 带这些结构);这里把「继承了什么」
     // 写出来,免得用户以为层数一改 KV 就该按全部层算、或者 FFN 该按 intermediate_size 算。
     let ctx_h = ctx.clone();
     let inherited_note: Memo<Option<String>> =
@@ -258,8 +258,14 @@ pub fn inherited_features(m: &ModelConfig, bits: Bits) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(h) = &m.hybrid {
         let l = &h.linear;
+        // KDA 的门控走低秩投影(rank r);GDN 是每头标量门 + 整份输出门,不用另说
+        let linear_kind = if l.gate_rank > 0 {
+            format!("(KDA,门控低秩秩 {})", l.gate_rank)
+        } else {
+            String::new()
+        };
         parts.push(format!(
-            "混合注意力:每 {} 层 1 个全注意力层 → {} 全 / {} 线性,线性层 {} 键头 × {} / {} 值头 × {},状态 {} / 序列",
+            "混合注意力:每 {} 层 1 个全注意力层 → {} 全 / {} 线性,线性层 {} 键头 × {} / {} 值头 × {}{linear_kind},状态 {} / 序列",
             h.full_attention_interval,
             m.full_attention_layers(),
             m.linear_attention_layers(),
@@ -271,10 +277,17 @@ pub fn inherited_features(m: &ModelConfig, bits: Bits) -> Option<String> {
         ));
     }
     if let Some(ma) = &m.mla {
-        parts.push(format!(
-            "MLA:{} 头,Q 秩 {} / KV 秩 {} + {} RoPE(head_dim 与 num_key_value_heads 不生效)",
-            m.num_attention_heads, ma.q_rank, ma.kv_rank, ma.qk_rope_dim
-        ));
+        parts.push(if ma.qk_rope_dim > 0 {
+            format!(
+                "MLA:{} 头,Q 秩 {} / KV 秩 {} + {} RoPE(head_dim 与 num_key_value_heads 不生效)",
+                m.num_attention_heads, ma.q_rank, ma.kv_rank, ma.qk_rope_dim
+            )
+        } else {
+            format!(
+                "MLA:{} 头,Q 秩 {} / KV 秩 {}(NoPE;head_dim 与 num_key_value_heads 不生效)",
+                m.num_attention_heads, ma.q_rank, ma.kv_rank
+            )
+        });
     }
     if let Some(moe) = &m.moe {
         let dense = m.dense_ffn_layers();
@@ -291,22 +304,27 @@ pub fn inherited_features(m: &ModelConfig, bits: Bits) -> Option<String> {
         });
     }
     if let Some(sp) = &m.sparse_attn {
-        let shared = sp
-            .indexer
-            .as_ref()
-            .is_some_and(|i| i.share_every > 1 || i.skip_offset > 0);
+        let ix = sp.indexer.as_ref();
+        let shared = ix.is_some_and(|i| i.share_every > 1 || i.skip_offset > 0);
+        let kpool = ix
+            .and_then(|i| i.kpool.then_some(i.compress))
+            .map(|c| format!(",indexer 键池压缩 {c}"))
+            .unwrap_or_default();
         parts.push(if shared {
             format!(
-                "稀疏注意力:预算 {} token,{} 层自带 indexer",
+                "稀疏注意力:预算 {} token,{} 层自带 indexer{kpool}",
                 sp.budget_tokens,
                 m.indexer_layers()
             )
         } else {
-            format!("稀疏注意力:预算 {} token", sp.budget_tokens)
+            format!("稀疏注意力:预算 {} token{kpool}", sp.budget_tokens)
         });
     }
     if let Some(r) = &m.residual {
         parts.push(format!("门控残差:{} 分支 × 秩 {}", r.branches, r.rank));
+    }
+    if let Some(h) = &m.mhc {
+        parts.push(format!("mHC:{} 条残差流", h.streams));
     }
     if let Some(p) = &m.ple {
         parts.push(format!("n-gram 嵌入投影:第 {} 层", p.layer));
@@ -419,6 +437,23 @@ mod tests {
         );
         assert!(
             note.contains("预算 2048 token") && !note.contains("indexer"),
+            "{note}"
+        );
+        // GLM-5.3-Flash:混合排布里的 MLA 是 NoPE、线性层是 KDA、indexer 键池压缩、mHC 残差
+        let flash = models::get("zai-org/GLM-5.3-Flash").unwrap();
+        let note = inherited_features(flash, bits).unwrap();
+        for want in [
+            "11 全 / 34 线性",
+            "(KDA,门控低秩秩 128)",
+            "KV 秩 512(NoPE",
+            "前 3 层是稠密 FFN",
+            "预算 2048 token,indexer 键池压缩 4",
+            "mHC:4 条残差流",
+        ] {
+            assert!(note.contains(want), "缺少「{want}」:{note}");
+        }
+        assert!(
+            !note.contains("RoPE") && !note.contains("门控残差:"),
             "{note}"
         );
         // Llama 没有任何继承项

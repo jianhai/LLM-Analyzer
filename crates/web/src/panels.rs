@@ -184,7 +184,7 @@ pub fn SideBar(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView 
 /// 但它们决定了权重能否装进显存、KV 每 token 占多少。
 /// MLA 模型给「注意力」;混合注意力模型另给「层排布」「状态 / 序列」;MoE 模型再给「专家」与
 /// 「激活权重 / token」(常驻的是全部专家,每个 token 只读命中的几个);稀疏注意力给预算
-/// (跨层共享时再给一行「indexer 层」);n-gram 表给主机内存。
+/// (跨层共享时再给一行「indexer 层」);mHC 给一行「残差」;n-gram 表给主机内存。
 /// 值一律写短(侧栏只有 264 px,长值会折行 —— 实测),细节放进 title。
 #[component]
 fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView {
@@ -203,6 +203,8 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         m.linear_attention_layers(),
                         h.full_attention_interval,
                         fmt::bytes(m.state_bytes_per_seq(bits) as f64),
+                        // KDA 的门控走低秩投影;GDN 是每头标量门 + 整份输出门
+                        h.linear.gate_rank > 0,
                     )
                 });
                 let moe = m.moe.map(|mo| {
@@ -218,13 +220,17 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                     )
                 });
                 // 跨层共享 top-k 时另给一行「indexer 层」(每个全注意力层都自带时不显示)
-                let shared_indexer = m
+                let indexer = m
                     .sparse_attn
                     .as_ref()
-                    .and_then(|s| s.indexer.as_ref())
+                    .and_then(|s| s.indexer.as_ref());
+                let shared_indexer = indexer
                     .is_some_and(|i| i.share_every > 1 || i.skip_offset > 0)
                     .then_some((m.indexer_layers(), m.num_decoder_layers));
+                // 键池压缩:indexer 每几个 token 一池
+                let kpool = indexer.and_then(|i| i.kpool.then_some(i.compress));
                 let sparse = m.sparse_attn.map(|sp| sp.budget_tokens);
+                let mhc = m.mhc.map(|h| h.streams);
                 let host = (m.host_weight_elems > 0)
                     .then(|| fmt::bytes(m.host_weight_bytes(bits) as f64));
                 view! {
@@ -236,14 +242,31 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         {mla.map(|(heads, q_rank, kv_rank, rope)| view! {
                             <>
                                 <dt title=format!(
-                                    "多头潜在注意力:{heads} 个头,Q 秩 {q_rank} / KV 秩 {kv_rank} + {rope} RoPE。KV cache 每层每 token 只存 {kv_rank} + {rope} 个元素(全头共享一份);TP 下每卡整份复制,不随并行度缩小"
+                                    "多头潜在注意力:{heads} 个头,Q 秩 {q_rank} / KV 秩 {kv_rank}{}。KV cache 每层每 token 只存 {} 个元素(全头共享一份);TP 下每卡整份复制,不随并行度缩小",
+                                    if rope > 0 {
+                                        format!(" + {rope} RoPE")
+                                    } else {
+                                        " + NoPE(不带位置编码)".to_string()
+                                    },
+                                    if rope > 0 {
+                                        format!("{kv_rank} + {rope}")
+                                    } else {
+                                        format!("{kv_rank}")
+                                    }
                                 )>"注意力"</dt>
                                 <dd>{format!("MLA 秩 {q_rank}/{kv_rank}")}</dd>
                             </>
                         })}
-                        {hybrid.map(|(full, linear, interval, state)| view! {
+                        {hybrid.map(|(full, linear, interval, state, kda)| view! {
                             <>
-                                <dt title=format!("每 {interval} 层一个全注意力层,其余为 Gated DeltaNet")>"层排布"</dt>
+                                <dt title=format!(
+                                    "每 {interval} 层一个全注意力层,其余为 {}",
+                                    if kda {
+                                        "KDA(Kimi Delta Attention:逐通道门控的 delta 规则,门控走低秩投影;按 Gated DeltaNet 内核计)"
+                                    } else {
+                                        "Gated DeltaNet"
+                                    }
+                                )>"层排布"</dt>
                                 <dd>{format!("{full} 全注意力 / {linear} 线性")}</dd>
                                 <dt title="线性注意力层的 fp32 状态 + 卷积窗口,不随上下文增长(未分片)">"状态 / 序列"</dt>
                                 <dd>{state}</dd>
@@ -270,8 +293,21 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         })}
                         {sparse.map(|budget| view! {
                             <>
-                                <dt title="每个查询只看 indexer 选出的预算内 token;KV 缓存仍存整个上下文">"稀疏注意力"</dt>
+                                <dt title=format!(
+                                    "每个查询只看 indexer 选出的预算内 token;KV 缓存仍存整个上下文{}",
+                                    kpool
+                                        .map(|c| format!(";indexer 的键每 {c} 个 token 一池,另缓存池化门分数"))
+                                        .unwrap_or_default()
+                                )>"稀疏注意力"</dt>
                                 <dd>{format!("预算 {budget} token")}</dd>
+                            </>
+                        })}
+                        {mhc.map(|streams| view! {
+                            <>
+                                <dt title=format!(
+                                    "流形约束超连接:每个 token 有 {streams} 条残差流,注意力块与 MLP 块各用一个投影从拼接后的残差流算出 pre / post / comb 系数(comb 经 Sinkhorn 投影成双随机矩阵);投影每卡复制,流混合的逐元素流量不计"
+                                )>"残差"</dt>
+                                <dd>{format!("mHC {streams} 流")}</dd>
                             </>
                         })}
                         {shared_indexer.map(|(own, layers)| view! {
