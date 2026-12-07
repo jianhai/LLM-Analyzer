@@ -932,3 +932,23 @@ README 首页截图重拍。
   `bytes < offchip_bytes` 倒挂与 Int2 极小模型算子从 roofline 消失(Genz 口径问题)、编辑器红框不随值复位、
   KV 头数校验只在 KV 字段下显示、parity 矩阵缺 Df/V 的 ceil 分片与 out=0 行、CI 的若干建议。
 - 仓库 origin 仍指 AtomGit,远端已提示迁往 GitCode。
+
+## 2026-12-07 混合注意力建模(GDN + 全注意力)与 Qwen3.8-27B
+
+用户「分析 qwen3.8 27B 模型,增加该模型」。官方 `config.json` 表明它是混合注意力
+(48 层 Gated DeltaNet + 16 层带输出门的全注意力),按普通 GQA 近似会把 KV 高估 4 倍、
+在长上下文下误报 OOM。用户选择真实建模,设计文档
+`docs/plans/2026-12-07-hybrid-attention-gdn-design.md`。分支 `feat/hybrid-attention`。
+
+- analyzer:`ModelConfig.hybrid`(`HybridAttn` / `LinearAttn`)、`Op::Gdn`、`Tensors.s`(状态读 + 写,
+  恒在片外)、`Op::state_bytes`;`Report.state_bytes` / `state_bytes_per_seq`;
+  `total_bytes = 权重 + 状态 + KV`;KV 只算全注意力层;`validate` 查混合字段。
+- 模型表加 `Qwen/Qwen3.8-27B`(26,893,352,960 参数、64 KiB KV/token、146.8 MiB 状态/序列)。
+- 算子生成重构成 `Shards` 共享前导(两个相位不再各写一遍分片代码)。
+- UI:显存格三段(权重 | 状态 | KV)+ 每序列状态一行;KV 图基线含状态(图例「权重+状态」「总需求」);
+  模型概要多「层排布」「状态 / 序列」;摘要多「状态」段;预设加「Qwen3.8 27B」「Qwen3.8 32K」;
+  自定义编辑器提示混合参数不可编辑。
+- README(两份):目录表 11 行、预设 10 个、建模假设加 4 行、明确「无 GenZ parity」。
+- 验证:workspace 测试 157 项通过(原 28 组 parity 不动);fmt / clippy(host + wasm32)零警告;
+  浏览器验收:混合模型 32/32(根路径与 `/Analyzer/` 子路径)、原有 37 + 18 项不回归。
+
