@@ -952,3 +952,22 @@ README 首页截图重拍。
 - 验证:workspace 测试 157 项通过(原 28 组 parity 不动);fmt / clippy(host + wasm32)零警告;
   浏览器验收:混合模型 32/32(根路径与 `/Analyzer/` 子路径)、原有 37 + 18 项不回归。
 
+## 2026-12-07 Qwen4-35B-A3B:MoE + 稀疏注意力 + 门控残差 + n-gram 表
+
+用户「继续增加qwen4 35B」。查到是 `Qwen/Qwen4-35B-A3B`(`model_type qwen4_moe`,35B 总 / 3B 激活,
+另加 20B n-gram 嵌入与 2B MTP):40 层 = 30 GDN + 10 稀疏注意力;每层 FFN 是 256 专家 top-8 + 1 共享;
+QSA 预算 2048 token、indexer 4 查询头 / 1 键头 × 128、压缩比 4;门控残差 4 分支 × 秩 256;第 1 层 PLE。
+用户选「完整建模」+「两个 bf16 单卡预设」。设计文档 `docs/plans/2026-12-07-qwen4-moe-design.md`,
+分支 `feat/qwen4-moe`(基于 `feat/hybrid-attention`)。
+
+- analyzer:`ModelConfig.{moe, sparse_attn, residual, ple, host_weight_elems}`;`Op::Experts`(常驻全部专家,
+  一步只读命中的 `E·(1 − (1 − k/E)^(batch·n))` 个);`OpCategory::Residual`;KV cache 改闭式(含 indexer 键);
+  `Report.active_weight_bytes / host_weight_bytes`;`Op::weight_read_elems`;`validate` 校验新字段。
+- 算子生成进一步收成 `push_block_head / push_attention / push_block_tail / push_ffn / push_hc` 五个共享片段。
+- 模型表加 `Qwen/Qwen4-35B-A3B`(35,033,268,224 参数、20.62 KiB KV/token、61.41 MiB 状态/序列、主机 20.48B)。
+- UI:概要加「专家 / 激活权重 / token / 稀疏注意力 / 主机内存」;分解图类别 Residual、图例只列出现的类别;
+  预设「Qwen4 35B」「Qwen4 35B 32K」(共 12);自定义编辑器提示全部继承项。
+- README(两份):目录 12 行、预设 12 个、建模假设加 3 行(MoE 路由 / 稀疏注意力 / 门控残差与 n-gram 表)、体积 ≈500 KB。
+- 验证:workspace 测试 171 项(parity 28 组不动);clippy host + wasm32 零警告;浏览器验收 Qwen4 24/24、
+  混合 32/32、原有 37 + 18 项不回归(根路径与 `/Analyzer/` 的 release 构建各一遍)。
+
