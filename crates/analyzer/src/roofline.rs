@@ -1,6 +1,6 @@
 use crate::npu::NpuSpec;
 use crate::ops::{Op, Residency};
-use crate::units::{bw_gib_to_bytes, compute_multiplier, tflops_to_ops_per_sec, Bits};
+use crate::units::{bw_gib_to_bytes, tflops_to_ops_per_sec, Bits, Formats};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bound {
@@ -54,18 +54,31 @@ pub struct OpCost {
 
 /// GenZ operator_base.py::get_roofline 语义的逐算子计时代价。
 /// exec_s = max(compute, memory, comm)。
+///
+/// 全部张量按精度 `bits` 计(三个角色同一精度的薄封装,见 [`cost_with`])。
 pub fn cost(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64, comm_s: f64) -> OpCost {
-    // compute = MACs × compute_multiplier(bits) / (峰值 MAC/s) / eff_compute
-    let compute_s = op.macs(batch) as f64 * compute_multiplier(bits)
-        / tflops_to_ops_per_sec(sys.flops_tflops)
-        / sys.eff_compute;
+    cost_with(op, sys, &Formats::uniform(bits), batch, comm_s)
+}
+
+/// [`cost`] 的按角色版本:路由专家(`Op::Experts`)的权重字节与算力折算用 `Formats::experts`,
+/// KV cache(`Op::Attn` 的 w)用 `Formats::kv`,其余用 `Formats::dense`。
+pub fn cost_with(op: &Op, sys: &NpuSpec, f: &Formats, batch: u64, comm_s: f64) -> OpCost {
+    // compute = MACs × compute_multiplier / (峰值 MAC/s) / eff_compute。
+    // 只有路由专家按自己的格式折算算力(FP4 矩阵乘);注意力的 KV 哪怕存成 FP4,核心仍是反量化后在
+    // 激活精度上算(论文 §2.4.4),所以 `Attn` 的算力跟 `dense`、只有字节跟 `kv`。
+    let mult = match op {
+        Op::Experts { .. } => f.experts.compute_multiplier(),
+        _ => f.dense.compute_multiplier(),
+    };
+    let compute_s =
+        op.macs(batch) as f64 * mult / tflops_to_ops_per_sec(sys.flops_tflops) / sys.eff_compute;
 
     // memory:逐张量按 Residency 选片上/片外带宽
     let memory_s = if op.macs(batch) == 0 {
         // GenZ 特例:MACs==0(Sync)不产生访存计时
         0.0
     } else {
-        tensor_time(op, sys, bits, batch) / sys.eff_mem
+        tensor_time(op, sys, f, batch) / sys.eff_mem
     };
 
     OpCost {
@@ -77,7 +90,8 @@ pub fn cost(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64, comm_s: f64) -> OpCo
 }
 
 /// 逐张量(a/w/o)按驻留选带宽的访存时间;状态流量(`Tensors::s`)恒走片外带宽。
-fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
+/// w 按角色取格式(见 [`Op::weight_format`]),a / o 按 `Formats::dense`。
+fn tensor_time(op: &Op, sys: &NpuSpec, f: &Formats, batch: u64) -> f64 {
     let res = match op {
         Op::Gemm { res, .. }
         | Op::Attn { res, .. }
@@ -90,9 +104,9 @@ fn tensor_time(op: &Op, sys: &NpuSpec, bits: Bits, batch: u64) -> f64 {
     let on = bw_gib_to_bytes(sys.onchip_bw_gib);
     let off = bw_gib_to_bytes(sys.mem_bw_gib);
     let per = |bytes: u64, on_chip: bool| bytes as f64 / if on_chip { on } else { off };
-    per(t.a_bytes(bits), res.a_on)
-        + per(t.w_bytes(bits), res.w_on)
-        + per(t.o_bytes(bits), res.o_on)
+    per(f.dense.mem_bytes(t.a), res.a_on)
+        + per(op.weight_format(f).mem_bytes(t.w), res.w_on)
+        + per(f.dense.mem_bytes(t.o), res.o_on)
         + t.s as f64 / off
 }
 
@@ -101,6 +115,7 @@ mod tests {
     use super::*;
     use crate::npu::systems;
     use crate::ops::{Collective, OpCategory, Residency};
+    use crate::units::{Format, Formats};
 
     fn h100() -> NpuSpec {
         systems::get("H100_GPU").unwrap()
@@ -241,5 +256,75 @@ mod tests {
 
         assert_eq!(Bound::Compute.label(), "Compute");
         assert_eq!(Bound::Memory.label(), "Memory");
+    }
+
+    /// 钉死的格式:路由专家按 MXFP4 计字节与算力(0.25× bf16);注意力的 KV 按 FP4(+ 1/16 缩放)计字节,
+    /// 但算力仍跟所选精度(FP4 缓存反量化后才进矩阵乘)。三个角色同一精度时 `cost_with` 与 `cost` 逐位相同。
+    #[test]
+    fn cost_with_roles_for_pinned_formats() {
+        let sys = h100();
+        let pinned = Formats {
+            dense: Format::plain(Bits::Fp8),
+            experts: Format::mx(Bits::Fp4),
+            kv: Format {
+                bits: Bits::Fp4,
+                scale_block: 16,
+            },
+        };
+        // 路由专家:batch 1 读 6 个专家(每个 3·2304·5120 个元素)
+        let experts = Op::Experts {
+            name: "experts",
+            experts: 384,
+            top_k: 6,
+            dim: 2304,
+            d: 5120,
+            n: 1,
+            res: Residency::DECODE,
+        };
+        let c = cost_with(&experts, &sys, &pinned, 1, 0.0);
+        let elems = 6 * 3 * 2304 * 5120u64;
+        let want_compute = elems as f64 * 0.25 / tflops_to_ops_per_sec(989.0);
+        let want_memory = Format::mx(Bits::Fp4).mem_bytes(elems) as f64 / bw_gib_to_bytes(3400.0)
+            + 2.0 * (6.0 * 5120.0) / bw_gib_to_bytes(18000.0);
+        assert!((c.compute_s - want_compute).abs() < want_compute * 1e-9);
+        assert!((c.memory_s - want_memory).abs() < want_memory * 1e-9);
+        // 所选精度 fp8 下按单一精度算是 2 倍字节、2 倍算力时间
+        let uniform = cost_with(&experts, &sys, &Formats::uniform(Bits::Fp8), 1, 0.0);
+        assert!((uniform.compute_s - 2.0 * c.compute_s).abs() < 2.0 * c.compute_s * 1e-9);
+        // 注意力:KV 字节按 FP4 + 1/16 缩放(2048 个键 × 512 维 → 589,824 B),算力按 fp8
+        let logit = Op::Attn {
+            name: "Logit Pre",
+            kind: crate::ops::AttnKind::Logit,
+            h: 64,
+            m: 1,
+            n: 2048,
+            d: 512,
+            hkv: 1,
+            kv_dim: 512,
+            res: Residency::DECODE,
+        };
+        let l = cost_with(&logit, &sys, &pinned, 1, 0.0);
+        assert_eq!(logit.offchip_bytes_with(1, &pinned), 2048 * 512 * 9 / 16);
+        // decode 的 Logit:查询(64 × 512)与分数矩阵(64 × 2048)在片上,各 1 B(fp8)
+        let want_l = 589_824.0 / bw_gib_to_bytes(3400.0)
+            + (64.0 * 512.0 + 64.0 * 2048.0) / bw_gib_to_bytes(18000.0);
+        assert!((l.memory_s - want_l).abs() < want_l * 1e-9);
+        let l8 = cost_with(&logit, &sys, &Formats::uniform(Bits::Fp8), 1, 0.0);
+        assert!((l8.compute_s - l.compute_s).abs() < l.compute_s * 1e-9);
+        // 所选 fp8 下 KV 是 1 B/元素:片外部分是 FP4 + 1/16 缩放的 16/9 倍
+        let off_l = 589_824.0 / bw_gib_to_bytes(3400.0);
+        assert!((l8.memory_s - l.memory_s - off_l * 7.0 / 9.0).abs() < off_l * 1e-6);
+        // 三个角色同一精度:与 cost 逐位相同
+        for bits in [Bits::Bf16, Bits::Fp8, Bits::Fp4] {
+            for op in [&experts, &logit, &qkv_prefill()] {
+                let a = cost(op, &sys, bits, 4, 1e-4);
+                let b = cost_with(op, &sys, &Formats::uniform(bits), 4, 1e-4);
+                assert_eq!(as_tuple(a), as_tuple(b));
+            }
+        }
+    }
+
+    fn as_tuple(c: OpCost) -> (f64, f64, f64, f64) {
+        (c.compute_s, c.memory_s, c.comm_s, c.exec_s)
     }
 }

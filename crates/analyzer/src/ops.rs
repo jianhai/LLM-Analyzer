@@ -1,4 +1,4 @@
-use crate::units::{mem_bytes, Bits};
+use crate::units::{mem_bytes, Bits, Format, Formats};
 
 /// 三个操作数在芯片上的驻留情况(影响 Task 4 的 roofline 代价)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,7 +467,14 @@ impl Op {
     /// roofline 的横轴(算子强度 = FLOP / 片外字节)用它做分母 —— 驻留片上的激活
     /// 不过片外带宽,计入分母会让算子在图上「跑赢」屋顶线。Sync 没有张量,恒为 0。
     /// 逐张量取整字节再相加,与 `roofline::tensor_time` 的计时口径一致。
+    /// 全部张量都按精度 `b` 换算(三个角色同一精度的薄封装,见 [`Self::offchip_bytes_with`])。
     pub fn offchip_bytes(&self, batch: u64, b: Bits) -> u64 {
+        self.offchip_bytes_with(batch, &Formats::uniform(b))
+    }
+
+    /// 片外流量,w 张量按角色取格式:路由专家(`Op::Experts`)与 KV cache(`Op::Attn`)可以钉在
+    /// checkpoint 的格式上(DeepSeek-V4.1-Flash:MXFP4 专家、FP4 KV),其余跟随所选精度。
+    pub fn offchip_bytes_with(&self, batch: u64, f: &Formats) -> u64 {
         let res = match self {
             Op::Gemm { res, .. }
             | Op::Attn { res, .. }
@@ -476,11 +483,40 @@ impl Op {
             Op::Sync { .. } => return 0,
         };
         let t = self.tensors(batch);
-        [(t.a, res.a_on), (t.w, res.w_on), (t.o, res.o_on)]
-            .into_iter()
-            .filter(|(_, on_chip)| !on_chip)
-            .map(|(elems, _)| mem_bytes(elems, b))
-            .fold(t.s, u64::saturating_add)
+        let wf = self.weight_format(f);
+        [
+            (t.a, res.a_on, f.dense),
+            (t.w, res.w_on, wf),
+            (t.o, res.o_on, f.dense),
+        ]
+        .into_iter()
+        .filter(|(_, on_chip, _)| !on_chip)
+        .map(|(elems, _, fmt)| fmt.mem_bytes(elems))
+        .fold(t.s, u64::saturating_add)
+    }
+
+    /// 本算子的 w 张量所用的格式:`Experts` 看 `experts`、`Attn` 看 `kv`,其余(`Gemm` 的权重、`Gdn` 的 w 为 0)看 `dense`。
+    pub(crate) fn weight_format(&self, f: &Formats) -> Format {
+        match self {
+            Op::Experts { .. } => f.experts,
+            Op::Attn { .. } => f.kv,
+            _ => f.dense,
+        }
+    }
+
+    /// 总流量(字节,含 batch,不论驻留;`Tensors::total_bytes` 的按角色版本)。
+    /// 三个角色同一精度时与 `Tensors::total_bytes` 逐位相同(元素先相加再取整一次),
+    /// 否则 a / o 按 `dense`、w 按角色格式分别取整再相加,状态流量恒按字节。
+    pub fn total_bytes_with(&self, batch: u64, f: &Formats) -> u64 {
+        let t = self.tensors(batch);
+        if f.is_uniform() {
+            return t.total_bytes(f.dense.bits);
+        }
+        f.dense
+            .mem_bytes(t.a)
+            .saturating_add(self.weight_format(f).mem_bytes(t.w))
+            .saturating_add(f.dense.mem_bytes(t.o))
+            .saturating_add(t.s)
     }
 
     pub fn name(&self) -> &'static str {
@@ -806,6 +842,78 @@ mod tests {
         };
         assert_eq!(op.macs(1), u64::MAX);
         assert_eq!(op.weight_elems(), u64::MAX);
+    }
+
+    /// 钉死格式的字节:`Experts` 的 w 按 experts、`Attn` 的 w 按 kv,其余张量按 dense;
+    /// 三个角色同一精度时 `total_bytes_with` / `offchip_bytes_with` 与原版逐位相同。
+    #[test]
+    fn bytes_with_pinned_formats() {
+        let pinned = Formats {
+            dense: Format::plain(Bits::Fp8),
+            experts: Format::mx(Bits::Fp4),
+            kv: Format {
+                bits: Bits::Fp4,
+                scale_block: 16,
+            },
+        };
+        let e = Op::Experts {
+            name: "experts",
+            experts: 384,
+            top_k: 6,
+            dim: 2304,
+            d: 5120,
+            n: 1,
+            res: Residency::DECODE,
+        };
+        let t = e.tensors(1);
+        assert_eq!(
+            e.total_bytes_with(1, &pinned),
+            t.a + Format::mx(Bits::Fp4).mem_bytes(t.w) + t.o
+        );
+        // DECODE:a / o 在片上,只有权重出片外
+        assert_eq!(
+            e.offchip_bytes_with(1, &pinned),
+            Format::mx(Bits::Fp4).mem_bytes(t.w)
+        );
+        let g = Op::Gemm {
+            name: "QKV",
+            m: 6144,
+            n: 1,
+            k: 4096,
+            res: Residency::DECODE,
+            cat: OpCategory::QKVO,
+        };
+        assert_eq!(
+            g.total_bytes_with(1, &pinned),
+            g.tensors(1).total_bytes(Bits::Fp8)
+        );
+        let a = Op::Attn {
+            name: "Logit Pre",
+            kind: AttnKind::Logit,
+            h: 64,
+            m: 1,
+            n: 2048,
+            d: 512,
+            hkv: 1,
+            kv_dim: 512,
+            res: Residency::DECODE,
+        };
+        assert_eq!(
+            a.offchip_bytes_with(1, &pinned),
+            pinned.kv.mem_bytes(2048 * 512)
+        );
+        for bits in [Bits::Bf16, Bits::Fp8, Bits::Fp4] {
+            for op in [&e, &g, &a] {
+                assert_eq!(
+                    op.total_bytes_with(3, &Formats::uniform(bits)),
+                    op.tensors(3).total_bytes(bits)
+                );
+                assert_eq!(
+                    op.offchip_bytes_with(3, &Formats::uniform(bits)),
+                    op.offchip_bytes(3, bits)
+                );
+            }
+        }
     }
 
     /// Qwen3.8-27B 的线性注意力层(TP=1):Hv=48、Dk=Dv=128、卷积通道 2·16·128 + 48·128 = 10,240、核宽 4、fp32 状态。

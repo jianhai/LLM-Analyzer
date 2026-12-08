@@ -17,4 +17,4 @@ pub use model::{
 pub use npu::NpuSpec;
 pub use ops::OpCategory;
 pub use roofline::Bound;
-pub use units::Bits;
+pub use units::{Bits, Format, Formats};

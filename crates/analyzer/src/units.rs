@@ -44,7 +44,7 @@ pub fn compute_multiplier(b: Bits) -> f64 {
 /// 用有理数而不是 f64 的原因:sub-byte 精度(int4/fp4/int2)的每元素字节数小于 1,
 /// 若直接 `mem_multiplier(bits) as u64` 会截断成 0 —— 整张算子表的访存量归零,
 /// 显存报告与「访存受限」判定全部失真。有理数表是内存口径的唯一真源,
-/// [`mem_multiplier`] 由它派生。
+/// [`mem_multiplier`] 与 [`Format::bytes_ratio`] 由它派生。
 pub(crate) fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
     match b {
         Bits::Fp32 => (4, 1),
@@ -65,16 +65,134 @@ pub(crate) fn mem_bytes_ratio(b: Bits) -> (u64, u64) {
 /// 仍在 parity 的 1% 容差内。
 /// 元素数过大导致字节数超出 u64 时饱和到 u64::MAX(而不是回绕)。
 pub(crate) fn mem_bytes(elems: u64, b: Bits) -> u64 {
-    let (num, den) = mem_bytes_ratio(b);
-    let scaled = (elems as u128) * (num as u128);
-    let den = den as u128;
-    u64::try_from((scaled + den / 2) / den).unwrap_or(u64::MAX)
+    Format::plain(b).mem_bytes(elems)
 }
 
 /// 字节/元素(浮点,与 GenZ mem_multiplier 一致;由有理数表派生,避免两处真源)
 pub fn mem_multiplier(b: Bits) -> f64 {
     let (num, den) = mem_bytes_ratio(b);
     num as f64 / den as f64
+}
+
+/// 最大公约数(欧几里得;两者都 > 0 时才有意义)。
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// 一种存储 / 计算格式:元素格式 + 可选的 OCP MX 微缩放。
+///
+/// 模型可以把一部分权重或缓存**钉在 checkpoint 的格式上**,不随用户所选精度变 ——
+/// DeepSeek-V4.1-Flash 的路由专家是 MXFP4、全局 KV 是 FP4,两处都是 QAT 训练出来的格式,
+/// 换了就不再是那个模型。其余权重仍按所选精度([`Formats::dense`])。
+///
+/// 微缩放:每 `scale_block` 个元素再摊 1 字节缩放(E8M0 / E4M3)。fp4 + 32 → 17/32 B/元素,
+/// fp4 + 16 → 9/16,fp8 + 32 → 33/32;`scale_block = 0` 就是精度本身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    /// 元素格式:每元素字节数的基数,也是算力折算([`compute_multiplier`])的依据
+    pub bits: Bits,
+    /// 微缩放块大小(每多少个元素一个 1 字节的缩放);0 = 没有块缩放
+    pub scale_block: u64,
+}
+
+impl Format {
+    /// 没有块缩放的格式 = 精度本身。
+    pub const fn plain(bits: Bits) -> Self {
+        Self {
+            bits,
+            scale_block: 0,
+        }
+    }
+
+    /// OCP MX 微缩放:每 32 个元素一个 E8M0 缩放字节。
+    pub const fn mx(bits: Bits) -> Self {
+        Self {
+            bits,
+            scale_block: 32,
+        }
+    }
+
+    /// 每元素字节数(有理数,约到最简,含块缩放的摊销):`bits` 的比例 + 1 / scale_block。
+    pub fn bytes_ratio(self) -> (u64, u64) {
+        let (num, den) = mem_bytes_ratio(self.bits);
+        if self.scale_block == 0 {
+            return (num, den);
+        }
+        let num = num.saturating_mul(self.scale_block).saturating_add(den);
+        let den = den.saturating_mul(self.scale_block);
+        let g = gcd(num, den);
+        (num / g, den / g)
+    }
+
+    /// 元素数 → 字节数(四舍五入到整字节;饱和不回绕),口径同 [`mem_bytes`]。
+    pub fn mem_bytes(self, elems: u64) -> u64 {
+        let (num, den) = self.bytes_ratio();
+        let scaled = (elems as u128) * (num as u128);
+        let den = den as u128;
+        u64::try_from((scaled + den / 2) / den).unwrap_or(u64::MAX)
+    }
+
+    /// 字节 / 元素(浮点)
+    pub fn bytes_per_elem(self) -> f64 {
+        let (num, den) = self.bytes_ratio();
+        num as f64 / den as f64
+    }
+
+    /// 相对 bf16 峰值算力的时间折算,只看元素格式。
+    pub fn compute_multiplier(self) -> f64 {
+        compute_multiplier(self.bits)
+    }
+
+    /// 展示名:精度本身,或「精度 + 缩放」(带块缩放;块大小见 [`Self::scale_block`])
+    pub fn label(self) -> &'static str {
+        if self.scale_block == 0 {
+            self.bits.label()
+        } else {
+            match self.bits {
+                Bits::Fp32 => "fp32+缩放",
+                Bits::Bf16 => "bf16+缩放",
+                Bits::Fp8 => "fp8+缩放",
+                Bits::Int8 => "int8+缩放",
+                Bits::Int4 => "int4+缩放",
+                Bits::Fp4 => "fp4+缩放",
+                Bits::Int2 => "int2+缩放",
+            }
+        }
+    }
+}
+
+/// 一次分析里三个张量角色实际使用的格式。
+///
+/// `dense` 是用户所选精度;`experts`(路由专家权重)与 `kv`(KV cache)取模型钉死的 checkpoint 格式,
+/// 没有钉死时也是所选精度。算子本身不知道模型,所以由 `analyze` 从 `(ModelConfig, Bits)` 派生后传进来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Formats {
+    /// GEMM 权重与全部激活 / 输出
+    pub dense: Format,
+    /// 路由专家(`Op::Experts` 的 w)
+    pub experts: Format,
+    /// KV cache(`Op::Attn` 的 w 与 KV / 窗口状态的容量)
+    pub kv: Format,
+}
+
+impl Formats {
+    /// 三个角色都是同一精度(没有钉死格式的模型)。
+    pub const fn uniform(bits: Bits) -> Self {
+        let f = Format::plain(bits);
+        Self {
+            dense: f,
+            experts: f,
+            kv: f,
+        }
+    }
+
+    /// 三个角色是否都是同一精度 —— 是的话各处字节换算走原来的整块公式(逐位不变)。
+    pub fn is_uniform(self) -> bool {
+        self.dense == self.experts && self.experts == self.kv && self.dense.scale_block == 0
+    }
 }
 
 pub const TERA: f64 = 1e12; // FLOP/s 的 SI 前缀
@@ -156,6 +274,72 @@ mod tests {
     fn mem_bytes_saturates_instead_of_wrapping() {
         assert_eq!(mem_bytes(u64::MAX, Bits::Fp32), u64::MAX);
         assert_eq!(mem_bytes(u64::MAX, Bits::Bf16), u64::MAX);
+    }
+
+    /// 微缩放格式:每 32(或 16)个元素再摊 1 字节缩放;没有缩放的格式与精度本身逐位相同。
+    #[test]
+    fn format_bytes_ratio_adds_the_block_scale() {
+        assert_eq!(Format::mx(Bits::Fp4).bytes_ratio(), (17, 32));
+        assert_eq!(Format::mx(Bits::Fp8).bytes_ratio(), (33, 32));
+        assert_eq!(
+            Format {
+                bits: Bits::Fp4,
+                scale_block: 16
+            }
+            .bytes_ratio(),
+            (9, 16)
+        );
+        assert_eq!(Format::plain(Bits::Fp4).bytes_ratio(), (1, 2));
+        // DeepSeek-V4.1-Flash 的三个数:路由专家 543.58B 元素 → 288.78 GB;每 token 的主 KV 720 B、indexer 键 170 B
+        assert_eq!(
+            Format::mx(Bits::Fp4).mem_bytes(543_581_798_400),
+            288_777_830_400
+        );
+        assert_eq!(
+            Format {
+                bits: Bits::Fp4,
+                scale_block: 16
+            }
+            .mem_bytes(1_280),
+            720
+        );
+        assert_eq!(Format::mx(Bits::Fp4).mem_bytes(320), 170);
+        // 没有缩放:与 mem_bytes 逐位相同(含四舍五入与饱和)
+        for b in [Bits::Fp32, Bits::Bf16, Bits::Fp8, Bits::Fp4, Bits::Int2] {
+            for elems in [0u64, 1, 3, 1024, 8_029_995_008, u64::MAX] {
+                assert_eq!(
+                    Format::plain(b).mem_bytes(elems),
+                    mem_bytes(elems, b),
+                    "{b:?} elems={elems}"
+                );
+            }
+        }
+        // 饱和:每元素字节 ≥ 1 的格式在 u64::MAX 元素上饱和到 u64::MAX;fp4 + mx 不到 1 B/元素,不会溢出
+        assert_eq!(Format::mx(Bits::Fp8).mem_bytes(u64::MAX), u64::MAX);
+        assert_eq!(
+            Format::mx(Bits::Fp4).mem_bytes(u64::MAX),
+            (u64::MAX as u128 * 17 / 32) as u64
+        );
+        assert_eq!(Format::mx(Bits::Fp4).compute_multiplier(), 0.25);
+        assert_eq!(Format::mx(Bits::Fp8).compute_multiplier(), 0.5);
+        assert_eq!(Format::plain(Bits::Fp8).label(), "fp8");
+        assert_eq!(Format::mx(Bits::Fp4).label(), "fp4+缩放");
+        assert_eq!(
+            Format {
+                bits: Bits::Fp4,
+                scale_block: 16
+            }
+            .label(),
+            "fp4+缩放"
+        );
+        // uniform:三个角色同一精度;任何一个钉死就不再是 uniform
+        assert!(Formats::uniform(Bits::Fp8).is_uniform());
+        assert!(!Formats {
+            dense: Format::plain(Bits::Fp8),
+            experts: Format::mx(Bits::Fp4),
+            kv: Format::plain(Bits::Fp8),
+        }
+        .is_uniform());
     }
 
     #[test]
