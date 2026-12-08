@@ -196,68 +196,102 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                 let m = ctx.model();
                 let bits = ctx.bits.get();
                 let weight = report.get().ok().map(|r| fmt::bytes(r.weight_bytes as f64));
-                let mla = m.mla.map(|ma| (m.num_attention_heads, ma.q_rank, ma.kv_rank, ma.qk_rope_dim));
+                let mla = m.mla.map(|ma| {
+                    (
+                        m.num_attention_heads,
+                        ma.q_rank,
+                        ma.kv_rank,
+                        ma.qk_rope_dim,
+                        ma.kv_up,
+                        ma.out_rank,
+                        ma.out_groups,
+                    )
+                });
+                // CED:编码器 / 解码器层数与重放 token 数
+                let ced = m.ced.map(|c| (m.num_decoder_layers - c.decoder_layers, c.decoder_layers, c.replay_tokens));
                 let hybrid = m.hybrid.map(|h| {
                     (
                         m.full_attention_layers(),
                         m.linear_attention_layers(),
                         h.full_attention_interval,
-                        fmt::bytes(m.state_bytes_per_seq(bits) as f64),
                         // KDA 的门控走低秩投影;GDN 是每头标量门 + 整份输出门
                         h.linear.gate_rank > 0,
                     )
                 });
+                // 常驻状态:线性层的 fp32 状态 + 卷积窗口,或滑动窗口环形缓存
+                let window = m.sparse_attn.map_or(0, |s| s.window);
+                let state = (m.state_bytes_per_seq(bits) > 0)
+                    .then(|| (fmt::bytes(m.state_bytes_per_seq(bits) as f64), m.hybrid.is_some(), window));
                 let moe = m.moe.map(|mo| {
                     (
                         mo.experts,
                         mo.top_k,
                         mo.shared_expert_dim,
                         m.dense_ffn_layers(),
+                        mo.expert_format.map(|f| f.label()),
                         report
                             .get()
                             .ok()
                             .map(|r| fmt::bytes(r.active_weight_bytes as f64)),
                     )
                 });
-                // 跨层共享 top-k 时另给一行「indexer 层」(每个全注意力层都自带时不显示)
-                let indexer = m
-                    .sparse_attn
-                    .as_ref()
-                    .and_then(|s| s.indexer.as_ref());
-                let shared_indexer = indexer
-                    .is_some_and(|i| i.share_every > 1 || i.skip_offset > 0)
+                // 只有部分层自带 indexer 时另给一行「indexer 层」(每个全注意力层都自带时不显示)
+                let shared_indexer = (m.indexer_layers() > 0
+                    && m.indexer_layers() < m.full_attention_layers())
                     .then_some((m.indexer_layers(), m.num_decoder_layers));
                 // 键池压缩:indexer 每几个 token 一池
-                let kpool = indexer.and_then(|i| i.kpool.then_some(i.compress));
+                let kpool = m
+                    .sparse_attn
+                    .as_ref()
+                    .and_then(|s| s.indexer.as_ref())
+                    .and_then(|i| i.kpool.then_some(i.compress));
+                // 稀疏注意力:预算;CSA2 另有滑动窗口、跨层共享的压缩 KV 与 Reindex 层的候选池
+                let csa2 = m
+                    .csa2()
+                    .map(|c| (c.kv_layers, c.index_layers.len(), c.candidates, c.decoder_compress));
                 let sparse = m.sparse_attn.map(|sp| sp.budget_tokens);
+                let kv_pinned = m
+                    .csa2()
+                    .and_then(|c| c.kv_format)
+                    .map(|f| f.label());
                 let mhc = m.mhc.map(|h| h.streams);
-                let host = (m.host_weight_elems > 0)
+                // 主机侧常驻权重:Qwen4 的 n-gram 表、DeepSeek-V4.1-Flash 的 Engram 哈希表
+                let engram_host = m.engram.as_ref().is_some_and(|e| e.on_host);
+                let host = (m.host_weight_elems > 0 || engram_host)
                     .then(|| fmt::bytes(m.host_weight_bytes(bits) as f64));
                 view! {
                     <dl class="summary-list">
                         <dt>"参数量"</dt>
                         <dd>{fmt::count(m.total_params() as f64)}</dd>
-                        <dt>"KV / token"</dt>
+                        <dt title=kv_pinned.map(|f| format!("按钉死的 checkpoint 格式 {f} 计,不随所选精度变(官方口径 890 B:含块缩放)")).unwrap_or_default()>"KV / token"</dt>
                         <dd>{fmt::bytes(m.kv_bytes_per_token(bits))}</dd>
-                        {mla.map(|(heads, q_rank, kv_rank, rope)| view! {
+                        {mla.map(|(heads, q_rank, kv_rank, rope, kv_up, out_rank, groups)| view! {
                             <>
-                                <dt title=format!(
-                                    "多头潜在注意力:{heads} 个头,Q 秩 {q_rank} / KV 秩 {kv_rank}{}。KV cache 每层每 token 只存 {} 个元素(全头共享一份);TP 下每卡整份复制,不随并行度缩小",
-                                    if rope > 0 {
-                                        format!(" + {rope} RoPE")
-                                    } else {
-                                        " + NoPE(不带位置编码)".to_string()
-                                    },
-                                    if rope > 0 {
-                                        format!("{kv_rank} + {rope}")
-                                    } else {
-                                        format!("{kv_rank}")
-                                    }
-                                )>"注意力"</dt>
+                                <dt title=if kv_up {
+                                    format!(
+                                        "多头潜在注意力:{heads} 个头,Q 秩 {q_rank} / KV 秩 {kv_rank}{}。KV cache 每层每 token 只存 {} 个元素(全头共享一份);TP 下每卡整份复制,不随并行度缩小",
+                                        if rope > 0 { format!(" + {rope} RoPE") } else { " + NoPE(不带位置编码)".to_string() },
+                                        if rope > 0 { format!("{kv_rank} + {rope}") } else { format!("{kv_rank}") }
+                                    )
+                                } else {
+                                    format!(
+                                        "多头潜在注意力:{heads} 个头 × {} 维,Q 秩 {q_rank} / KV 秩 {kv_rank}:键与值都是 {kv_rank} 维潜向量(RoPE 在末 {rope} 维),没有 KV 升维;输出投影是 {groups} 组 × {out_rank} 的分组低秩。KV cache 每层每 token 只存 {kv_rank} 个元素(全头共享一份);TP 下每卡整份复制",
+                                        if rope > 0 { kv_rank + rope } else { kv_rank }
+                                    )
+                                }>"注意力"</dt>
                                 <dd>{format!("MLA 秩 {q_rank}/{kv_rank}")}</dd>
                             </>
                         })}
-                        {hybrid.map(|(full, linear, interval, state, kda)| view! {
+                        {ced.map(|(enc, dec, replay)| view! {
+                            <>
+                                <dt title=format!(
+                                    "因果编码器-解码器(CED):prefill 只跑 {enc} 层编码器;解码器的全局 KV 由编码器末层隐状态投影而来,prefill 时只重放最后 {replay} 个 token(SWA Bounded Replay),decode 仍跑全部 {} 层",
+                                    enc + dec
+                                )>"层排布"</dt>
+                                <dd>{format!("编码 {enc} / 解码 {dec}")}</dd>
+                            </>
+                        })}
+                        {hybrid.map(|(full, linear, interval, kda)| view! {
                             <>
                                 <dt title=format!(
                                     "每 {interval} 层一个全注意力层,其余为 {}",
@@ -268,19 +302,24 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                                     }
                                 )>"层排布"</dt>
                                 <dd>{format!("{full} 全注意力 / {linear} 线性")}</dd>
-                                <dt title="线性注意力层的 fp32 状态 + 卷积窗口,不随上下文增长(未分片)">"状态 / 序列"</dt>
-                                <dd>{state}</dd>
                             </>
                         })}
-                        {moe.map(|(experts, top_k, shared, dense, active)| view! {
+                        {state.map(|(bytes, has_linear, window)| view! {
+                            <>
+                                <dt title=match (has_linear, window > 0) {
+                                    (true, false) => "线性注意力层的 fp32 状态 + 卷积窗口,不随上下文增长(未分片)".to_string(),
+                                    (true, true) => format!("线性注意力层的 fp32 状态 + 卷积窗口,加每层 {window} token 的滑动窗口环形缓存,不随上下文增长(未分片)"),
+                                    (false, _) => format!("每个注意力层一个 {window} token 的滑动窗口环形缓存,不随上下文增长(未分片;官方 SWA 窗口是 FP8)"),
+                                }>"状态 / 序列"</dt>
+                                <dd>{bytes}</dd>
+                            </>
+                        })}
+                        {moe.map(|(experts, top_k, shared, dense, pinned, active)| view! {
                             <>
                                 <dt title=format!(
-                                    "路由专家每个 token 只过 top-{top_k} 个,但全部 {experts} 个都常驻显存;+ 1 = 共享专家(中间维 {shared}),每个 token 都过{}",
-                                    if dense > 0 {
-                                        format!(";前 {dense} 层是稠密 FFN")
-                                    } else {
-                                        String::new()
-                                    }
+                                    "路由专家每个 token 只过 top-{top_k} 个,但全部 {experts} 个都常驻显存;+ 1 = 共享专家(中间维 {shared}),每个 token 都过{}{}",
+                                    if dense > 0 { format!(";前 {dense} 层是稠密 FFN") } else { String::new() },
+                                    pinned.map(|f| format!(";路由专家钉在 {f}(checkpoint 格式,不随所选精度变)")).unwrap_or_default()
                                 )>"专家"</dt>
                                 <dd>{format!("{experts} × top-{top_k} + 1")}</dd>
                                 {active.map(|a| view! {
@@ -293,13 +332,16 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         })}
                         {sparse.map(|budget| view! {
                             <>
-                                <dt title=format!(
+                                <dt title=csa2.map(|(kv_layers, index_layers, candidates, decoder_compress)| format!(
+                                    "压缩稀疏注意力(CSA2):每个查询看最近 {window} 个 token 的滑动窗口 + indexer 选出的 {budget} 个压缩条目;压缩 KV 与 indexer 键只在第 {} 层生成、跨层共享(编码器每个条目代表 {} 个 token、解码器 {} 个);indexer 在 {index_layers} 层里打分,解码器的 Reindex 层只在 {candidates} 个候选位置里打分",
+                                    kv_layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(" / "),
+                                    m.csa2().map_or(1, |c| c.compress),
+                                    decoder_compress
+                                )).unwrap_or_else(|| format!(
                                     "每个查询只看 indexer 选出的预算内 token;KV 缓存仍存整个上下文{}",
-                                    kpool
-                                        .map(|c| format!(";indexer 的键每 {c} 个 token 一池,另缓存池化门分数"))
-                                        .unwrap_or_default()
-                                )>"稀疏注意力"</dt>
-                                <dd>{format!("预算 {budget} token")}</dd>
+                                    kpool.map(|c| format!(";indexer 的键每 {c} 个 token 一池,另缓存池化门分数")).unwrap_or_default()
+                                ))>"稀疏注意力"</dt>
+                                <dd>{if csa2.is_some() { format!("{window} 窗 + {budget} 条") } else { format!("预算 {budget} token") }}</dd>
                             </>
                         })}
                         {mhc.map(|streams| view! {
@@ -313,7 +355,7 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         {shared_indexer.map(|(own, layers)| view! {
                             <>
                                 <dt title=format!(
-                                    "indexer 只在这 {own} 层里给全部 token 打分并选出 top-k,其余层复用最近一次的选择;它的键缓存也只存在于这些层"
+                                    "indexer 只在这 {own} 层里给全部 token 打分并选出 top-k,其余层复用最近一次的选择;CSA2 下它的键缓存也只存在于生成压缩 KV 的层"
                                 )>"indexer 层"</dt>
                                 <dd>{format!("{own} / {layers}")}</dd>
                             </>
@@ -326,7 +368,7 @@ fn ModelSummary(report: Memo<Result<analyzer::Report, String>>) -> impl IntoView
                         })}
                         {host.map(|h| view! {
                             <>
-                                <dt title="n-gram 嵌入表等主机侧常驻权重:不占加速器显存(官方口径),不参与 OOM 判定">"主机内存"</dt>
+                                <dt title="主机侧常驻权重:Qwen4 的 n-gram 嵌入表、DeepSeek-V4.1-Flash 的 Engram 哈希表等 —— 只查表,不计 MACs、不占加速器显存,不参与 OOM 判定">"主机内存"</dt>
                                 <dd>{h}</dd>
                             </>
                         })}

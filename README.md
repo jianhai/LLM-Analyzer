@@ -96,10 +96,10 @@ Two crates, no framework between them and the math:
   cache is **pinned to the checkpoint's FP4 format** — 890 B per token, the
   paper's figure — as are the 384 MXFP4 routed experts (top-6); the 196.6B-entry
   Engram table (188.8 GiB) is host memory.
-- **One-click presets** — sixteen realistic deployment shapes (70B on 8×H100, 405B on
+- **One-click presets** — eighteen realistic deployment shapes (70B on 8×H100, 405B on
   8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, GLM-5.3 on 8×GH200,
-  GLM-5.3-Flash on 8×H100, int4 quantization, 32K long context, batch 64, …) in a
-  single click.
+  GLM-5.3-Flash on 8×H100, DeepSeek-V4.1-Flash on 8×H100, int4 quantization, 32K
+  long context, batch 64, …) in a single click.
 - **Copy a summary** — one button turns the current configuration and its metrics into
   plain text you can paste into an issue or a chat window.
 - **Instant everything** — no requests, no loading states; the model rebuilds in
@@ -426,7 +426,7 @@ and says so in the summary's format line.
 
 ## Presets
 
-Sixteen one-click configurations, each a shape you would actually deploy:
+Eighteen one-click configurations, each a shape you would actually deploy:
 
 | Preset | Configuration |
 |---|---|
@@ -442,6 +442,8 @@ Sixteen one-click configurations, each a shape you would actually deploy:
 | GLM-5.3 32K | GLM-5.3 · 8×GH200 (TP 8) · fp8 · 32K input + 1K output |
 | GLM-Flash 8卡 | GLM-5.3-Flash (KDA + MLA/DSA hybrid attention · MoE 288×8 + 1 shared) · 8×H100 (TP 8) · **fp8** · 8K input + 1K output |
 | GLM-Flash 32K | GLM-5.3-Flash · 8×H100 (TP 8) · fp8 · 32K input + 1K output |
+| DS-V4.1 8卡 | DeepSeek-V4.1-Flash (CED encoder–decoder · CSA2 compressed sparse attention + sliding window · Engram · MoE 384×6 + 1 shared) · 8×H100 (TP 8) · **fp8** · 8K input + 1K output |
+| DS-V4.1 32K | DeepSeek-V4.1-Flash · 8×H100 (TP 8) · fp8 · 32K input + 1K output (prefill runs the encoder only; KV 890 B per token) |
 | 405B 8卡 | Llama-3.1-405B · 8×B100 (TP 8) · bf16 · 2K context |
 | int4 量化 | Llama-3.1-8B · 8×H100 · **int4** · 2K context |
 | 长上下文 32K | Llama-3.1-8B · 1×H100 · 32K input + 1K output |
