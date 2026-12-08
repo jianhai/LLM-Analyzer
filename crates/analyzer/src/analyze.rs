@@ -9,7 +9,7 @@ use crate::model::{decode_ops, prefill_ops, ModelConfig};
 use crate::npu::NpuSpec;
 use crate::ops::{Op, OpCategory};
 use crate::roofline::{self, Bound};
-use crate::units::{mem_bytes, mem_gb_to_bytes, Bits};
+use crate::units::{mem_gb_to_bytes, Bits, Formats};
 
 /// batch 上限:超过即拒绝。Web UI 的输入框刻意收得更紧(`crates/web/src/panels.rs`
 /// 里 NumField 的 max,256),不绑定本常量;这里给库使用者留余量,
@@ -310,6 +310,119 @@ impl Analysis {
                 }
             }
         }
+        // MLA 的分组低秩输出:有低秩维时至少 1 组,且 tp 不能超过组数(每组 H/G 个头,再分就分不开)
+        if let Some(ml) = &m.mla {
+            if ml.out_rank > 0 {
+                if ml.out_groups < 1 {
+                    return invalid("mla.out_groups", "必须 ≥ 1(mla.out_rank > 0 时)");
+                }
+                if (self.tp as u64) > ml.out_groups {
+                    return invalid(
+                        "tp",
+                        "不得超过输出投影的分组数(mla.out_groups),否则一组头跨不了卡",
+                    );
+                }
+            }
+        }
+        // CSA2:须配没有 KV 升维的 MLA 与 indexer;层表须在范围内、KV 源层是 indexer 层的子集;
+        // 候选池要么不开、要么不小于预算(比预算还小的候选池没有意义)
+        if let Some(c) = m.csa2() {
+            if !m.mla.as_ref().is_some_and(|ml| !ml.kv_up) {
+                return invalid(
+                    "sparse_attn.csa2",
+                    "须配没有 KV 升维投影的 MLA(mla.kv_up = false)",
+                );
+            }
+            if m.sparse_attn
+                .as_ref()
+                .and_then(|s| s.indexer.as_ref())
+                .is_none()
+            {
+                return invalid("sparse_attn.csa2", "须配 indexer(sparse_attn.indexer)");
+            }
+            for (field, value) in [
+                ("sparse_attn.csa2.compress", c.compress),
+                ("sparse_attn.csa2.decoder_compress", c.decoder_compress),
+            ] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
+            if c.swa_only_layers >= m.num_decoder_layers {
+                return invalid(
+                    "sparse_attn.csa2.swa_only_layers",
+                    "必须小于层数(num_decoder_layers)",
+                );
+            }
+            if m.ced.is_none() && c.decoder_compress != c.compress {
+                return invalid(
+                    "sparse_attn.csa2.decoder_compress",
+                    "没有 CED(ced)时必须等于 compress",
+                );
+            }
+            if c.index_layers.is_empty() || c.kv_layers.is_empty() {
+                return invalid(
+                    "sparse_attn.csa2.kv_layers",
+                    "kv_layers 与 index_layers 都不能为空",
+                );
+            }
+            if c.index_layers
+                .iter()
+                .any(|&l| l >= m.num_decoder_layers || !m.is_full_attention_layer(l))
+            {
+                return invalid(
+                    "sparse_attn.csa2.index_layers",
+                    "每个层号都必须是全注意力层的层号(小于 num_decoder_layers)",
+                );
+            }
+            if c.kv_layers.iter().any(|l| !c.index_layers.contains(l)) {
+                return invalid(
+                    "sparse_attn.csa2.kv_layers",
+                    "必须是 index_layers 的子集(生成压缩 KV 的层自己也要打分)",
+                );
+            }
+            if c.candidates != 0
+                && c.candidates < m.sparse_attn.as_ref().map_or(0, |s| s.budget_tokens)
+            {
+                return invalid(
+                    "sparse_attn.csa2.candidates",
+                    "候选池为 0(全量打分)或不小于预算(sparse_attn.budget_tokens)",
+                );
+            }
+        }
+        // CED:解码器至少 1 层、至多少于总层数(全是解码器就不是编码器-解码器了);重放 token 数 ≥ 1
+        if let Some(c) = &m.ced {
+            if c.decoder_layers < 1 {
+                return invalid("ced.decoder_layers", "必须 ≥ 1");
+            }
+            if c.decoder_layers >= m.num_decoder_layers {
+                return invalid(
+                    "ced.decoder_layers",
+                    "必须小于层数(num_decoder_layers):至少留一层编码器",
+                );
+            }
+            if c.replay_tokens < 1 {
+                return invalid("ced.replay_tokens", "必须 ≥ 1");
+            }
+        }
+        // Engram:层号在范围内、表元素数与两个维 ≥ 1
+        if let Some(e) = &m.engram {
+            if e.layers.is_empty() || e.layers.iter().any(|&l| l >= m.num_decoder_layers) {
+                return invalid(
+                    "engram.layers",
+                    "不能为空,且每个层号都必须小于层数(num_decoder_layers)",
+                );
+            }
+            for (field, value) in [
+                ("engram.table_elems", e.table_elems),
+                ("engram.cols", e.cols),
+                ("engram.wkv_out", e.wkv_out),
+            ] {
+                if value < 1 {
+                    return invalid(field, "必须 ≥ 1");
+                }
+            }
+        }
 
         // 系统规格:带宽/算力为 0 会让 roofline 除零(产出 inf),效率因子为 0 同理
         for (field, value) in [
@@ -364,12 +477,14 @@ fn unsaturated(val: u64, field: &'static str) -> Result<u64, AnalysisError> {
     }
 }
 
-/// 逐算子计时(含 Sync 集合通信),单次扫描累加进 (name, phase) 聚合表与总时延
+/// 逐算子计时(含 Sync 集合通信),单次扫描累加进 (name, phase) 聚合表与总时延。
+/// `fmt` 是三个张量角色实际使用的格式(模型钉死的 checkpoint 格式 + 所选精度),见 [`Formats`]。
 fn accumulate(
     ops: &[Op],
     phase: Phase,
     sys: &NpuSpec,
     a: &Analysis,
+    fmt: &Formats,
     total_s: &mut f64,
     acc: &mut HashMap<(&'static str, Phase), Acc>,
 ) -> Result<(), AnalysisError> {
@@ -379,9 +494,8 @@ fn accumulate(
             Op::Sync { .. } => comm::sync_time_s(op, sys, a.bits, a.batch_size),
             _ => 0.0,
         };
-        let c = roofline::cost(op, sys, a.bits, a.batch_size, comm_s);
+        let c = roofline::cost_with(op, sys, fmt, a.batch_size, comm_s);
         *total_s += c.exec_s;
-        let t = op.tensors(a.batch_size);
         let entry = acc.entry((op.name(), phase)).or_insert_with(|| Acc {
             name: op.name(),
             phase,
@@ -402,12 +516,15 @@ fn accumulate(
             .ok_or(AnalysisError::Overflow { field: "macs" })?;
         entry.bytes = entry
             .bytes
-            .checked_add(unsaturated(t.total_bytes(a.bits), "bytes")?)
+            .checked_add(unsaturated(
+                op.total_bytes_with(a.batch_size, fmt),
+                "bytes",
+            )?)
             .ok_or(AnalysisError::Overflow { field: "bytes" })?;
         entry.offchip_bytes = entry
             .offchip_bytes
             .checked_add(unsaturated(
-                op.offchip_bytes(a.batch_size, a.bits),
+                op.offchip_bytes_with(a.batch_size, fmt),
                 "offchip_bytes",
             )?)
             .ok_or(AnalysisError::Overflow {
@@ -421,6 +538,22 @@ fn accumulate(
     Ok(())
 }
 
+/// 权重元素数按角色分摊:(GEMM 等稠密权重,路由专家)—— 两类各按自己的格式换算字节,再相加。
+/// `read = true` 用本次调用实际读到的(`weight_read_elems(1)`:路由专家只算命中的),否则是常驻的全部权重。
+fn weight_elems_split<'a>(ops: impl Iterator<Item = &'a Op>, read: bool) -> (u64, u64) {
+    ops.fold((0u64, 0u64), |(dense, experts), op| {
+        let elems = if read {
+            op.weight_read_elems(1)
+        } else {
+            op.weight_elems()
+        };
+        match op {
+            Op::Experts { .. } => (dense, experts.saturating_add(elems)),
+            _ => (dense.saturating_add(elems), experts),
+        }
+    })
+}
+
 pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, AnalysisError> {
     a.validate(m, s)?;
 
@@ -430,34 +563,64 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
     let out = a.output_tokens.max(1);
     let prefill = prefill_ops(m, a.input_tokens, a.tp);
     let decode = decode_ops(m, a.input_tokens, out, a.tp);
+    // 三个张量角色实际使用的格式:所选精度 + 模型钉死的 checkpoint 格式(路由专家 / KV)
+    let fmt = m.formats(a.bits);
 
     let mut ttft_s = 0.0;
     let mut tpot_s = 0.0;
     let mut acc: HashMap<(&'static str, Phase), Acc> = HashMap::new();
-    accumulate(&prefill, Phase::Prefill, s, a, &mut ttft_s, &mut acc)?;
-    accumulate(&decode, Phase::Decode, s, a, &mut tpot_s, &mut acc)?;
+    accumulate(&prefill, Phase::Prefill, s, a, &fmt, &mut ttft_s, &mut acc)?;
+    accumulate(&decode, Phase::Decode, s, a, &fmt, &mut tpot_s, &mut acc)?;
 
-    // 权重只在 prefill 统计一遍(decode 的 GEMM 权重与 prefill 相同)
-    let weight_elems = sum_checked(prefill.iter().map(|op| op.weight_elems()), "weight_bytes")?;
-    let weight_bytes = unsaturated(mem_bytes(weight_elems, a.bits), "weight_bytes")?;
+    // 权重只在 prefill 统计一遍(decode 的 GEMM 权重与 prefill 相同);路由专家按自己的格式换算字节
+    let (dense_elems, expert_elems) = weight_elems_split(prefill.iter(), false);
+    let weight_bytes = unsaturated(
+        fmt.dense
+            .mem_bytes(dense_elems)
+            .checked_add(fmt.experts.mem_bytes(expert_elems))
+            .ok_or(AnalysisError::Overflow {
+                field: "weight_bytes",
+            })?,
+        "weight_bytes",
+    )?
+    .checked_add(m.engram_table_bytes_per_card(a.tp))
+    .ok_or(AnalysisError::Overflow {
+        field: "weight_bytes",
+    })?;
 
     // KV cache 大小按闭式算(ModelConfig::kv_elems_per_card,唯一真源:每卡 ⌈Hkv/tp⌉ 个头、
-    // indexer 压缩键复制),**不**用 decode 算子的 w 张量求和 —— 稀疏注意力下算子只读预算内的
-    // token,缓存却存着整个上下文。纯 GQA / 混合模型(无稀疏注意力)下两者逐位相等
+    // indexer 压缩键复制、CSA2 按压缩比摊),**不**用 decode 算子的 w 张量求和 —— 稀疏注意力下算子只读
+    // 预算内的 token,缓存却存着整个上下文。纯 GQA / 混合模型(无稀疏注意力)下两者逐位相等
     // (model.rs 的 kv_elems_per_token_matches_operator_sum / qwen4_kv_and_state_closed_forms 交叉验证)。
-    let kv_elems = m
-        .kv_elems_per_card(a.input_tokens, out, a.tp)
-        .saturating_mul(a.batch_size);
-    let kv_bytes = unsaturated(mem_bytes(kv_elems, a.bits), "kv_bytes")?;
-    let kv_elems_per_seq = m.kv_elems_per_seq(a.input_tokens, out);
-    let kv_bytes_per_seq = unsaturated(mem_bytes(kv_elems_per_seq, a.bits), "kv_bytes_per_seq")?;
+    let kv_bytes = unsaturated(
+        m.kv_bytes_per_card(a.input_tokens, out, a.tp, a.bits)
+            .checked_mul(a.batch_size)
+            .ok_or(AnalysisError::Overflow { field: "kv_bytes" })?,
+        "kv_bytes",
+    )?;
+    let kv_bytes_per_seq = unsaturated(
+        m.kv_bytes_per_card(a.input_tokens, out, 1, a.bits),
+        "kv_bytes_per_seq",
+    )?;
 
     // 常驻状态:逐算子聚合(decode 的每个 GDN core 带一层的状态矩阵 + 卷积窗口,已按 TP 分片)
-    // 与闭式(ModelConfig::state_bytes_per_seq,整机口径)同源,tp=1、batch=1 时相等。
+    // 与闭式(ModelConfig::state_bytes_per_seq,整机口径)同源,tp=1、batch=1 时相等;
+    // 滑动窗口环形缓存(CSA2)没有对应的算子,按闭式 × batch 另加(潜向量每卡整份复制)。
     let state_bytes = sum_checked(
         decode.iter().map(|op| op.state_bytes(a.batch_size, a.bits)),
         "state_bytes",
-    )?;
+    )?
+    .checked_add(
+        fmt.kv
+            .mem_bytes(m.window_state_elems())
+            .checked_mul(a.batch_size)
+            .ok_or(AnalysisError::Overflow {
+                field: "state_bytes",
+            })?,
+    )
+    .ok_or(AnalysisError::Overflow {
+        field: "state_bytes",
+    })?;
     let state_bytes_per_seq = unsaturated(m.state_bytes_per_seq(a.bits), "state_bytes_per_seq")?;
 
     let total_bytes = weight_bytes
@@ -467,14 +630,14 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
             field: "total_bytes",
         })?;
     // 一个解码步读到的权重(每卡):MoE 只读命中的专家,稠密模型 ≈ 每卡权重 − 输入词嵌入表
+    let (active_dense, active_experts) = weight_elems_split(decode.iter(), true);
     let active_weight_bytes = unsaturated(
-        mem_bytes(
-            sum_checked(
-                decode.iter().map(|op| op.weight_read_elems(1)),
-                "active_weight_bytes",
-            )?,
-            a.bits,
-        ),
+        fmt.dense
+            .mem_bytes(active_dense)
+            .checked_add(fmt.experts.mem_bytes(active_experts))
+            .ok_or(AnalysisError::Overflow {
+                field: "active_weight_bytes",
+            })?,
         "active_weight_bytes",
     )?;
     let host_weight_bytes = unsaturated(m.host_weight_bytes(a.bits), "host_weight_bytes")?;
@@ -744,6 +907,8 @@ mod tests {
             mhc: None,
             ple: None,
             host_weight_elems: 0,
+            ced: None,
+            engram: None,
         };
         assert!(matches!(
             analyze(&bad_kv, &h100(), &base()),
@@ -2216,5 +2381,255 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o.name, "HC attn" | "HC ffn")));
         }
+    }
+
+    fn dsv41() -> &'static ModelConfig {
+        models::get("deepseek-ai/DeepSeek-V4.1-Flash").unwrap()
+    }
+
+    /// DeepSeek-V4.1-Flash 在 8×H100 上的报告(预设「DS-V4.1 8卡」):每卡权重 35.29 GiB
+    /// (路由专家按钉死的 MXFP4:288.78 GB ÷ 8;其余按 fp8);KV 按 FP4 + 缩放 890 B/token、每卡整份复制;
+    /// 滑动窗口环形缓存 1.41 MiB / 序列;Engram 表在主机(FP8 + 缩放,不随所选精度变)。
+    #[test]
+    fn dsv41_report_on_eight_h100() {
+        let r = v41_case(8, Bits::Fp8, 1, 8192, 1024);
+        assert!(r.fits_in_memory);
+        // 专家 543.58B × 17/32 ÷ 8 = 36,097,228,800 B;其余 1,791,033,344 元素 × 1 B
+        assert_eq!(r.weight_bytes, 37_888_262_144);
+        assert_eq!(r.kv_bytes_per_seq, 8_202_240);
+        assert_eq!(r.kv_bytes, r.kv_bytes_per_seq);
+        assert_eq!(r.state_bytes_per_seq, 40 * 128 * 512 * 9 / 16);
+        assert_eq!(r.state_bytes, r.state_bytes_per_seq);
+        // 每卡每步读 2.12 GiB:命中的 6/8 个专家(MXFP4)+ 复制部分整份 + 分片部分 1/8
+        assert_eq!(r.active_weight_bytes, 2_272_313_344);
+        assert_eq!(r.host_weight_bytes, 202_758_032_400);
+        assert_eq!(r.total_bytes, r.weight_bytes + r.kv_bytes + r.state_bytes);
+        // 时延(8×H100 · fp8 · TP 8 · 8K / 1K):TTFT 34.9 ms、TPOT 2.20 ms、455 tok/s
+        assert!((r.ttft_ms - 34.864).abs() < 0.02, "{}", r.ttft_ms);
+        assert!((r.tpot_ms - 2.200).abs() < 0.002, "{}", r.tpot_ms);
+        assert!((r.decode_throughput_tps - 454.6).abs() < 0.5);
+        // batch 4:KV 与窗口状态 × 4,权重不变
+        let r4 = v41_case(8, Bits::Fp8, 4, 8192, 1024);
+        assert_eq!(
+            (r4.kv_bytes, r4.state_bytes),
+            (4 * r.kv_bytes, 4 * r.state_bytes)
+        );
+        assert_eq!(r4.weight_bytes, r.weight_bytes);
+        // TP 4:每卡 69.8 GiB 权重,80 GiB 的 H100 还放得下;TP 2 放不下
+        assert!(v41_case(4, Bits::Fp8, 1, 8192, 1024).fits_in_memory);
+        assert!(!v41_case(2, Bits::Fp8, 1, 8192, 1024).fits_in_memory);
+        // bf16:只有非专家、非 KV 的部分翻倍(专家与 KV 钉死),主机表不变
+        let bf16 = v41_case(8, Bits::Bf16, 1, 8192, 1024);
+        assert_eq!(bf16.weight_bytes, r.weight_bytes + 1_791_033_344);
+        assert_eq!(bf16.kv_bytes, r.kv_bytes);
+        assert_eq!(bf16.state_bytes, r.state_bytes);
+        assert_eq!(
+            bf16.active_weight_bytes,
+            r.active_weight_bytes + 1_708_294_144
+        );
+        assert_eq!(bf16.host_weight_bytes, r.host_weight_bytes);
+        assert_eq!(bf16.state_bytes_per_seq, r.state_bytes_per_seq);
+        assert!(bf16.tpot_ms > r.tpot_ms);
+    }
+
+    /// 预设场景:8K 输入 + 1K 输出与 32K 输入 + 1K 输出,8×H100 · fp8 · TP 8 · batch 1。
+    fn v41_case(tp: u32, bits: Bits, batch: u64, input: u64, output: u64) -> Report {
+        analyze(
+            dsv41(),
+            &systems::get("H100_GPU").unwrap(),
+            &Analysis {
+                batch_size: batch,
+                input_tokens: input,
+                output_tokens: output,
+                tp,
+                bits,
+            },
+        )
+        .unwrap()
+    }
+
+    /// 算子统计:`experts` 的字节按 MXFP4(17/32 B/元素)、算力按 fp4;`Logit Pre` 读 38 层 × 512 个压缩条目 × 512 元素
+    /// (FP4 + 1/16 缩放);`Indexer Pre` 对全部可见压缩位置打分(第 20 层起封顶在候选池);prefill 里解码器层只处理
+    /// 128 个 token 但第 20 层的压缩器处理全部;32K 上下文 TPOT 几乎不涨。
+    #[test]
+    fn dsv41_ops_pinned_formats_and_long_context() {
+        let (short, long) = (
+            v41_case(8, Bits::Fp8, 1, 8192, 1024),
+            v41_case(8, Bits::Fp8, 1, 32_768, 1024),
+        );
+        fn find<'a>(r: &'a Report, phase: Phase, name: &str) -> &'a OpStat {
+            r.per_op
+                .iter()
+                .find(|o| o.name == name && o.phase == phase)
+                .unwrap_or_else(|| panic!("缺少 {phase:?} 算子 {name}"))
+        }
+        // 路由专家:每层命中 6 个专家、每卡读 6/8 个(2304/8 = 288 维)→ 字节 17/32 B/元素
+        let experts = find(&short, Phase::Decode, "experts");
+        assert_eq!(experts.count, 40);
+        assert_eq!(experts.macs, 40 * 6 * 3 * 288 * 5120);
+        assert_eq!(experts.offchip_bytes, 564_019_200);
+        // 每步读到的专家元素数 = MACs(n = 1 的 GEMM:元素数 = MACs),字节 = 元素 × 17/32
+        assert_eq!(experts.offchip_bytes * 32, experts.macs * 17);
+        // Logit Pre:40 层里 38 层读 512 个压缩条目 × 512 元素 × 9/16 B(第 0 / 1 层的窗口全在输出段,n = 0);Attend 复用
+        let logit = find(&short, Phase::Decode, "Logit Pre");
+        assert_eq!(logit.count, 40);
+        assert_eq!(logit.offchip_bytes, 38 * 512 * 512 * 9 / 16);
+        assert_eq!(find(&short, Phase::Decode, "Attend Pre").offchip_bytes, 0);
+        // Indexer Pre:3 个编码器 Full 层对 ⌈8192/2⌉ 个位置、第 20 层 8192、4 个 Reindex 层 8192(候选池封顶 16,384 之内)
+        let indexer = find(&short, Phase::Decode, "Indexer Pre");
+        assert_eq!(indexer.count, 8);
+        assert_eq!(indexer.macs, (3 * 4096 + 5 * 8192) * 32 * 128);
+        assert_eq!(indexer.offchip_bytes, (3 * 4096 + 5 * 8192) * 128 * 9 / 16);
+        // 32K:Full 层对 16,384 / 32,768 个位置打分,Reindex 层封顶 16,384 → MACs 只涨到约 2.5 倍
+        let indexer_long = find(&long, Phase::Decode, "Indexer Pre");
+        assert_eq!(
+            indexer_long.macs,
+            (3 * 16_384 + 32_768 + 4 * 16_384) * 32 * 128
+        );
+        assert!(indexer_long.macs < 3 * indexer.macs && indexer_long.macs > 2 * indexer.macs);
+        // KV 32K + 1K:28.68 MiB;TPOT 几乎不涨(权重读量不变,注意力被预算封顶)
+        assert_eq!(
+            long.kv_bytes_per_seq,
+            ((16_384 + 512) * 3 + 32_768 + 1024) * 356
+        );
+        assert!(
+            (long.tpot_ms - short.tpot_ms).abs() < 0.01,
+            "{}",
+            long.tpot_ms
+        );
+        assert!(long.ttft_ms > 3.0 * short.ttft_ms);
+        // prefill:解码器层(第 20 层起)的 QKV down 只处理 128 个 token → 40 层里 20 层 × 8192 + 20 层 × 128 个 token
+        let down = find(&short, Phase::Prefill, "QKV down");
+        assert_eq!(down.count, 40);
+        assert_eq!(
+            down.macs,
+            20 * 1792 * 5120 * 8192
+                + 3 * 32 * 5120 * 8192
+                + 20 * 1792 * 5120 * 128
+                + 5 * 32 * 5120 * 128
+        );
+        // 第 20 层的压缩器处理全部 8192 个 token(编码器三个源层也是)
+        let compress = find(&short, Phase::Prefill, "Compress");
+        assert_eq!(compress.count, 4);
+        assert_eq!(compress.macs, 3 * 1024 * 5120 * 8192 + 512 * 5120 * 8192);
+        // Engram wkv 每卡复制(两个模块 × 8192 token × 25,600 × 6144),Engram AR 每个 6144 × 8192 元素
+        let engram = find(&short, Phase::Prefill, "Engram wkv");
+        assert_eq!(engram.count, 2);
+        assert_eq!(engram.macs, 2 * 8192 * 25_600 * 6144);
+        assert_eq!(engram.category, OpCategory::FFN);
+        let ar = find(&short, Phase::Prefill, "Engram AR");
+        assert_eq!((ar.count, ar.category), (2, OpCategory::Comm));
+        // 没有 KV up / 稠密 OutProj;分组低秩输出的两个算子都在
+        for name in [
+            "OutProj a",
+            "OutProj b",
+            "Indexer k",
+            "Indexer q",
+            "HC attn",
+            "Compress",
+        ] {
+            assert!(
+                short.per_op.iter().any(|o| o.name == name),
+                "缺少算子 {name}"
+            );
+        }
+        assert!(!short
+            .per_op
+            .iter()
+            .any(|o| matches!(o.name, "KV up" | "OutProj")));
+    }
+
+    /// CSA2 / CED / Engram / 分组输出的非法字段被拒绝,文案是中文。
+    #[test]
+    fn invalid_csa2_ced_and_engram_fields_are_rejected() {
+        let base = Analysis {
+            batch_size: 1,
+            input_tokens: 2048,
+            output_tokens: 256,
+            tp: 8,
+            bits: Bits::Fp8,
+        };
+        let field_of = |m: &ModelConfig| match analyze(m, &h100(), &base) {
+            Err(AnalysisError::InvalidConfig { field, reason }) => {
+                assert!(
+                    reason
+                        .chars()
+                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                    "文案应是中文:{reason}"
+                );
+                field
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        };
+        // CSA2 须配没有 KV 升维的 MLA
+        let mut m = *dsv41();
+        m.mla.as_mut().unwrap().kv_up = true;
+        assert_eq!(field_of(&m), "sparse_attn.csa2");
+        // KV 源层必须是 indexer 层的子集
+        let mut m = *dsv41();
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .csa2
+            .as_mut()
+            .unwrap()
+            .kv_layers = &[3];
+        assert_eq!(field_of(&m), "sparse_attn.csa2.kv_layers");
+        // indexer 层号越界
+        let mut m = *dsv41();
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .csa2
+            .as_mut()
+            .unwrap()
+            .index_layers = &[2, 40];
+        assert_eq!(field_of(&m), "sparse_attn.csa2.index_layers");
+        // 候选池不能小于预算
+        let mut m = *dsv41();
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .csa2
+            .as_mut()
+            .unwrap()
+            .candidates = 100;
+        assert_eq!(field_of(&m), "sparse_attn.csa2.candidates");
+        // tp 不能超过输出投影的分组数
+        let mut a = base;
+        a.tp = 16;
+        assert!(matches!(
+            analyze(dsv41(), &h100(), &a),
+            Err(AnalysisError::InvalidConfig { field: "tp", .. })
+        ));
+        // CED:解码器层须少于总层数、重放 token 数 ≥ 1
+        let mut m = *dsv41();
+        m.ced.as_mut().unwrap().replay_tokens = 0;
+        assert_eq!(field_of(&m), "ced.replay_tokens");
+        let mut m = *dsv41();
+        m.ced.as_mut().unwrap().decoder_layers = 40;
+        assert_eq!(field_of(&m), "ced.decoder_layers");
+        // 没有 CED 时解码器压缩比必须等于编码器压缩比
+        let mut m = *dsv41();
+        m.ced = None;
+        assert_eq!(field_of(&m), "sparse_attn.csa2.decoder_compress");
+        m.sparse_attn
+            .as_mut()
+            .unwrap()
+            .csa2
+            .as_mut()
+            .unwrap()
+            .decoder_compress = 2;
+        assert!(analyze(&m, &h100(), &base).is_ok());
+        // Engram:层号越界
+        let mut m = *dsv41();
+        m.engram.as_mut().unwrap().layers = &[1, 40];
+        assert_eq!(field_of(&m), "engram.layers");
+        // 去掉 CSA2 后仍是合法的普通 MLA 模型(KV 升维仍关着、输出仍分组)
+        let mut m = *dsv41();
+        let sp = m.sparse_attn.as_mut().unwrap();
+        sp.csa2 = None;
+        sp.window = 0;
+        assert!(analyze(&m, &h100(), &base).is_ok());
     }
 }

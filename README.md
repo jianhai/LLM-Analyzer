@@ -87,6 +87,15 @@ Two crates, no framework between them and the math:
   without RoPE whose KV cache is a single 512-element latent plus a key-pool
   indexer entry (16.5 KiB per token in total), manifold-constrained
   hyper-connections as their own operator, and 288 routed experts with top-8.
+- **CED + CSA2 + Engram (DeepSeek-V4.1-Flash)** — the 40-layer causal
+  encoder–decoder (20 encoder + 20 decoder layers) is modeled layer by layer:
+  prefill runs only the encoder and the decoder layers replay the last 128 prompt
+  tokens; attention reads a 128-token sliding window plus 512 compressed entries
+  chosen by a hierarchical indexer (4 layers produce the shared compressed KV, 8
+  run the indexer, 4 of those only score a 16,384-entry candidate pool); the KV
+  cache is **pinned to the checkpoint's FP4 format** — 890 B per token, the
+  paper's figure — as are the 384 MXFP4 routed experts (top-6); the 196.6B-entry
+  Engram table (188.8 GiB) is host memory.
 - **One-click presets** — sixteen realistic deployment shapes (70B on 8×H100, 405B on
   8×B100, Qwen3.8-27B hybrid attention, Qwen4-35B-A3B MoE, GLM-5.3 on 8×GH200,
   GLM-5.3-Flash on 8×H100, int4 quantization, 32K long context, batch 64, …) in a
@@ -210,13 +219,14 @@ GENZ_PYTHON=/path/to/venv/bin/python python3 tools/refresh_parity.py
 
 **The hybrid-attention, MoE and MLA models are outside this set.** GenZ has neither a
 linear-attention, an expert nor a latent-attention operator, so Qwen3.8-27B,
-Qwen4-35B-A3B, GLM-5.3 and GLM-5.3-Flash have no GenZ parity; their formulas are
-pinned by closed-form unit tests instead (parameter counts 26,893,352,960,
-35,033,268,224, 743,375,831,040 and 313,322,766,336 against the official
-`config.json` and the
+Qwen4-35B-A3B, GLM-5.3, GLM-5.3-Flash and DeepSeek-V4.1-Flash have no GenZ parity;
+their formulas are pinned by closed-form unit tests instead (parameter counts
+26,893,352,960, 35,033,268,224, 743,375,831,040, 313,322,766,336 and 551,880,228,864
+against the official `config.json` and the
 safetensors shapes, KV / state / expert-traffic bytes equal to the per-operator sums,
 the number of experts a decode step hits, the sparse-attention window cap, the layers
-that run the DSA indexer, the key-pool reads of the indexer). See
+that run the DSA indexer, the key-pool reads of the indexer, the KV bytes per token
+under the pinned FP4 format). See
 [Modeling assumptions](#modeling-assumptions).
 
 `tools/gen_parity.py` does the generation alone; `tools/refresh_parity.py` wraps it and
@@ -233,8 +243,9 @@ regenerate the fixtures and re-sync the numbers quoted in this section.
 
 **10 dense/GQA models + 2 hybrid models** (Qwen3.8-27B, Qwen4-35B-A3B) **+ 1 MLA/DSA
 model** (GLM-5.3) **+ 1 model that combines most of them** (GLM-5.3-Flash: KDA linear
-attention + NoPE MLA/DSA + MoE + mHC residual) — plus fully custom architectures via
-the editor:
+attention + NoPE MLA/DSA + MoE + mHC residual) **+ 1 CED / CSA2 / Engram model**
+(DeepSeek-V4.1-Flash: encoder–decoder + compressed sparse attention + n-gram memory
++ MoE) — plus fully custom architectures via the editor:
 
 | Model | Params¹ | Layers | Hidden | Attn H/KV | FFN | KV² |
 |---|---:|---:|---:|---:|---:|---:|
@@ -258,13 +269,16 @@ the editor:
 | **Z.ai · GLM** | | | | | | |
 | GLM-5.3 (MLA · DSA · MoE)⁵ | 743.4 B | 78 (3 dense + 75 MoE) | 6144 | 64 / MLA | MoE 256 × 8 + 1 · 2048 | 93 KiB |
 | GLM-5.3-Flash (KDA · MLA · DSA · MoE)⁶ | 313.3 B | 45 (3 dense + 42 MoE) | 4096 | 64 / MLA | MoE 288 × 8 + 1 · 2048 | 16.5 KiB |
+| **DeepSeek** | | | | | | |
+| DeepSeek-V4.1-Flash (CED · CSA2 · MLA · MoE)⁷ | 551.9 B | 40 (20 enc + 20 dec) | 5120 | 64 / MLA | MoE 384 × 6 + 1 · 2304 | 890 B |
 
 ¹ Untied-lm_head counting (embedding + head), matching the in-app numbers.
 ² KV cache per token at bf16 — K and V over the **full-attention layers**, before TP
    sharding (all layers for the dense/GQA models; 16 of 64 for Qwen3.8-27B; 10 of 40
    for Qwen4-35B-A3B, plus its indexer keys; one latent vector per layer for the
    MLA model GLM-5.3, plus its indexer keys; one latent vector plus one key-pool
-   entry per layer for GLM-5.3-Flash).
+   entry per layer for GLM-5.3-Flash; DeepSeek-V4.1-Flash is **pinned** to its
+   checkpoint's FP4 format — 890 B at every selected precision, see ⁷).
    (Llama-3.1-8B: 128 KiB/token × 2304 tokens = 288 MiB, exactly the per-card
    figure the GenZ parity fixtures report.)
 ³ Hybrid attention (`model_type = qwen3_5`): 48 Gated DeltaNet layers
@@ -317,6 +331,36 @@ the editor:
    of the weights a decode step reads); this tool applies the selected precision to
    every weight. SGLang keeps this model's KV cache in fp8 on Blackwell and MI355X
    and in bf16 on H100 / H200; this tool uses the selected model precision.
+⁷ DeepSeek-V4.1-Flash (`model_type = deepseek_v41`): a **causal encoder–decoder**
+   (CED) — layers 0–19 are the encoder and 20–39 the decoder; prefill runs only the
+   encoder, and the decoder layers process just the last 128 prompt tokens (SWA
+   Bounded Replay; the layer-20 compressor and indexer key projection still see the
+   whole prompt — the decoder's global KV is projected from the encoder's last
+   hidden state). Every layer is **MLA without `kv_b`** (Q rank 1280, KV rank 512,
+   64 heads with 448 + 64 dims; K and V are the same 512-dim latent with RoPE on
+   its last 64 dims) with a grouped low-rank output projection (8 groups × rank
+   1024). **CSA2**: attention reads a 128-token sliding window plus at most 512
+   compressed entries (compress ratio 2 in the encoder, 1 in the decoder; layers
+   0–1 have the window only); the compressed KV and the indexer keys are produced
+   in only 4 layers (2, 8, 14, 20) and **shared by all 40**; the indexer (32 heads
+   × 128) runs on 8 layers (2, 8, 14, 20, then every 4th) and the Reindex layers
+   (24, 28, 32, 36) only score a 16,384-entry candidate pool. The KV cache is
+   therefore 1600 elements per token and **pinned to the checkpoint's FP4 format**
+   (main KV + 1 scale byte per 16 elements, indexer keys MXFP4): 890 B per token,
+   the paper's figure, at any selected precision. The routed experts (384, top-6,
+   intermediate 2304, + 1 shared) are likewise pinned to **MXFP4** (17/32 B per
+   element); every other weight follows the selected precision. "16B activated" ≈
+   the weights a decode step reads (`active_weight_bytes`), "8B" the encoder-only
+   prefill. **Engram** (layers 1 and 14): a 196.6B-entry FP8 hash table (188.8 GiB
+   with its scale bytes) in **host memory**; each token looks up 6144 entries per
+   layer and the result goes through a `[25600, 6144]` projection that is
+   replicated on every TP rank. mHC: 4 residual streams (`hc_fn [24, 20480]`, F32
+   in the checkpoint, counted at the selected precision). The compressor's pooling
+   matmul, the top-k sort, norms and the indexer's ReLU / softmax are not counted
+   (< 0.001 % of weights); DSpark speculative decoding, DP attention and the vision
+   tower are not modeled. The FP4 expert GEMM is native on Blackwell / MI355X;
+   Hopper up-converts it to FP8 first (the expert GEMMs on H100 / H200 are really
+   ~2× slower than modeled) — this tool counts them at the fp4 peak on every chip.
 
 **17 accelerators**:
 
@@ -372,6 +416,14 @@ Sub-byte precisions are the reason the byte accounting uses exact rational arith
 (`numerator / denominator`) rather than a float cast — truncating `0.5` to an integer
 would silently zero out the whole memory model.
 
+The selected precision applies to every weight and cache — except where a model
+**pins** a tensor role to its checkpoint format (quantization-aware-trained): the
+routed experts of DeepSeek-V4.1-Flash are MXFP4 (17/32 B per element: 4-bit elements
+plus one scale byte per 32) and its KV cache is FP4 with one scale byte per 16
+elements (9/16 B per element). Whatever precision you pick, the tool keeps those two
+roles in the checkpoint format, applies the selected precision to everything else,
+and says so in the summary's format line.
+
 ## Presets
 
 Sixteen one-click configurations, each a shape you would actually deploy:
@@ -420,6 +472,11 @@ from GenZ so that the outputs stay comparable, but they are worth stating plainl
 | KDA (GLM-5.3-Flash) | the 34 linear-attention layers use the same chunked delta-rule kernel model as GDN (same state size, state traffic and chunk matmuls — the per-channel gate only adds elementwise work): `GDN in` (24,896 × 4096: q, k, v + β + the two rank-128 gate down-projections), `GDN gate` (16,384 × 128: the gate up-projections `f_b` / `g_b`), `GDN core`, `GDN out`. State fp32, 140.8 MiB per sequence, constant in context; conv kernels and norms are not counted. MTP speculative decoding, EP and DP attention are not modeled; the official 1M context is beyond the UI slider (32K) and the analyzer limit (256K) | GLM-5.3-Flash `config.json` (`layer_types = LLLS…`, `linear_attn_config`: 64 heads × 128, `short_conv_kernel_size 4`), safetensors `q/k/v_proj [8192, 4096]`, `f_a_proj` / `g_a_proj [128, 4096]`, `f_b_proj` / `g_b_proj [8192, 128]`, `b_proj [64, 4096]`; transformers `glm5_next` |
 | NoPE MLA + key-pool indexer (GLM-5.3-Flash) | the 11 full-attention layers are MLA without a RoPE part: `QKV down` (1536 + 512), `Q up` (16384 × 1536), `KV up` (32768 × 512), `Logit` and `Attend` both over the 512-dim latent (reused on-chip, not counted twice). Each layer has its own indexer (32 heads × 128): every token caches its key and pooling-gate score (256 elements, counted in KV/token), scoring reads all ⌈ctx/4⌉ pools (4 × 256 elements each), MACs are counted on the pooled keys; the pooling matmuls, the top-k sort and the always-selected tail pool are not modeled; prefill indexer reads are counted once per layer over the whole window | GLM-5.3-Flash `config.json` (`q_lora_rank 1536`, `kv_lora_rank 512`, `qk_rope_head_dim 0`, `mla_use_nope`, `index_topk 2048`, `index_kpool 4`), safetensors `kv_a_proj_with_mqa [512, 4096]`, `indexer.wk` / `index_kpool_compress_gate [128, 4096]`; transformers `glm5_next` |
 | mHC (GLM-5.3-Flash) | manifold-constrained hyper-connections: 4 residual streams, one GEMM per attention and MLP block (`HC attn` / `HC ffn`, 24 × 16384, category *Residual*, **replicated** on every TP rank); the elementwise stream mixing and the Sinkhorn iterations are not modeled, and the model-level collapse is a plain mean (no weights) | safetensors `hc_{attn,ffn}_fn [24, 16384]`; transformers `DeepseekV4HyperConnection`; `config.json` (`mhc`, `hc_mult 4`, `hc_sinkhorn_iters 20`) |
+| CED (DeepSeek-V4.1-Flash) | a causal encoder–decoder: layers 0–19 are the encoder, 20–39 the decoder. Prefill runs only the encoder for the whole prompt; the decoder layers process just the last 128 prompt tokens (SWA Bounded Replay), except the layer-20 compressor and indexer key projection, which run over the whole prompt (the decoder's global KV is projected from the encoder's last hidden state). Decode runs all 40 layers | DeepSeek-V4.1 tech report (CED, Bounded Replay); `config.json` (`compress_ratios`, `kv_source_layer_ids`, `sliding_window 128`); SGLang `--enable-decoder-swa-bounded-replay`, vLLM `decoder_replay` |
+| MLA without `kv_b` + grouped output (DeepSeek-V4.1-Flash) | every layer: `QKV down` (Q rank 1280 + KV rank 512, no appended RoPE key — RoPE acts on the last 64 dims of the latent), `Q up` (32,768 × 1280), no `KV up` (K and V are the same 512-dim latent), `Logit` and `Attend` both over the 512-dim latent (reused on-chip), then a grouped low-rank output: `OutProj a` as 8 separate GEMMs (1024 × 4096 each, one per group of 8 heads — the block-diagonal `wo_a [8192, 4096]` counted as one GEMM would overcount MACs 8×) and `OutProj b` (5120 × 8192, row-parallel) | `config.json` (`q_lora_rank 1280`, `kv_lora_rank 512`, `qk_rope_head_dim 64`, `o_lora_rank 1024`, `o_groups 8`); safetensors `wq_a [1280, 5120]`, `wq_b [32768, 1280]`, `wkv [512, 5120]`, `wo_a [8192, 4096]`, `wo_b [5120, 8192]`; there is no `kv_b_proj` |
+| CSA2 + hierarchical indexer + sliding window (DeepSeek-V4.1-Flash) | every layer's attention reads a 128-token sliding window (an FP8 ring buffer in the official kernels, modeled as a fixed per-sequence **state** in the KV format) plus at most 512 compressed entries (compress ratio 2 in the encoder, 1 in the decoder; layers 0–1 have the window only). The compressed KV and the indexer keys (32 heads × 128, from the 512-dim latent) are produced in only 4 layers (2, 8, 14, 20) and **shared by all 40**; the indexer runs on 8 layers (2, 8, 14, 20, then every 4th) — Full layers score every compressed position, the Reindex layers (24–36) only a 16,384-entry candidate pool (2048 blocks × 8) picked at layer 20; the other 30 layers (Reuse) read the shared compressed KV with that selection, and layers 0–1 have the window only. The KV cache therefore holds 1600 elements per token. Not modeled: the compressor's gated pooling matmul, the candidate-block selection, the top-k sort, and the halving of prefill indexer work by the causal mask | `config.json` (`compress_ratios = [0, 0, 2 × 18, 1 × 20]`, `kv_source_layer_ids [2, 8, 14, 20]`, `index_source_layer_ids [2, 8, 14, 20, 24, 28, 32, 36]`, `index_topk 512`, `candidate_topk_blocks 2048`, `candidate_block_size 8`, `sliding_window 128`); safetensors compressor `wkv` / `wgate [512, 5120]`, indexer `wk [128, 512]`, `wq_b [4096, 1280]`, `weights_proj [32, 5120]`; SGLang `dsv41_sparse.py` |
+| Pinned checkpoint formats (DeepSeek-V4.1-Flash) | the routed experts are MXFP4 (17/32 B per element) and the KV cache FP4 + one scale byte per 16 elements (9/16 B per element; 890 B per token, the paper's figure) **whatever precision is selected**; everything else follows the selected precision. Expert MACs are counted at the fp4 peak (0.25× bf16) — native on Blackwell / MI355X, but Hopper up-converts to FP8 first, so the expert GEMMs on H100 / H200 are really ~2× slower than modeled | `config.json` (`expert_dtype fp4`); safetensors `experts.*.w1` / `w3 [2304, 2560]` (FP4-packed int8) + `scale [2304, 160]` (E8M0), `w2 [5120, 1152]` + `scale [5120, 72]`; the tech report's FP4 KV cache |
+| Engram (DeepSeek-V4.1-Flash) | a 196.6B-entry FP8 hash table (188.8 GiB with its scale bytes) in **host memory** — `host_weight_bytes`, no accelerator memory, like the Qwen4 n-gram table; each token looks up 3 n-gram orders × 8 hash heads × 256 = 6144 entries per Engram layer (1 and 14), then a `[25600, 6144]` projection (one key per residual stream + one shared value) that is **replicated** on every TP rank, followed by one AllReduce (6144 elements per token) because the table rows are sharded. The lookup has no MACs; the host ↔ device transfer, the hashing and the gating are not counted | `config.json` (`engram_layer_ids [1, 14]`, 8 hash heads, n-gram orders 2 / 3 / 4); safetensors `engram.embed.weight [384M, 256]` (FP8) + `embed.scale` (E8M0), `wkv [25600, 6144]`; vLLM `cpu_offload` and SGLang host-table recipes; the tech report's RDMA prefetch |
 
 The `onchip_bw = 18000` assumption is the one to be most aware of: it materially affects
 decode-phase rooflines (decode puts activations and outputs on-chip), and no public

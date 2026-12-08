@@ -5,7 +5,8 @@
 //! 数字不会自己举手。
 //!
 //! 这个测试把表格钉在代码上:
-//! - 模型表:参数量与 KV/token 必须与 `models::MODELS` 逐值一致
+//! - 模型表:参数量与 KV/token 必须与 `models::MODELS` 逐值一致(KV 钉在 checkpoint 格式上的模型
+//!   按那个格式算,不按 bf16:DeepSeek-V4.1-Flash 是 890 B)
 //! - 系统表:峰值算力 / 显存 / 带宽 / 互联 / 链路延迟脚注必须与 `systems::SYSTEMS` 逐值一致
 //!
 //! 中英两份 README 都要过。
@@ -30,6 +31,7 @@ const DISPLAY: &[(&str, &str)] = &[
     ("Qwen 4 35B-A3B", "Qwen/Qwen4-35B-A3B"),
     ("GLM-5.3", "zai-org/GLM-5.3"),
     ("GLM-5.3-Flash", "zai-org/GLM-5.3-Flash"),
+    ("DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash"),
 ];
 
 const READMES: &[&str] = &["README.md", "README.zh-CN.md"];
@@ -56,8 +58,11 @@ fn readme_model_table_matches_code() {
             // 按单元格精确比较:子串匹配下 "18.0 B".contains("8.0 B") 也为真
             let cells: Vec<&str> = row.split('|').map(str::trim).collect();
             let has = |want: String| cells.iter().any(|c| *c == want);
-            // KV/token 恰有半 KiB 的模型(GLM-5.3-Flash:16.5)在 README 里写一位小数,其余写整数
-            let kv_text = if kv_kib.fract() == 0.0 {
+            // KV/token 不足 1 KiB 的模型(DeepSeek-V4.1-Flash:890 B)在 README 里写字节;
+            // 恰有半 KiB 的(GLM-5.3-Flash:16.5)写一位小数,其余写整数
+            let kv_text = if kv_kib < 1.0 {
+                format!("{:.0} B", m.kv_bytes_per_token(Bits::Bf16))
+            } else if kv_kib.fract() == 0.0 {
                 format!("{kv_kib:.0} KiB")
             } else {
                 format!("{kv_kib:.1} KiB")

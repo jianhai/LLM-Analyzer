@@ -1,5 +1,5 @@
 use crate::ops::{AttnKind, Collective, Op, OpCategory, Residency};
-use crate::units::{mem_bytes, mem_bytes_ratio, Bits};
+use crate::units::{mem_bytes, Bits, Format, Formats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelConfig {
@@ -15,7 +15,7 @@ pub struct ModelConfig {
     pub num_key_value_heads: u64,
     pub head_dim: u64,
     /// 多头潜在注意力(MLA):Q 与 KV 先降到低秩潜在向量,KV cache 只存潜在向量;
-    /// `None` = GQA(内置表里只有 GLM-5.3 是 MLA)。
+    /// `None` = GQA(内置表里 GLM-5.3 / GLM-5.3-Flash / DeepSeek-V4.1-Flash 是 MLA)。
     ///
     /// MLA 按权重吸收形态计(见 [`MlaAttn`]):`num_key_value_heads` 与 `head_dim` 不参与算子形状
     /// (潜在向量全头共享),只作展示。
@@ -26,19 +26,26 @@ pub struct ModelConfig {
     pub hybrid: Option<HybridAttn>,
     /// MoE FFN:每层一组路由专家 + 可选共享专家;`None` = 稠密 FFN(intermediate_size)。
     pub moe: Option<MoeConfig>,
-    /// 稀疏注意力:全注意力层的每个查询只看最近 `budget_tokens` 个 token,
-    /// indexer 给压缩块打分(`None` = 稠密注意力)。
+    /// 稀疏注意力:全注意力层的每个查询只看 indexer 选出的预算内条目(可选:再加一段滑动窗口),
+    /// indexer 给压缩位置打分(`None` = 稠密注意力)。
     pub sparse_attn: Option<SparseAttn>,
     /// 门控残差(hyper-connections):注意力块与 MLP 块各一个低秩混合器,模型级再一个。
     pub residual: Option<GatedResidual>,
     /// 流形约束超连接(mHC):每 token 有若干条残差流,注意力块与 MLP 块各一个投影给出混合系数;
-    /// `None` = 普通残差(内置表里只有 GLM-5.3-Flash 是 mHC),与 `residual` 互斥。
+    /// `None` = 普通残差(内置表里 GLM-5.3-Flash 与 DeepSeek-V4.1-Flash 是 mHC),与 `residual` 互斥。
     pub mhc: Option<ManifoldHyperConnections>,
     /// 第 `layer` 层的 n-gram 嵌入投影(PLE)。n-gram 表本身只查表:不计 MACs、不占加速器显存,
     /// 以 [`ModelConfig::host_weight_elems`] 计入主机内存。
     pub ple: Option<PleConfig>,
-    /// 主机侧常驻权重元素数(n-gram 表等):不计入参数量与每卡显存。
+    /// 主机侧常驻权重元素数(n-gram 表等,按所选精度换算):不计入参数量与每卡显存。
     pub host_weight_elems: u64,
+    /// 因果编码器-解码器(CED;DeepSeek-V4.1-Flash):prefill 只跑前 `decoder_layers` 层(编码器),
+    /// 解码器层的全局 KV 由编码器末层隐状态投影而来,prefill 时只重放最后 `replay_tokens` 个 token。
+    /// `None` = 普通排布。
+    pub ced: Option<CausalEncoderDecoder>,
+    /// n-gram 条件记忆(Engram;DeepSeek-V4.1-Flash):若干层各一个每卡复制的 `wkv` 投影,
+    /// 哈希表在主机内存或常驻加速器。
+    pub engram: Option<EngramConfig>,
 }
 
 /// 混合注意力模型(依据 Qwen3.8 的 `config.json`,`model_type = qwen3_5`;
@@ -118,7 +125,7 @@ impl LinearAttn {
     }
 }
 
-/// 多头潜在注意力(MLA;DeepSeek-V3 / GLM-5.3 / GLM-5.3-Flash)。依据 `config.json` 与 safetensors:
+/// 多头潜在注意力(MLA;DeepSeek-V3 / GLM-5.3 / GLM-5.3-Flash / DeepSeek-V4.1-Flash)。依据 `config.json` 与 safetensors:
 /// `q_a_proj [q_rank, D]` → `q_b_proj [H·(nope + rope), q_rank]`,
 /// `kv_a_proj_with_mqa [kv_rank + rope, D]` → `kv_b_proj [H·(nope + v), kv_rank]`。
 ///
@@ -126,6 +133,9 @@ impl LinearAttn {
 /// `flashmla_kv` decode 都直接吃压缩 KV,不先把潜在向量展开成每头的 K / V):`KV up` 每查询每头
 /// 既把 q 的非位置维投到潜在空间(nope × kv_rank),又把聚合后的潜在向量投回值维(v × kv_rank);
 /// 注意力核心的 d 是 `kv_rank (+ rope)` 而不是头维,每个被选 token 只读一份潜在向量。
+///
+/// DeepSeek-V4.1-Flash 是没有 `kv_b` 的变体(见 [`Self::kv_up`]):键与值都是 KV 秩维的潜向量,
+/// 输出投影是分组低秩的两段(见 [`Self::out_rank`] / [`Self::out_groups`])。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MlaAttn {
     /// Q 的低秩维(`q_lora_rank`)
@@ -134,17 +144,36 @@ pub struct MlaAttn {
     pub kv_rank: u64,
     /// 每头查询 / 键里不走 RoPE 的维数(`qk_nope_head_dim`)
     pub qk_nope_dim: u64,
-    /// 每头共享的 RoPE 维数(`qk_rope_head_dim`;KV cache 里与潜在向量并排存)。
-    /// 0 = NoPE(GLM-5.3-Flash 的 `mla_use_nope`):没有 RoPE 键,KV cache 每层每 token 只有潜在向量。
+    /// 每头共享的 RoPE 维数(`qk_rope_head_dim`)。有 KV 升维时(`kv_up`)RoPE 键与潜在向量并排存进 KV cache;
+    /// 0 = NoPE(GLM-5.3-Flash 的 `mla_use_nope`);没有 KV 升维时(DeepSeek-V4.1-Flash)RoPE 作用在潜向量的
+    /// 最后 `qk_rope_dim` 维上,KV cache 里不另存。
     pub qk_rope_dim: u64,
-    /// 每头的值维(`v_head_dim`)
+    /// 每头的值维(`v_head_dim`);没有 KV 升维时 = KV 秩(输出就是聚合后的潜向量),只作展示
     pub v_dim: u64,
+    /// 是否有 KV 升维投影 `kv_b`(列数 = H·(nope + v),`KV up` 算子)。`false` = 键与值都是 KV 秩维的潜向量
+    /// (RoPE 在潜向量末尾),没有 `KV up`,`Logit` 与 `Attend` 的 d 都是 KV 秩(DeepSeek-V4.1-Flash)。
+    pub kv_up: bool,
+    /// 输出投影的低秩维(0 = 稠密 `o_proj [D, H·v]`)。> 0 时是分组块对角的两段:
+    /// `wo_a [G·r, H·Dq/G]`(每组 H/G 个头各投到 r 维)+ `wo_b [D, G·r]`(DeepSeek-V4.1-Flash:r = 1024、G = 8)。
+    pub out_rank: u64,
+    /// 输出投影的分组数 `o_groups`(`out_rank > 0` 时须 ≥ 1;每组 H/G 个头共享一份 `wo_a`)
+    pub out_groups: u64,
 }
 
 impl MlaAttn {
-    /// 每个 token 每层缓存的 KV 元素数 = 潜在向量 + RoPE 键(GLM-5.3:512 + 64 = 576;NoPE:只有潜在向量)。
+    /// 每个 token 每层缓存的 KV 元素数 = 潜在向量 + RoPE 键(GLM-5.3:512 + 64 = 576;NoPE:只有潜在向量;
+    /// 没有 KV 升维:RoPE 在潜向量里,也只有潜在向量)。
     pub fn cache_elems_per_token(&self) -> u64 {
-        self.kv_rank.saturating_add(self.qk_rope_dim)
+        self.kv_rank.saturating_add(self.rope_side_elems())
+    }
+
+    /// KV cache 里与潜在向量并排存的 RoPE 键元素数(NoPE 或 RoPE 在潜向量里时为 0)。
+    fn rope_side_elems(&self) -> u64 {
+        if self.kv_up {
+            self.qk_rope_dim
+        } else {
+            0
+        }
     }
 
     /// `QKV down`(q_a_proj + kv_a_proj_with_mqa)的列数 = Q 秩 + KV 秩 + RoPE 维。
@@ -157,23 +186,69 @@ impl MlaAttn {
         heads.saturating_mul(self.qk_nope_dim.saturating_add(self.qk_rope_dim))
     }
 
-    /// `KV up`(kv_b_proj)的列数 = 每头(nope + v)。
+    /// `KV up`(kv_b_proj)的列数 = 每头(nope + v);没有 KV 升维时为 0。
     pub fn kv_cols(&self, heads: u64) -> u64 {
-        heads.saturating_mul(self.qk_nope_dim.saturating_add(self.v_dim))
+        if self.kv_up {
+            heads.saturating_mul(self.qk_nope_dim.saturating_add(self.v_dim))
+        } else {
+            0
+        }
     }
 
-    /// 一层的注意力权重元素数(不含 indexer;`heads` 是传入的头数 —— 整机或每卡)。
+    /// 注意力核心(`Logit`)的内积维数:有 KV 升维 = KV 秩 + RoPE 维;没有 = KV 秩(RoPE 在潜向量里)。
+    pub fn logit_dim(&self) -> u64 {
+        self.cache_elems_per_token()
+    }
+
+    /// 输出投影的输入维:稠密 = 每卡头数 × v;分组低秩 = 每组的输入 = 全部头 × (nope + rope) ÷ 分组数
+    /// (与 tp 无关:每组 H/G 个头;`heads` 传整机头数)。
+    pub fn out_in(&self, heads: u64) -> u64 {
+        if self.out_rank > 0 {
+            self.q_cols(heads) / self.out_groups.max(1)
+        } else {
+            heads.saturating_mul(self.v_dim)
+        }
+    }
+
+    /// 一层的注意力权重元素数(不含 indexer 与压缩器;整机 TP = 1,`heads` 是全部头数)。
     pub fn layer_elems(&self, heads: u64, d: u64) -> u64 {
+        let out = if self.out_rank > 0 {
+            // wo_a:G 组 × 每组输入 × r;wo_b:D × (G × r)
+            self.out_groups
+                .saturating_mul(self.out_in(heads))
+                .saturating_mul(self.out_rank)
+                .saturating_add(
+                    d.saturating_mul(self.out_groups)
+                        .saturating_mul(self.out_rank),
+                )
+        } else {
+            d.saturating_mul(heads).saturating_mul(self.v_dim)
+        };
         self.down_cols()
             .saturating_mul(d)
             .saturating_add(self.q_cols(heads).saturating_mul(self.q_rank))
             .saturating_add(self.kv_cols(heads).saturating_mul(self.kv_rank))
-            .saturating_add(d.saturating_mul(heads).saturating_mul(self.v_dim))
+            .saturating_add(out)
+    }
+
+    /// 每卡组数 = ⌈G / tp⌉(`out_rank > 0` 时;`tp` 整除 G 时每卡恰好 tp 分之一的组,每组头数不变)。
+    pub fn local_groups(&self, tp: u64) -> u64 {
+        self.out_groups.max(1).div_ceil(tp.max(1))
+    }
+
+    /// 分组低秩输出 `wo_a` / `wo_b` 的公共维(每卡)= 每卡组数 × 低秩维;稠密输出时为 0。
+    pub fn out_cols(&self, tp: u64) -> u64 {
+        if self.out_rank > 0 {
+            self.local_groups(tp).saturating_mul(self.out_rank)
+        } else {
+            0
+        }
     }
 }
 
 /// MoE FFN(Qwen4-35B-A3B:256 专家、top-8、专家中间维 512、共享专家 512;
-/// GLM-5.3:256 专家、top-8、专家中间维 2048、共享专家 2048、前 3 层稠密)。
+/// GLM-5.3:256 专家、top-8、专家中间维 2048、共享专家 2048、前 3 层稠密;
+/// DeepSeek-V4.1-Flash:384 专家、top-6、中间维 2304、共享专家 2304,路由专家钉在 MXFP4)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeConfig {
     pub experts: u64,
@@ -186,14 +261,44 @@ pub struct MoeConfig {
     /// 前 k 层是稠密 FFN(走 `intermediate_size`;`first_k_dense_replace`),其余层才是 MoE;
     /// 0 = 全部层都是 MoE
     pub dense_layers: u64,
+    /// 路由专家钉死的 checkpoint 格式(QAT 训练出来的 MXFP4 等):字节与算力折算都按它,**不随所选精度变**;
+    /// `None` = 跟随所选精度。
+    pub expert_format: Option<Format>,
 }
 
-/// 稀疏注意力(Qwen4 的 QSA、GLM-5.3 的 DSA:预算 2048 token,lightning indexer 选 token)。
+/// 稀疏注意力(Qwen4 的 QSA、GLM-5.3 的 DSA:预算 2048 token,lightning indexer 选 token;
+/// DeepSeek-V4.1-Flash 的 CSA2:512 个压缩条目 + 128 的滑动窗口)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SparseAttn {
-    /// 每个查询最多关注的 token 数(块数 × 块大小)
+    /// 每个查询最多关注的 token 数(块数 × 块大小;CSA2 下是压缩条目数)
     pub budget_tokens: u64,
     pub indexer: Option<Indexer>,
+    /// 滑动窗口:每个查询总看最近 `window` 个 token 的**本层** KV(环形缓存 —— 按状态计,不随上下文增长,
+    /// 不进 KV);0 = 没有滑动窗口分支。
+    pub window: u64,
+    /// 压缩稀疏注意力 2(CSA2):压缩 KV 与 indexer 键只在少数层生成、跨层共享;`None` = 每层各自的 KV。
+    pub csa2: Option<Csa2>,
+}
+
+/// 压缩稀疏注意力 2(DeepSeek-V4.1-Flash)。每 `compress` 个 token 压成一条 KV 潜向量,
+/// 只有 `kv_layers`(Full 模式)生成压缩 KV 与 indexer 键,其余层读最近一个源的缓存;
+/// `index_layers`(Full + Reindex)自己打分选 top-k,其余层(Reuse)复用最近一次的选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Csa2 {
+    /// 开头 N 层只有滑动窗口、没有压缩 KV(压缩比 0;DeepSeek-V4.1-Flash 的第 0 / 1 层)
+    pub swa_only_layers: u64,
+    /// 编码器层(没有 CED 时:全部层)的压缩比(每个压缩条目代表的 token 数)
+    pub compress: u64,
+    /// 解码器层的压缩比(DeepSeek-V4.1-Flash:编码器 2、解码器 1);没有 CED 时必须等于 `compress`
+    pub decoder_compress: u64,
+    /// 生成压缩 KV 与 indexer 键的层(Full 模式),须是 `index_layers` 的子集
+    pub kv_layers: &'static [u64],
+    /// 自带 indexer 的层(Full + Reindex),其余全注意力层复用最近一次的 top-k
+    pub index_layers: &'static [u64],
+    /// Reindex 层的候选池大小(位置数;分层 indexer:后面的层只在前面选出的候选块里打分);0 = 全量打分
+    pub candidates: u64,
+    /// 压缩 KV 钉死的 checkpoint 格式(QAT 的 FP4);`None` = 跟随所选精度
+    pub kv_format: Option<Format>,
 }
 
 /// 给上下文 token 打分的 indexer:MQA(heads 个查询头共享 key_heads 个键头),
@@ -215,6 +320,9 @@ pub struct Indexer {
     /// (参考实现另存的 1 个有效位不计),打分前每 `compress` 个 token 一池做 softmax 加权平均。
     /// `false`(Qwen4)= 只缓存压缩后的键(每 token 摊 dim ÷ compress 个元素)。
     pub kpool: bool,
+    /// indexer 键缓存钉死的 checkpoint 格式(DeepSeek-V4.1-Flash:MXFP4);只用于 KV 容量的闭式
+    /// (打分时的读入按 KV 格式计,两者只差缩放块大小);`None` = 跟随所选精度。
+    pub key_format: Option<Format>,
 }
 
 impl Indexer {
@@ -341,14 +449,46 @@ pub struct PleConfig {
     pub value_cols: u64,
 }
 
+/// 因果编码器-解码器(CED;DeepSeek-V4.1-Flash)。前 `num_decoder_layers − decoder_layers` 层是编码器,
+/// 后 `decoder_layers` 层是解码器:解码器的全局 KV 由编码器末层隐状态投影而来(CSA2 的 `kv_layers`
+/// 里落在解码器的层处理全部提示 token),prefill 时解码器层只重放最后 `replay_tokens` 个 token
+/// (Decoder SWA Bounded Replay:给前几个解码步准备滑动窗口 KV)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CausalEncoderDecoder {
+    /// 解码器层数(编码器 = 总层数 − 它)
+    pub decoder_layers: u64,
+    /// prefill 时解码器层处理的 token 数(SWA 窗口大小;论文的 n_win)
+    pub replay_tokens: u64,
+}
+
+/// n-gram 条件记忆(Engram;DeepSeek-V4.1-Flash 第 1 / 14 层)。每个 token 用 n-gram 哈希查 `cols` 个元素
+/// (阶数 × 头数 × 头维),经每卡复制的 `wkv [wkv_out, cols]` 写回残差流;哈希表只查表 ——
+/// 不计 MACs,在主机时不占加速器显存(vLLM / SGLang 的 `cpu_offload`、论文的 RDMA 预取)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngramConfig {
+    /// 带 Engram 的层(块之前写入)
+    pub layers: &'static [u64],
+    /// 全部哈希表的元素数(整机;按 `table_format` 换算字节)
+    pub table_elems: u64,
+    /// 哈希表的格式(FP8 + E8M0 缩放),不随所选精度变
+    pub table_format: Format,
+    /// `true` = 表在主机内存(不计参数量与每卡显存);`false` = 常驻加速器(TP 按行分片)
+    pub on_host: bool,
+    /// 每个 token 查到的元素数(阶数 × 头数 × 头维:3 × 8 × 256 = 6,144)
+    pub cols: u64,
+    /// `wkv` 的输出列数((残差流数 + 1) × D:每条流一份键 + 一份共享值 = 25,600)
+    pub wkv_out: u64,
+}
+
 /// GDN prefill 的分块大小 C(FLA / vLLM 内核的常用值;见 README「建模假设」)。
 pub const GDN_CHUNK: u64 = 64;
 
 pub mod models {
     use super::{
-        GatedResidual, HybridAttn, Indexer, LinearAttn, ManifoldHyperConnections, MlaAttn,
-        ModelConfig, MoeConfig, PleConfig, SparseAttn,
+        CausalEncoderDecoder, Csa2, EngramConfig, GatedResidual, HybridAttn, Indexer, LinearAttn,
+        ManifoldHyperConnections, MlaAttn, ModelConfig, MoeConfig, PleConfig, SparseAttn,
     };
+    use crate::units::{Bits, Format};
 
     /// 静态模型表(name, V, D, Df, fi, L, H, Hkv, Dq)
     static MODELS: &[ModelConfig] = &[
@@ -479,6 +619,7 @@ pub mod models {
                 shared_expert_dim: 512,
                 shared_expert_gate: true,
                 dense_layers: 0,
+                expert_format: None,
             }),
             sparse_attn: Some(SparseAttn {
                 budget_tokens: 2048,
@@ -490,7 +631,10 @@ pub mod models {
                     share_every: 1,
                     skip_offset: 0,
                     kpool: false,
+                    key_format: None,
                 }),
+                window: 0,
+                csa2: None,
             }),
             residual: Some(GatedResidual {
                 branches: 4,
@@ -521,6 +665,9 @@ pub mod models {
                 qk_nope_dim: 192,
                 qk_rope_dim: 64,
                 v_dim: 256,
+                kv_up: true,
+                out_rank: 0,
+                out_groups: 0,
             }),
             moe: Some(MoeConfig {
                 experts: 256,
@@ -529,6 +676,7 @@ pub mod models {
                 shared_expert_dim: 2048,
                 shared_expert_gate: false,
                 dense_layers: 3,
+                expert_format: None,
             }),
             sparse_attn: Some(SparseAttn {
                 budget_tokens: 2048,
@@ -540,7 +688,10 @@ pub mod models {
                     share_every: 4,
                     skip_offset: 3,
                     kpool: false,
+                    key_format: None,
                 }),
+                window: 0,
+                csa2: None,
             }),
             // 潜在向量全头共享,相当于单 KV 头;Dq 取 qk_head_dim = 192 + 64(只作展示)
             ..cfg("zai-org/GLM-5.3", 154_880, 6144, 12_288, 2, 78, 64, 1, 256)
@@ -576,6 +727,9 @@ pub mod models {
                 qk_nope_dim: 256,
                 qk_rope_dim: 0,
                 v_dim: 256,
+                kv_up: true,
+                out_rank: 0,
+                out_groups: 0,
             }),
             moe: Some(MoeConfig {
                 experts: 288,
@@ -584,6 +738,7 @@ pub mod models {
                 shared_expert_dim: 2048,
                 shared_expert_gate: false,
                 dense_layers: 3,
+                expert_format: None,
             }),
             sparse_attn: Some(SparseAttn {
                 budget_tokens: 2048,
@@ -595,7 +750,10 @@ pub mod models {
                     share_every: 1,
                     skip_offset: 0,
                     kpool: true,
+                    key_format: None,
                 }),
+                window: 0,
+                csa2: None,
             }),
             mhc: Some(ManifoldHyperConnections { streams: 4 }),
             // 潜在向量全头共享,相当于单 KV 头;Dq 取 qk_head_dim = 256(只作展示)
@@ -609,6 +767,93 @@ pub mod models {
                 64,
                 64,
                 256,
+            )
+        },
+        // DeepSeek-V4.1-Flash(model_type deepseek_v41):40 层 = 20 编码器 + 20 解码器(CED),全部 MLA + CSA2 + MoE。
+        // MLA:64 头 × 512(nope 448 + rope 64)、Q 秩 1280、KV 秩 512,没有 kv_b(键与值都是潜向量,RoPE 在末 64 维),
+        // 输出投影分组低秩(8 组 × 1024:wo_a [8192, 4096] 块对角 + wo_b [5120, 8192]);
+        // CSA2:压缩 KV 与 indexer 键只在第 2 / 8 / 14 / 20 层生成(编码器压缩比 2、解码器 1)、跨层共享,
+        // indexer 32 头 × 128 在第 2 / 8 / 14 / 20 / 24 / 28 / 32 / 36 层(解码器的后四个只在 2048 块 × 8 的候选池里打分),
+        // 每个查询看 512 个压缩条目 + 128 的滑动窗口;KV 钉在 FP4(+ 每 16 个元素一个缩放)→ 890 B/token;
+        // MoE:384 专家 top-6 + 1 共享(中间维 2304),路由专家钉在 MXFP4;mHC 4 条残差流(hc_fn [24, 20480]);
+        // Engram 第 1 / 14 层(表 196.6B 元素放主机内存,wkv [25600, 6144] 每卡复制)。
+        // 形状依据 safetensors:wq_a [1280,5120]、wq_b [32768,1280]、wkv [512,5120]、wo_a [8192,4096]、wo_b [5120,8192];
+        // compressor wkv / wgate [512,5120];indexer wk [128,512]、wq_b [4096,1280]、weights_proj [32,5120];
+        // experts N.{w1,w3} I8 [2304,2560](FP4 打包)+ scale E8M0 [2304,160]、w2 I8 [5120,1152];ffn.gate [384,5120];
+        // hc_{attn,ffn}_fn [24,20480](F32);engram.wkv [25600,6144]、embed.weight [384M,256](FP8)+ scale [rows, 8]。
+        // 官方口径:552B backbone + 196B Engram,8B 激活(prefill)/ 16B 激活(decode);DSpark 草稿头(约 14B)与视觉塔不计。
+        ModelConfig {
+            mla: Some(MlaAttn {
+                q_rank: 1280,
+                kv_rank: 512,
+                qk_nope_dim: 448,
+                qk_rope_dim: 64,
+                v_dim: 512,
+                kv_up: false,
+                out_rank: 1024,
+                out_groups: 8,
+            }),
+            moe: Some(MoeConfig {
+                experts: 384,
+                top_k: 6,
+                expert_dim: 2304,
+                shared_expert_dim: 2304,
+                shared_expert_gate: false,
+                dense_layers: 0,
+                expert_format: Some(Format::mx(Bits::Fp4)),
+            }),
+            sparse_attn: Some(SparseAttn {
+                budget_tokens: 512,
+                window: 128,
+                indexer: Some(Indexer {
+                    heads: 32,
+                    key_heads: 1,
+                    dim: 128,
+                    compress: 1,
+                    share_every: 1,
+                    skip_offset: 0,
+                    kpool: false,
+                    key_format: Some(Format::mx(Bits::Fp4)),
+                }),
+                csa2: Some(Csa2 {
+                    swa_only_layers: 2,
+                    compress: 2,
+                    decoder_compress: 1,
+                    kv_layers: &[2, 8, 14, 20],
+                    index_layers: &[2, 8, 14, 20, 24, 28, 32, 36],
+                    candidates: 2048 * 8,
+                    // 主 KV:E2M1 + 每 16 通道一个 E4M3 缩放(论文 §2.4.4,仿 NVFP4 但没有第二级缩放)
+                    kv_format: Some(Format {
+                        bits: Bits::Fp4,
+                        scale_block: 16,
+                    }),
+                }),
+            }),
+            mhc: Some(ManifoldHyperConnections { streams: 4 }),
+            ced: Some(CausalEncoderDecoder {
+                decoder_layers: 20,
+                replay_tokens: 128,
+            }),
+            engram: Some(EngramConfig {
+                layers: &[1, 14],
+                // 两张表 384,006,168 + 384,016,682 行 × 256 列
+                table_elems: 196_613_849_600,
+                table_format: Format::mx(Bits::Fp8),
+                on_host: true,
+                cols: 3 * 8 * 256,
+                wkv_out: 5 * 5120,
+            }),
+            // 潜在向量全头共享,相当于单 KV 头;Dq 取 head_dim = 512(只作展示)
+            ..cfg(
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                129_280,
+                5120,
+                2304,
+                2,
+                40,
+                64,
+                1,
+                512,
             )
         },
     ];
@@ -643,6 +888,8 @@ pub mod models {
             mhc: None,
             ple: None,
             host_weight_elems: 0,
+            ced: None,
+            engram: None,
         }
     }
 
@@ -676,10 +923,7 @@ impl ModelConfig {
         };
         let mut total = embed
             .saturating_add(self.full_attention_layers().saturating_mul(attn_layer))
-            .saturating_add(
-                self.indexer_layers()
-                    .saturating_mul(self.mla_indexer_elems()),
-            );
+            .saturating_add(self.indexer_elems_total());
         if let Some(l) = self.hybrid.as_ref().map(|h| &h.linear) {
             // 线性层:GDN in(q、k、v、输出门 z、每头标量 a 与 b;KDA 另加低秩降维 f_a / g_a)
             // + KDA 的低秩升维 f_b / g_b + out_proj
@@ -710,7 +954,60 @@ impl ModelConfig {
         if let Some(p) = &self.ple {
             total = total.saturating_add(p.key_cols.saturating_add(p.value_cols).saturating_mul(d));
         }
+        if let Some(e) = &self.engram {
+            // 每个带 Engram 的层一个 wkv 投影;哈希表常驻加速器时也算参数(在主机时不算,同 Qwen4 的 n-gram 表)
+            total = total.saturating_add(
+                (e.layers.len() as u64)
+                    .saturating_mul(e.wkv_out)
+                    .saturating_mul(e.cols),
+            );
+            if !e.on_host {
+                total = total.saturating_add(e.table_elems);
+            }
+        }
         total.saturating_add(embed)
+    }
+
+    /// 全部自带 indexer 的层多出的投影权重(CSA2:压缩器 + 键投影 + 查询投影 + 头权重,按层表逐层累加;
+    /// 其余 MLA 模型:`indexer_layers × mla_indexer_elems`)。
+    fn indexer_elems_total(&self) -> u64 {
+        if let Some(c) = self.csa2() {
+            let d = self.hidden_size;
+            let Some(ix) = self.sparse_attn.as_ref().and_then(|s| s.indexer.as_ref()) else {
+                return 0;
+            };
+            let kv_rank = self.mla.as_ref().map_or(0, |m| m.kv_rank);
+            let compressors = c
+                .kv_layers
+                .iter()
+                .map(|&l| {
+                    self.compress_cols(l)
+                        .saturating_mul(d)
+                        .saturating_add(ix.dim.saturating_mul(kv_rank))
+                })
+                .fold(0u64, u64::saturating_add);
+            let queries = (c.index_layers.len() as u64).saturating_mul(
+                ix.q_side_cols()
+                    .saturating_mul(self.mla.as_ref().map_or(0, |m| m.q_rank))
+                    .saturating_add(ix.heads.saturating_mul(d)),
+            );
+            return compressors.saturating_add(queries);
+        }
+        self.indexer_layers()
+            .saturating_mul(self.mla_indexer_elems())
+    }
+
+    /// CSA2 层 `layer` 的压缩器输出列数 = KV 秩 ×(1 + 压缩比 > 1 时的池化门 `wgate`);不是 KV 源层时为 0。
+    pub fn compress_cols(&self, layer: u64) -> u64 {
+        if !self.is_kv_source(layer) {
+            return 0;
+        }
+        let kv_rank = self.mla.as_ref().map_or(0, |m| m.kv_rank);
+        if self.compress_ratio(layer) > 1 {
+            kv_rank.saturating_mul(2)
+        } else {
+            kv_rank
+        }
     }
 
     /// GQA 全注意力层的 QKV 投影列数(整机):Q(带输出门时翻倍)+ K/V + indexer 投影(吃隐状态的模型)。
@@ -795,7 +1092,11 @@ impl ModelConfig {
     }
 
     /// 层 `layer`(从 0 起)是否自带 indexer(自己选 top-k);其余全注意力层复用最近一次的选择。
+    /// CSA2 看 `index_layers` 层表(DeepSeek-V4.1-Flash:第 2 / 8 / 14 / 20 / 24 / 28 / 32 / 36 层)。
     pub fn has_indexer(&self, layer: u64) -> bool {
+        if let Some(c) = self.csa2() {
+            return self.is_full_attention_layer(layer) && c.index_layers.contains(&layer);
+        }
         self.is_full_attention_layer(layer)
             && self
                 .sparse_attn
@@ -804,15 +1105,18 @@ impl ModelConfig {
                 .is_some_and(|i| i.selects_topk(layer))
     }
 
-    /// 自带 indexer 的层数(= 持有 indexer 键缓存的层)。
+    /// 自带 indexer 的层数(= 打分的层;CSA2 下键缓存只在其中的 KV 源层)。
     ///
     /// 混合模型不做跨层共享(`share_every = 1`、`skip_offset = 0`,`validate` 把关):每个全注意力层一个。
     /// 其余模型是闭式:开头 `skip_offset` 层各一个,第 `skip_offset` 层起每 `share_every` 层一个
-    /// (与逐层 [`Self::has_indexer`] 的计数一致,单测交叉验证)。
+    /// (与逐层 [`Self::has_indexer`] 的计数一致,单测交叉验证)。CSA2 是 `index_layers` 的长度。
     pub fn indexer_layers(&self) -> u64 {
         let Some(ix) = self.sparse_attn.as_ref().and_then(|s| s.indexer.as_ref()) else {
             return 0;
         };
+        if let Some(c) = self.csa2() {
+            return c.index_layers.len() as u64;
+        }
         if self.hybrid.is_some() {
             return self.full_attention_layers();
         }
@@ -824,6 +1128,59 @@ impl ModelConfig {
             0
         };
         lead.saturating_add(rest)
+    }
+
+    /// CSA2(压缩 KV 与 indexer 键跨层共享)配置。
+    pub fn csa2(&self) -> Option<&Csa2> {
+        self.sparse_attn.as_ref().and_then(|s| s.csa2.as_ref())
+    }
+
+    /// 层 `layer` 是否解码器层(CED):`layer ≥ 层数 − decoder_layers`。
+    pub fn is_decoder_layer(&self, layer: u64) -> bool {
+        self.ced
+            .is_some_and(|c| layer >= self.num_decoder_layers.saturating_sub(c.decoder_layers))
+    }
+
+    /// prefill 时层 `layer` 处理的 token 数:CED 的解码器层只重放最后 `replay_tokens` 个 token。
+    pub fn prefill_layer_tokens(&self, layer: u64, seq_len: u64) -> u64 {
+        if let Some(c) = self.ced.filter(|_| self.is_decoder_layer(layer)) {
+            seq_len.min(c.replay_tokens.max(1))
+        } else {
+            seq_len
+        }
+    }
+
+    /// 层 `layer` 的压缩比(每个压缩条目代表的 token 数):CSA2 按纯滑动窗口层 / 编码器 / 解码器取
+    /// (0 = 只有滑动窗口);没有 CSA2 时为 indexer 的键压缩比(Qwen4 是 4,其余为 1)。
+    pub fn compress_ratio(&self, layer: u64) -> u64 {
+        match self.csa2() {
+            Some(c) => {
+                if layer < c.swa_only_layers {
+                    0
+                } else if self.is_decoder_layer(layer) {
+                    c.decoder_compress
+                } else {
+                    c.compress
+                }
+            }
+            None => self
+                .sparse_attn
+                .as_ref()
+                .and_then(|s| s.indexer.as_ref())
+                .map_or(1, |i| i.compress),
+        }
+    }
+
+    /// 层 `layer` 是否生成压缩 KV 与 indexer 键(CSA2 的 Full 模式)。
+    pub fn is_kv_source(&self, layer: u64) -> bool {
+        self.csa2().is_some_and(|c| c.kv_layers.contains(&layer))
+    }
+
+    /// 层 `layer` 的 indexer 是否只在候选池里打分(Reindex 模式且配置了候选池)。
+    pub fn indexer_uses_candidates(&self, layer: u64) -> bool {
+        self.has_indexer(layer)
+            && !self.is_kv_source(layer)
+            && self.csa2().is_some_and(|c| c.candidates > 0)
     }
 
     /// indexer 顶层投影的列数(没有 indexer 时为 0)。
@@ -867,14 +1224,69 @@ impl ModelConfig {
     /// 单序列、单 token 的 KV cache 元素数(**只有全注意力层**,未按 TP 分片):
     /// 每层 K + V(GQA)或潜在向量 + RoPE 键(MLA),加上 indexer 的键缓存
     /// (键池:键 + 池化门;否则 dim ÷ compress 按 token 摊;只算自带 indexer 的层)。
+    /// CSA2:压缩 KV 与 indexer 键只在 KV 源层、按压缩比摊到每个 token
+    /// (DeepSeek-V4.1-Flash:3 × (512 + 128) ÷ 2 + 1 × (512 + 128) ÷ 1 = 1,600)。
     /// UI 的「每序列 KV」与增长曲线用它;显存本身按 [`Self::kv_elems_per_seq`] 的窗口求和。
     pub fn kv_elems_per_token(&self) -> u64 {
+        self.kv_main_elems_per_token()
+            .saturating_add(self.indexer_cache_elems_per_token())
+    }
+
+    /// 主 KV(不含 indexer 键)每 token 的元素数。
+    fn kv_main_elems_per_token(&self) -> u64 {
+        if self.csa2().is_some() {
+            return self.kv_layers_sum(|this, ratio| this.kv_elems_per_layer() / ratio.max(1));
+        }
         self.kv_elems_per_layer()
             .saturating_mul(self.full_attention_layers())
-            .saturating_add(
-                self.indexer_cache_elems_per_token()
-                    .saturating_mul(self.indexer_layers()),
-            )
+    }
+
+    /// indexer 键缓存每 token 的元素数(只算自带 indexer 的层;CSA2 只算其中的 KV 源层,按各自的压缩比摊)。
+    fn indexer_cache_elems_per_token(&self) -> u64 {
+        let Some(ix) = self.sparse_attn.as_ref().and_then(|s| s.indexer.as_ref()) else {
+            return 0;
+        };
+        if self.csa2().is_some() {
+            return self.kv_layers_sum(|_, ratio| ix.dim / ratio.max(1));
+        }
+        self.indexer_layers()
+            .saturating_mul(ix.cache_elems_per_token())
+    }
+
+    /// CSA2:对每个 KV 源层按其压缩比求 `f(ratio)` 之和。
+    fn kv_layers_sum(&self, f: impl Fn(&Self, u64) -> u64) -> u64 {
+        let Some(c) = self.csa2() else {
+            return 0;
+        };
+        c.kv_layers
+            .iter()
+            .map(|&l| f(self, self.compress_ratio(l)))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// 三个张量角色实际使用的格式:dense = 所选精度;路由专家与 KV 取模型钉死的 checkpoint 格式(没有则也是所选精度)。
+    pub fn formats(&self, bits: Bits) -> Formats {
+        Formats {
+            dense: Format::plain(bits),
+            experts: self
+                .moe
+                .as_ref()
+                .and_then(|m| m.expert_format)
+                .unwrap_or(Format::plain(bits)),
+            kv: self
+                .csa2()
+                .and_then(|c| c.kv_format)
+                .unwrap_or(Format::plain(bits)),
+        }
+    }
+
+    /// indexer 键缓存的格式(钉死的 checkpoint 格式,否则所选精度)。
+    fn key_format(&self, bits: Bits) -> Format {
+        self.sparse_attn
+            .as_ref()
+            .and_then(|s| s.indexer.as_ref())
+            .and_then(|i| i.key_format)
+            .unwrap_or(Format::plain(bits))
     }
 
     /// 全注意力层每层每 token 的 KV 元素数(整机):GQA = 2·Hkv·Dq;MLA = 潜在向量 + RoPE 键。
@@ -887,30 +1299,33 @@ impl ModelConfig {
         }
     }
 
-    /// indexer 的键缓存元素数 / token / 自带 indexer 的层(键池:键 + 池化门;
-    /// 否则 dim ÷ compress,按 token 摊;没有 indexer 时为 0)。
-    fn indexer_cache_elems_per_token(&self) -> u64 {
-        self.sparse_attn
-            .as_ref()
-            .and_then(|s| s.indexer.as_ref())
-            .map(|i| i.cache_elems_per_token())
-            .unwrap_or(0)
-    }
-
     /// 单序列 KV cache 元素数(**整机口径**),按 decode 的两个窗口(input / output)求和:
-    /// Σ_全注意力层 每层 KV × (input + output) + Σ_自带 indexer 的层 indexer 键 × (⌈input/c⌉ + ⌈output/c⌉)。
+    /// Σ_全注意力层 每层 KV × (input + output) + Σ_自带 indexer 的层 indexer 键 × (⌈input/c⌉ + ⌈output/c⌉);
+    /// CSA2:Σ_KV 源层 (⌈input/r⌉ + ⌈output/r⌉) × (每层 KV + indexer 键)(r 是该层的压缩比,尾组按整组计)。
     ///
     /// 这是 KV 口径的唯一真源:稀疏注意力下算子只读预算内的 token,但缓存仍存整个上下文,
     /// 所以缓存大小不能从算子的读流量推 —— 窗口在预算内时它与逐算子求和逐位相等
     /// (MLA 的 Attend 复用 Logit 读入的潜在向量、不重复计,所以 MLA 在任意 tp 下都相等;单测交叉验证)。
+    /// CSA2 的缓存跨层共享、算子按层读,两者没有相等关系(单测只交叉验证状态与权重)。
     pub fn kv_elems_per_seq(&self, input: u64, output: u64) -> u64 {
         self.kv_elems_per_card(input, output, 1)
     }
 
     /// 每卡 KV cache 元素数:GQA 的 KV 头按 ⌈Hkv/tp⌉ 分片;MLA 的潜在向量全头共享,
     /// TP 下每卡**整份复制**(各卡只持有自己那部分头,但每个头都要读整份潜在向量)—— 不随 tp 缩小。
-    /// indexer 键(单头)复制不分片,只算自带 indexer 的层。
+    /// indexer 键(单头)复制不分片,只算自带 indexer 的层(CSA2:只算 KV 源层)。
     pub fn kv_elems_per_card(&self, input: u64, output: u64, tp: u32) -> u64 {
+        if self.csa2().is_some() {
+            let ix_dim = self
+                .sparse_attn
+                .as_ref()
+                .and_then(|s| s.indexer.as_ref())
+                .map_or(0, |i| i.dim);
+            let entries = self
+                .csa2_entries(input)
+                .saturating_add(self.csa2_entries(output));
+            return entries.saturating_mul(self.kv_elems_per_layer().saturating_add(ix_dim));
+        }
         let per_layer = match &self.mla {
             Some(m) => m.cache_elems_per_token(),
             None => self
@@ -934,34 +1349,119 @@ impl ModelConfig {
         total
     }
 
-    /// 每 token 的 KV cache 字节数(未按 TP 分片)。
+    /// CSA2:窗口 `tokens` 内的压缩条目数(每个 KV 源层各一份)= Σ_KV 源层 ⌈tokens ÷ 压缩比⌉。
+    fn csa2_entries(&self, tokens: u64) -> u64 {
+        self.kv_layers_sum(|_, ratio| tokens.div_ceil(ratio.max(1)))
+    }
+
+    /// 每 token 的 KV cache 字节数(未按 TP 分片;主 KV 与 indexer 键各按自己的格式)。
     ///
     /// sub-byte 精度下每元素字节数小于 1,用有理数换算而非浮点截断。
     pub fn kv_bytes_per_token(&self, bits: Bits) -> f64 {
-        let (num, den) = mem_bytes_ratio(bits);
-        self.kv_elems_per_token() as f64 * num as f64 / den as f64
+        let f = self.formats(bits);
+        if f.is_uniform() {
+            let (num, den) = f.kv.bytes_ratio();
+            return self.kv_elems_per_token() as f64 * num as f64 / den as f64;
+        }
+        self.kv_main_elems_per_token() as f64 * f.kv.bytes_per_elem()
+            + self.indexer_cache_elems_per_token() as f64 * self.key_format(bits).bytes_per_elem()
+    }
+
+    /// 每卡 KV cache 字节数(batch 1;[`Self::kv_elems_per_card`] 的字节版,主 KV 与 indexer 键各按自己的格式)。
+    pub fn kv_bytes_per_card(&self, input: u64, output: u64, tp: u32, bits: Bits) -> u64 {
+        let f = self.formats(bits);
+        if f.is_uniform() {
+            return mem_bytes(self.kv_elems_per_card(input, output, tp), bits);
+        }
+        if self.csa2().is_some() {
+            let ix_dim = self
+                .sparse_attn
+                .as_ref()
+                .and_then(|s| s.indexer.as_ref())
+                .map_or(0, |i| i.dim);
+            let entries = self
+                .csa2_entries(input)
+                .saturating_add(self.csa2_entries(output));
+            return f
+                .kv
+                .mem_bytes(entries.saturating_mul(self.kv_elems_per_layer()))
+                .saturating_add(
+                    self.key_format(bits)
+                        .mem_bytes(entries.saturating_mul(ix_dim)),
+                );
+        }
+        // 钉死了 KV 格式但不是 CSA2:主 KV 按 kv 格式、indexer 键按键格式
+        let ix_elems = self
+            .sparse_attn
+            .as_ref()
+            .and_then(|s| s.indexer.as_ref())
+            .map_or(0, |i| {
+                self.indexer_layers().saturating_mul(
+                    i.cache_elems_in(input)
+                        .saturating_add(i.cache_elems_in(output)),
+                )
+            });
+        let per_layer = match &self.mla {
+            Some(m) => m.cache_elems_per_token(),
+            None => self
+                .num_key_value_heads
+                .div_ceil(tp.max(1) as u64)
+                .max(1)
+                .saturating_mul(2)
+                .saturating_mul(self.head_dim),
+        };
+        f.kv.mem_bytes(
+            self.full_attention_layers()
+                .saturating_mul(per_layer)
+                .saturating_mul(input.saturating_add(output)),
+        )
+        .saturating_add(self.key_format(bits).mem_bytes(ix_elems))
+    }
+
+    /// 滑动窗口环形缓存的元素数 / 序列:每个全注意力层 `window` 个 token 的本层 KV(MLA 潜在向量 / GQA K + V)。
+    /// 与上下文长度无关,按状态计;没有滑动窗口时为 0。
+    pub fn window_state_elems(&self) -> u64 {
+        let window = self.sparse_attn.as_ref().map_or(0, |s| s.window);
+        window
+            .saturating_mul(self.full_attention_layers())
+            .saturating_mul(self.kv_elems_per_layer())
     }
 
     /// 单序列的常驻状态字节(**整机口径,未按 TP 分片**,与上下文长度无关):
-    /// Σ_线性层 [状态矩阵(fp32)+ 卷积窗口(前 kernel − 1 个 token,按模型精度)]。
-    /// 纯 GQA 模型为 0。
+    /// Σ_线性层 [状态矩阵(fp32)+ 卷积窗口(前 kernel − 1 个 token,按模型精度)],
+    /// 再加全部全注意力层的滑动窗口环形缓存(按 KV 格式;MLA 的潜向量每卡整份复制)。
+    /// 纯 GQA 模型(没有线性层也没有滑动窗口)为 0。
     pub fn state_bytes_per_seq(&self, bits: Bits) -> u64 {
-        let Some(l) = self.hybrid.as_ref().map(|h| &h.linear) else {
-            return 0;
-        };
-        let conv = mem_bytes(
-            l.conv_kernel
-                .saturating_sub(1)
-                .saturating_mul(l.conv_channels()),
-            bits,
-        );
-        self.linear_attention_layers()
-            .saturating_mul(l.state_matrix_bytes().saturating_add(conv))
+        let linear = self.hybrid.as_ref().map_or(0, |h| {
+            let l = &h.linear;
+            let conv = mem_bytes(
+                l.conv_kernel
+                    .saturating_sub(1)
+                    .saturating_mul(l.conv_channels()),
+                bits,
+            );
+            self.linear_attention_layers()
+                .saturating_mul(l.state_matrix_bytes().saturating_add(conv))
+        });
+        linear.saturating_add(self.formats(bits).kv.mem_bytes(self.window_state_elems()))
     }
 
-    /// 主机侧常驻权重字节(n-gram 表等;按模型精度换算)。
+    /// 主机侧常驻权重字节(n-gram 表按模型精度;Engram 哈希表按它钉死的 FP8 + 缩放格式)。
     pub fn host_weight_bytes(&self, bits: Bits) -> u64 {
-        mem_bytes(self.host_weight_elems, bits)
+        let engram = self.engram.as_ref().map_or(0, |e| {
+            u64::from(e.on_host).saturating_mul(e.table_format.mem_bytes(e.table_elems))
+        });
+        mem_bytes(self.host_weight_elems, bits).saturating_add(engram)
+    }
+
+    /// 常驻加速器的 Engram 哈希表字节(**每卡**,TP 按行分片);表在主机时为 0。
+    pub fn engram_table_bytes_per_card(&self, tp: u32) -> u64 {
+        self.engram.as_ref().map_or(0, |e| {
+            u64::from(!e.on_host).saturating_mul(
+                e.table_format
+                    .mem_bytes(e.table_elems.div_ceil(tp.max(1) as u64)),
+            )
+        })
     }
 }
 
@@ -1052,6 +1552,27 @@ fn debug_assert_dims(m: &ModelConfig) {
     if let Some(h) = &m.mhc {
         debug_assert!(h.streams >= 1, "mHC streams must be >= 1: {:?}", h);
     }
+    if let Some(c) = m.csa2() {
+        debug_assert!(
+            c.compress >= 1 && c.decoder_compress >= 1,
+            "CSA2 compress ratios must be >= 1: {:?}",
+            c
+        );
+    }
+    if let Some(c) = &m.ced {
+        debug_assert!(
+            c.decoder_layers >= 1 && c.replay_tokens >= 1,
+            "CED dimensions must be >= 1: {:?}",
+            c
+        );
+    }
+    if let Some(e) = &m.engram {
+        debug_assert!(
+            !e.layers.is_empty() && e.table_elems >= 1 && e.cols >= 1 && e.wkv_out >= 1,
+            "engram dimensions must be >= 1: {:?}",
+            e
+        );
+    }
 }
 
 /// 每卡分片后的层内形状(TP 头数按 ⌈/tp⌉ 分片,GQA 的 Hkv 与线性层的 Hk/Hv 至少留 1 个头)。
@@ -1077,16 +1598,28 @@ struct MlaShape {
     h: u64,
     q_rank: u64,
     kv_rank: u64,
-    rope: u64,
+    /// `Logit` 的内积维(有 KV 升维 = KV 秩 + RoPE;没有 = KV 秩)
+    logit_dim: u64,
+    /// 稠密输出投影的输入维 = H′·v(分组低秩时不用)
     v_dim: u64,
     /// `Q up` 的列数 = H′·(nope + rope)
     q_up_cols: u64,
-    /// `KV up` 的列数 = H′·(nope + v)
+    /// `KV up` 的列数 = H′·(nope + v);没有 KV 升维时为 0(不生成算子)
     kv_up_cols: u64,
-    /// `QKV down` 的列数 = Q 秩 + KV 秩 + RoPE 维(+ 自带 indexer 时:键投影与头权重),k = D,每卡复制
+    /// `QKV down` 的列数 = Q 秩 + KV 秩 + RoPE 维(+ 自带 indexer 时:头权重 `weights_proj`),k = D,每卡复制
     down_cols: u64,
     /// 本层是否自带 indexer(其余层复用最近一次的 top-k,没有 indexer 算子)
     indexer: bool,
+    /// 分组低秩输出:`OutProj a` 每卡 G′ 个(各 m = 低秩维 r、k = 每组输入),`OutProj b`(m = D、k = G′·r);0 = 稠密 `OutProj`
+    out_rank: u64,
+    out_groups_local: u64,
+    out_in: u64,
+    /// CSA2:本层压缩器的输出列数(0 = 不是 KV 源层,没有 `Compress` / `Indexer k`)
+    compress_cols: u64,
+    /// CSA2:本层压缩比(0 = 只有滑动窗口)
+    ratio: u64,
+    /// CSA2:本层 indexer 只在候选池里打分(Reindex)
+    candidates: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1134,6 +1667,14 @@ struct Shards {
     mhc: Option<(u64, u64)>,
     /// PLE:(层号,投影列数)
     ple: Option<(u64, u64)>,
+    /// 滑动窗口 token 数(0 = 没有):每个查询总看最近这么多个 token 的本层 KV
+    window: u64,
+    /// CSA2(压缩 KV 跨层共享):indexer 的打分位置按本层压缩比折算
+    csa2: bool,
+    /// CSA2:Reindex 层 indexer 的候选池(0 = 全量打分)
+    candidates: u64,
+    /// Engram:(带 Engram 的层表,每 token 查到的元素数,`wkv` 输出列数),每卡复制
+    engram: Option<(&'static [u64], u64, u64)>,
 }
 
 impl Shards {
@@ -1171,33 +1712,46 @@ impl Shards {
             }
         });
         // MLA:升维 / 输出投影按头分片,降维投影每卡复制;自带 indexer 的层降维投影多出键投影与头权重
-        let idx_cols = m
-            .sparse_attn
-            .as_ref()
-            .and_then(|s| s.indexer.as_ref())
-            .map_or(0, |i| i.kv_side_cols());
+        let ix = m.sparse_attn.as_ref().and_then(|s| s.indexer.as_ref());
+        let idx_cols = ix.map_or(0, |i| i.kv_side_cols());
+        let csa2 = m.csa2().is_some();
         let mla = m.mla.as_ref().map(|ma| MlaShape {
             h,
             q_rank: ma.q_rank,
             kv_rank: ma.kv_rank,
-            rope: ma.qk_rope_dim,
+            logit_dim: ma.logit_dim(),
             v_dim: ma.v_dim,
             q_up_cols: ma.q_cols(h),
             kv_up_cols: ma.kv_cols(h),
             down_cols: ma.down_cols(),
             indexer: false,
+            out_rank: ma.out_rank,
+            out_groups_local: ma.local_groups(tp),
+            out_in: ma.out_in(m.num_attention_heads),
+            compress_cols: 0,
+            ratio: 0,
+            candidates: false,
         });
         let layers = (0..m.num_decoder_layers)
             .map(
                 |layer| match (&gdn, &mla, m.is_full_attention_layer(layer)) {
                     (Some(g), _, false) => LayerShape::Gdn(*g),
                     (_, Some(ma), true) => LayerShape::Mla(MlaShape {
+                        // CSA2 的 indexer 查询吃 Q 的低秩 latent,只有头权重 `weights_proj`(heads 列)并入降维投影;
+                        // 键投影 `wk` 吃的是压缩潜向量,单列成 `Indexer k`。其余 MLA 模型沿用键投影 + 头权重
                         down_cols: ma.down_cols.saturating_add(if m.has_indexer(layer) {
-                            idx_cols
+                            if csa2 {
+                                ix.map_or(0, |i| i.heads)
+                            } else {
+                                idx_cols
+                            }
                         } else {
                             0
                         }),
                         indexer: m.has_indexer(layer),
+                        compress_cols: m.compress_cols(layer),
+                        ratio: m.compress_ratio(layer),
+                        candidates: m.indexer_uses_candidates(layer),
                         ..*ma
                     }),
                     _ => LayerShape::Attn {
@@ -1235,14 +1789,24 @@ impl Shards {
             ple: m
                 .ple
                 .map(|p| (p.layer, p.key_cols.saturating_add(p.value_cols))),
+            window: m.sparse_attn.as_ref().map_or(0, |s| s.window),
+            csa2,
+            candidates: m.csa2().map_or(0, |c| c.candidates),
+            engram: m.engram.as_ref().map(|e| (e.layers, e.cols, e.wkv_out)),
         }
     }
 
-    /// 本层的注意力输出投影的输入维度(OutProj 的 k):GQA 是 H'·Dq,MLA 是 H'·值维,GDN 是 Hv'·Dv。
+    /// 本层的注意力输出投影的输入维度(OutProj 的 k):GQA 是 H'·Dq,MLA 是 H'·值维(分组低秩时是每组的输入),GDN 是 Hv'·Dv。
     fn attn_in(&self, layer: &LayerShape) -> u64 {
         match layer {
             LayerShape::Attn { h, dq, .. } => h.saturating_mul(*dq),
-            LayerShape::Mla(g) => g.h.saturating_mul(g.v_dim),
+            LayerShape::Mla(g) => {
+                if g.out_rank > 0 {
+                    g.out_in
+                } else {
+                    g.h.saturating_mul(g.v_dim)
+                }
+            }
             LayerShape::Gdn(g) => g.hv.saturating_mul(g.dv),
         }
     }
@@ -1253,6 +1817,27 @@ impl Shards {
             Some(sp) => window.min(sp.budget_tokens.max(1)),
             None => window,
         }
+    }
+
+    /// 每个查询读到的 KV 条目数(CSA2):滑动窗口部分 `win` + 压缩部分(按本层压缩比折成条目,封顶在预算;
+    /// 压缩比为 0 的层只有窗口)。`win` 由调用方按相位给出(prefill = min(层 token 数, 窗口);decode 按两个窗口拆)。
+    fn csa2_keys(&self, g: &MlaShape, ctx_tokens: u64, win: u64) -> u64 {
+        if g.ratio == 0 {
+            return win;
+        }
+        win.saturating_add(self.cap(ctx_tokens.div_ceil(g.ratio)))
+    }
+
+    /// 滑动窗口在 decode 的输入 / 输出两个窗口里的条目数:窗口是最近 `window` 个 token,
+    /// 输出段不足时由输入段补齐 → (min(in, max(window − out, 0)), min(out, window))。
+    fn window_split(&self, input: u64, output: u64) -> (u64, u64) {
+        if self.window == 0 {
+            return (0, 0);
+        }
+        (
+            input.min(self.window.saturating_sub(output)),
+            output.min(self.window),
+        )
     }
 }
 
@@ -1381,7 +1966,8 @@ fn push_block_tail(ops: &mut Vec<Op>, sh: &Shards, fi: u64, n: u64, res: Residen
     }
 }
 
-/// 层首:PLE 投影(只在 `ple.layer` 层)与注意力块的残差混合器。
+/// 层首:PLE 投影(只在 `ple.layer` 层)、Engram(只在 `engram.layers` 层,块之前写回残差流)
+/// 与注意力块的残差混合器。
 fn push_block_head(ops: &mut Vec<Op>, sh: &Shards, layer: usize, n: u64, res: Residency) {
     if let Some((ple_layer, cols)) = sh.ple {
         if ple_layer == layer as u64 {
@@ -1392,6 +1978,27 @@ fn push_block_head(ops: &mut Vec<Op>, sh: &Shards, layer: usize, n: u64, res: Re
                 k: sh.d,
                 res,
                 cat: OpCategory::Embedding,
+            });
+        }
+    }
+    if let Some((engram_layers, cols, wkv_out)) = sh.engram {
+        if engram_layers.contains(&(layer as u64)) {
+            // 哈希表按行跨卡分片:各卡查出自己那部分行后 all-reduce 成整份(参考实现;SGLang 可改读对端分片)
+            if sh.tp > 1 {
+                ops.push(Op::Sync {
+                    name: "Engram AR",
+                    coll: Collective::AllReduce,
+                    elems: n.saturating_mul(cols),
+                    nodes: sh.tp as u32,
+                });
+            }
+            ops.push(Op::Gemm {
+                name: "Engram wkv",
+                m: wkv_out,
+                n,
+                k: cols,
+                res,
+                cat: OpCategory::FFN,
             });
         }
     }
@@ -1440,18 +2047,61 @@ fn push_indexer(
         });
     }
     for &(name, tokens) in windows {
+        // 打分的压缩位置数:键压缩比 ÷(CSA2 按本层压缩比);Reindex 层封顶在候选池
+        let (ratio, candidates) = match layer {
+            LayerShape::Mla(g) if sh.csa2 => (g.ratio, g.candidates),
+            _ => (ix.compress, false),
+        };
+        let mut n = if ratio == 0 {
+            0
+        } else {
+            tokens.div_ceil(ratio)
+        };
+        if candidates {
+            n = n.min(sh.candidates);
+        }
+        if n == 0 {
+            continue;
+        }
         ops.push(Op::Attn {
             name,
             kind: AttnKind::Logit,
             h: ix.heads,
             m,
-            n: tokens.div_ceil(ix.compress.max(1)),
+            n,
             d: ix.dim,
             hkv: ix.key_heads,
             kv_dim: ix.key_cache_elems(),
             res: attn_res,
         });
     }
+}
+
+/// CSA2 的 KV 源层(Full 模式):压缩器把隐状态压成压缩 KV(`Compress`,处理 `tokens` 个 token —— 解码器层也是
+/// 全部提示 token,全局 KV 由编码器输出投影而来),indexer 键从压缩潜向量投影(`Indexer k`,每个压缩条目一次)。
+fn push_compress(ops: &mut Vec<Op>, sh: &Shards, g: &MlaShape, tokens: u64, res: Residency) {
+    if g.compress_cols == 0 {
+        return;
+    }
+    let Some(ix) = sh.sparse.as_ref().and_then(|sp| sp.indexer.as_ref()) else {
+        return;
+    };
+    ops.push(Op::Gemm {
+        name: "Compress",
+        m: g.compress_cols,
+        n: tokens,
+        k: sh.d,
+        res,
+        cat: OpCategory::QKVO,
+    });
+    ops.push(Op::Gemm {
+        name: "Indexer k",
+        m: ix.dim,
+        n: tokens.div_ceil(g.ratio.max(1)),
+        k: g.kv_rank,
+        res,
+        cat: OpCategory::QKVO,
+    });
 }
 
 /// 一层的注意力投影与输出投影(两个相位共用):GQA 全注意力层 QKV(+ 门)→ OutProj,
@@ -1490,11 +2140,15 @@ fn push_attention(
         }
         LayerShape::Mla(g) => {
             // 降维投影同输入、TP 下同是每卡复制 → 合成一个 GEMM;两个升维投影的 k 不同(Q 秩 / KV 秩),各自单列
+            // (没有 KV 升维的模型 `kv_up_cols = 0`,不生成 `KV up`)
             for (name, cols, k) in [
                 ("QKV down", g.down_cols, sh.d),
                 ("Q up", g.q_up_cols, g.q_rank),
                 ("KV up", g.kv_up_cols, g.kv_rank),
             ] {
+                if cols == 0 {
+                    continue;
+                }
                 ops.push(Op::Gemm {
                     name,
                     m: cols,
@@ -1505,14 +2159,37 @@ fn push_attention(
                 });
             }
             core(layer, ops);
-            ops.push(Op::Gemm {
-                name: "OutProj",
-                m: sh.d,
-                n,
-                k: sh.attn_in(layer),
-                res,
-                cat: OpCategory::QKVO,
-            });
+            if g.out_rank > 0 {
+                // 分组低秩:`wo_a` 是组间块对角(每组 H/G 个头 × 头维 → r),按组各推一个同名 GEMM —— MACs、权重、
+                // 激活读量三项都精确;`wo_b` 行并行(k = 每卡组数 × r),输出即 MHA AR 的输入
+                for _ in 0..g.out_groups_local {
+                    ops.push(Op::Gemm {
+                        name: "OutProj a",
+                        m: g.out_rank,
+                        n,
+                        k: g.out_in,
+                        res,
+                        cat: OpCategory::QKVO,
+                    });
+                }
+                ops.push(Op::Gemm {
+                    name: "OutProj b",
+                    m: sh.d,
+                    n,
+                    k: g.out_groups_local.saturating_mul(g.out_rank),
+                    res,
+                    cat: OpCategory::QKVO,
+                });
+            } else {
+                ops.push(Op::Gemm {
+                    name: "OutProj",
+                    m: sh.d,
+                    n,
+                    k: sh.attn_in(layer),
+                    res,
+                    cat: OpCategory::QKVO,
+                });
+            }
         }
         LayerShape::Gdn(g) => {
             ops.push(Op::Gemm {
@@ -1570,15 +2247,21 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         });
     }
     for (i, layer) in sh.layers.iter().enumerate() {
-        push_block_head(&mut ops, &sh, i, s, Residency::ALL_OFF);
+        // CED:解码器层在 prefill 里只重放最后 `replay_tokens` 个 token(编码器层与没有 CED 的模型处理全部 s 个)
+        let n_layer = m.prefill_layer_tokens(i as u64, s);
+        push_block_head(&mut ops, &sh, i, n_layer, Residency::ALL_OFF);
         let attn_n = sh.cap(s);
         let mut core = |layer: &LayerShape, ops: &mut Vec<Op>| {
-            // indexer 对全部 token / 压缩块打分(不受预算限制);只有自带 indexer 的层有
+            // CSA2 的 KV 源层:压缩器与 indexer 键处理**全部** s 个 token(解码器的全局 KV 由编码器输出投影而来)
+            if let LayerShape::Mla(g) = layer {
+                push_compress(ops, &sh, g, s, Residency::ALL_OFF);
+            }
+            // indexer 对全部 token / 压缩位置打分(不受预算限制;Reindex 层封顶在候选池);只有自带 indexer 的层有
             push_indexer(
                 ops,
                 &sh,
                 layer,
-                s,
+                n_layer,
                 Residency::ALL_OFF,
                 Residency::PREFILL_LOGIT,
                 &[("Indexer", s)],
@@ -1609,25 +2292,31 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                     });
                 }
                 // MLA(吸收形态):分数 = q̂·c_kv + q_rope·k_rope(d = KV 秩 + RoPE 维),
-                // 输出在潜在空间里聚合(d = KV 秩),复用 Logit 刚读入的潜在向量
+                // 输出在潜在空间里聚合(d = KV 秩),复用 Logit 刚读入的潜在向量。
+                // CSA2:每个查询读 min(层 token 数, 窗口) 个窗口条目 + 预算内的压缩条目
                 LayerShape::Mla(g) => {
+                    let n_keys = if sh.csa2 {
+                        sh.csa2_keys(g, s, n_layer.min(sh.window))
+                    } else {
+                        attn_n
+                    };
                     ops.push(Op::Attn {
                         name: "Logit",
                         kind: AttnKind::Logit,
                         h: g.h,
-                        m: s,
-                        n: attn_n,
-                        d: g.kv_rank.saturating_add(g.rope),
+                        m: n_layer,
+                        n: n_keys,
+                        d: g.logit_dim,
                         hkv: 1,
-                        kv_dim: g.kv_rank.saturating_add(g.rope),
+                        kv_dim: g.logit_dim,
                         res: Residency::PREFILL_LOGIT,
                     });
                     ops.push(Op::Attn {
                         name: "Attend",
                         kind: AttnKind::Attend,
                         h: g.h,
-                        m: s,
-                        n: attn_n,
+                        m: n_layer,
+                        n: n_keys,
                         d: g.kv_rank,
                         hkv: 1,
                         kv_dim: g.kv_rank,
@@ -1651,8 +2340,8 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                 }
             }
         };
-        push_attention(&mut ops, &sh, layer, s, Residency::ALL_OFF, &mut core);
-        push_block_tail(&mut ops, &sh, fi, s, Residency::ALL_OFF, i);
+        push_attention(&mut ops, &sh, layer, n_layer, Residency::ALL_OFF, &mut core);
+        push_block_tail(&mut ops, &sh, fi, n_layer, Residency::ALL_OFF, i);
     }
     if let Some((rank, width)) = sh.residual {
         push_hc(&mut ops, "HC top mix", rank, width, s, Residency::ALL_OFF);
@@ -1696,9 +2385,15 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
     let res = Residency::DECODE;
 
     let mut ops = Vec::new();
+    // 滑动窗口在输入 / 输出两个窗口里的条目数(CSA2;没有窗口时都是 0)
+    let (win_pre, win_suf) = sh.window_split(input_len, output_len);
     for (i, layer) in sh.layers.iter().enumerate() {
         push_block_head(&mut ops, &sh, i, 1, res);
         let mut core = |layer: &LayerShape, ops: &mut Vec<Op>| {
+            // CSA2 的 KV 源层:压缩器每步都跑(比 2 的池化实际隔步出一条,这里按每步计),indexer 键随之更新
+            if let LayerShape::Mla(g) = layer {
+                push_compress(ops, &sh, g, 1, res);
+            }
             push_indexer(
                 ops,
                 &sh,
@@ -1729,29 +2424,31 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
                         });
                     }
                 }
-                // MLA(吸收形态):Logit 读潜在向量(d = KV 秩 + RoPE 维),Attend 在潜在空间里聚合并复用它
+                // MLA(吸收形态):Logit 读潜在向量(d = KV 秩 + RoPE 维),Attend 在潜在空间里聚合并复用它。
+                // CSA2:每个窗口读 窗口条目 + 预算内的压缩条目
                 LayerShape::Mla(g) => {
-                    let latent = g.kv_rank.saturating_add(g.rope);
-                    for (name, kind, n, d, r) in [
-                        ("Logit Pre", AttnKind::Logit, sh.cap(input_len), latent, res),
+                    let (n_pre, n_suf) = if sh.csa2 {
                         (
-                            "Logit Suf",
-                            AttnKind::Logit,
-                            sh.cap(output_len),
-                            latent,
-                            res,
-                        ),
+                            sh.csa2_keys(g, input_len, win_pre),
+                            sh.csa2_keys(g, output_len, win_suf),
+                        )
+                    } else {
+                        (sh.cap(input_len), sh.cap(output_len))
+                    };
+                    for (name, kind, n, d, r) in [
+                        ("Logit Pre", AttnKind::Logit, n_pre, g.logit_dim, res),
+                        ("Logit Suf", AttnKind::Logit, n_suf, g.logit_dim, res),
                         (
                             "Attend Pre",
                             AttnKind::Attend,
-                            sh.cap(input_len),
+                            n_pre,
                             g.kv_rank,
                             Residency::DECODE_KV_ONCHIP,
                         ),
                         (
                             "Attend Suf",
                             AttnKind::Attend,
-                            sh.cap(output_len),
+                            n_suf,
                             g.kv_rank,
                             Residency::DECODE_KV_ONCHIP,
                         ),
@@ -3292,6 +3989,8 @@ mod tests {
     }
 
     /// 全部内置模型:常驻权重(逐算子,tp = 1)= 参数量;KV 闭式 = 逐算子求和(预算内的窗口)。
+    /// CSA2(DeepSeek-V4.1-Flash)的缓存跨层共享、算子按层读,两者没有相等关系 —— 它的 KV 闭式与窗口状态
+    /// 另有逐值单测(`dsv41_kv_is_shared_across_layers` / `dsv41_ced_replays_the_tail`)。
     #[test]
     fn every_builtin_model_closed_forms_match_operator_sums() {
         for m in models::all() {
@@ -3300,11 +3999,564 @@ mod tests {
                 .map(|op| op.weight_elems())
                 .sum();
             assert_eq!(weights, m.total_params(), "{}", m.name);
+            if m.csa2().is_some() {
+                continue;
+            }
             let kv: u64 = decode_ops(m, 2048, 256, 1)
                 .iter()
                 .map(|op| op.kv_elems(1))
                 .sum();
             assert_eq!(kv, m.kv_elems_per_seq(2048, 256), "{}", m.name);
         }
+    }
+
+    fn dsv41() -> &'static ModelConfig {
+        models::get("deepseek-ai/DeepSeek-V4.1-Flash").unwrap()
+    }
+
+    /// 参数量按张量形状逐项累加 = 551,880,228,864(官方「552B backbone」):注意力 126,615,552/层
+    /// = wq_a(1280·5120)+ wq_b(32768·1280)+ wkv(512·5120)+ wo_a(8192·4096)+ wo_b(5120·8192);
+    /// 压缩器 3 ×(wkv + wgate)+ 第 20 层 wkv,各加 indexer 键投影 wk(128·512);indexer 查询投影 4096·1280 +
+    /// 头权重 32·5120 × 8 层;MoE × 40;mHC × 40;Engram wkv 2 × 25600·6144;词嵌入 + lm_head。
+    /// Engram 哈希表(196,613,849,600)在主机内存,不进参数量。checkpoint 文本模型(逻辑元素 748,494,684,784,
+    /// 不含缩放)− 闭式 − 表 = 606,320:归一化 / 路由偏置 / sink / hc_base / q_weight,不计。
+    #[test]
+    fn dsv41_param_count_matches_checkpoint() {
+        let m = dsv41();
+        assert!(
+            m.mla.is_some()
+                && m.moe.is_some()
+                && m.sparse_attn.is_some()
+                && m.mhc.is_some()
+                && m.ced.is_some()
+                && m.engram.is_some()
+        );
+        assert!(m.hybrid.is_none() && m.residual.is_none() && m.ple.is_none());
+        assert_eq!(
+            m.total_params(),
+            2 * 129_280 * 5120
+                + 40 * 126_615_552
+                + 3 * (2 * 512 * 5120 + 128 * 512)
+                + (512 * 5120 + 128 * 512)
+                + 8 * (4096 * 1280 + 32 * 5120)
+                + 40 * ((384 * 3 * 2304 + 384 + 3 * 2304) * 5120)
+                + 40 * 2 * 24 * 4 * 5120
+                + 2 * 25_600 * 6144
+        );
+        assert_eq!(m.total_params(), 551_880_228_864);
+        assert_eq!(
+            748_494_684_784 - m.total_params() - m.engram.as_ref().unwrap().table_elems,
+            606_320
+        );
+        // TP 8:wq_a / wkv / 压缩器 / wk / Indexer q / 头权重 / 路由门 / mHC / Engram wkv 每卡复制,其余按 1/8
+        let weights8: u64 = prefill_ops(m, 8, 8)
+            .iter()
+            .map(|op| op.weight_elems())
+            .sum();
+        let replicated = 861_405_184;
+        assert_eq!(weights8, replicated + (m.total_params() - replicated) / 8);
+        assert_eq!(weights8, 69_738_758_144);
+        // 表常驻加速器时进参数量(TP 按行分片,每卡 ⌈元素数 / 8⌉)
+        let mut resident = *m;
+        resident.engram.as_mut().unwrap().on_host = false;
+        assert_eq!(resident.total_params(), 748_494_078_464);
+        assert_eq!(resident.engram_table_bytes_per_card(8), 202_758_032_400 / 8);
+        assert_eq!(m.engram_table_bytes_per_card(8), 0);
+    }
+
+    /// 每个解码步(batch 1)读到的权重 = 16,129,982,464 ≈ 官方「16B 激活」(含 lm_head、不含词嵌入查表);
+    /// prefill 每个 token 只跑编码器 20 层:7,577,960,448 ≈ 「8B」。
+    #[test]
+    fn dsv41_active_weights_match_8b_and_16b() {
+        let m = dsv41();
+        let active: u64 = decode_ops(m, 2048, 256, 1)
+            .iter()
+            .map(|op| op.weight_read_elems(1))
+            .sum();
+        assert_eq!(active, 16_129_982_464);
+        // 编码器一层(注意力 + 6 个路由专家 + 共享专家 + 路由 + mHC)+ 三个 Full 层的压缩器与 indexer 投影
+        let layer = 126_615_552 + (6 * 3 * 2304 + 384 + 3 * 2304) * 5120 + 2 * 24 * 4 * 5120;
+        assert_eq!(
+            20 * layer + 3 * (2 * 512 * 5120 + 128 * 512 + 4096 * 1280 + 32 * 5120),
+            7_577_960_448
+        );
+        assert_eq!(
+            active,
+            129_280 * 5120 + 40 * layer + 61_865_984 + 2 * 25_600 * 6144
+        );
+        // TP 8:复制部分整份读、其余读 1/8(专家按专家序号分片,均匀路由下每卡期望读到 6/8 个专家)
+        let active8: u64 = decode_ops(m, 2048, 256, 8)
+            .iter()
+            .map(|op| op.weight_read_elems(1))
+            .sum();
+        assert_eq!(active8, 2_769_977_344);
+        // 每卡读量在整机的 1/8 与 1/5 之间:复制部分(Engram wkv、路由门、wq_a / wkv、mHC、indexer 投影)占比不小
+        assert!(active8 * 8 > active && active8 * 5 < active);
+    }
+
+    /// KV 只在 4 个 KV 源层:3 × (512 + 128) ÷ 2 + 1 × (512 + 128) = 1,600 元素/token;按钉死的格式
+    /// (主 KV fp4 + 每 16 个元素 1 B 缩放、indexer 键 MXFP4)= 890 B/token,与论文一致,不随所选精度变。
+    /// 缓存跨层共享、算子按层读:闭式与逐算子读量没有相等关系。
+    #[test]
+    fn dsv41_kv_is_shared_across_layers() {
+        let m = dsv41();
+        assert_eq!(m.kv_elems_per_token(), 3 * (512 + 128) / 2 + (512 + 128));
+        assert_eq!(m.kv_elems_per_token(), 1_600);
+        assert_eq!(m.kv_bytes_per_token(Bits::Fp4), 890.0);
+        // 钉死的格式:选 bf16 / fp8 也是 890 B
+        assert_eq!(m.kv_bytes_per_token(Bits::Bf16), 890.0);
+        assert!(!m.formats(Bits::Bf16).is_uniform());
+        let (input, output) = (8192u64, 1024u64);
+        // 8K / 1K:3 × (4096 + 512) + 1 × (8192 + 1024) = 23,040 个条目 × 640 元素
+        assert_eq!(m.kv_elems_per_seq(input, output), 23_040 * 640);
+        assert_eq!(m.kv_elems_per_seq(input, output), 14_745_600);
+        assert_eq!(m.kv_bytes_per_card(input, output, 8, Bits::Fp8), 8_202_240);
+        assert_eq!(m.kv_bytes_per_card(input, output, 1, Bits::Fp8), 8_202_240);
+        for tp in [1u32, 2, 8] {
+            assert_eq!(
+                m.kv_elems_per_card(input, output, tp),
+                m.kv_elems_per_seq(input, output),
+                "tp {tp}"
+            );
+        }
+        // 逐算子读量:38 个带压缩 KV 的层 `Logit Pre` 各读 512 个压缩条目 × 512 元素(窗口全在输出段),
+        // `Logit Suf` 512 + 128 个;第 0 / 1 层只有窗口。indexer:Full 层对全部压缩位置打分、Reindex 层封顶 16,384
+        let dec = decode_ops(m, input, output, 1);
+        let sum_named = |name: &str| -> u64 {
+            dec.iter()
+                .filter(|o| o.name() == name)
+                .map(|o| o.kv_elems(1))
+                .sum()
+        };
+        assert_eq!(sum_named("Logit Pre"), 38 * 512 * 512);
+        assert_eq!(sum_named("Logit Suf"), 38 * 640 * 512 + 2 * 128 * 512);
+        assert_eq!(sum_named("Indexer Pre"), (3 * 4096 + 5 * 8192) * 128);
+        assert_eq!(sum_named("Indexer Suf"), (3 * 512 + 5 * 1024) * 128);
+        // 读量比缓存大得多(每个 Reuse 层都读同一份缓存)—— 所以 KV 闭式是唯一真源
+        let read: u64 = dec.iter().map(|o| o.kv_elems(1)).sum();
+        assert!(read > m.kv_elems_per_seq(input, output) * 2);
+    }
+
+    /// 层排布:KV 源 = 第 2 / 8 / 14 / 20 层,indexer 层 = 2 / 8 / 14 / 20 / 24 / 28 / 32 / 36,
+    /// 压缩比 0(第 0 / 1 层)/ 2(编码器)/ 1(解码器);Reindex 层(24 / 28 / 32 / 36)只在候选池里打分。
+    #[test]
+    fn dsv41_layer_layout() {
+        let m = dsv41();
+        let kv_layers: Vec<u64> = (0..40).filter(|&l| m.is_kv_source(l)).collect();
+        let index_layers: Vec<u64> = (0..40).filter(|&l| m.has_indexer(l)).collect();
+        let reindex: Vec<u64> = (0..40).filter(|&l| m.indexer_uses_candidates(l)).collect();
+        assert_eq!(kv_layers, [2, 8, 14, 20]);
+        assert_eq!(index_layers, [2, 8, 14, 20, 24, 28, 32, 36]);
+        assert_eq!(reindex, [24, 28, 32, 36]);
+        assert_eq!(m.indexer_layers(), 8);
+        let ratios: Vec<u64> = (0..40).map(|l| m.compress_ratio(l)).collect();
+        assert_eq!(&ratios[..2], &[0, 0]);
+        assert!(ratios[2..20].iter().all(|&r| r == 2));
+        assert!(ratios[20..].iter().all(|&r| r == 1));
+        assert!((0..20).all(|l| !m.is_decoder_layer(l)));
+        assert!((20..40).all(|l| m.is_decoder_layer(l)));
+        assert!((0..40).all(|l| m.is_full_attention_layer(l) && !m.is_dense_ffn_layer(l)));
+        // prefill 的层 token 数:解码器层封顶在 128(重放尾部),编码器层处理全部
+        assert_eq!(m.prefill_layer_tokens(19, 8192), 8192);
+        assert_eq!(m.prefill_layer_tokens(20, 8192), 128);
+        assert_eq!(m.prefill_layer_tokens(39, 8192), 128);
+        assert_eq!(m.prefill_layer_tokens(20, 100), 100);
+        assert_eq!(m.compress_cols(2), 1024);
+        assert_eq!(m.compress_cols(20), 512);
+        assert_eq!(m.compress_cols(3), 0);
+    }
+
+    /// CED:8K 提示时第 20 层(解码器)的投影 / 注意力 / FFN 只处理 128 个 token,
+    /// 但压缩器与 indexer 键处理全部 8192 个(全局 KV 由编码器输出投影而来)。
+    #[test]
+    fn dsv41_ced_replays_the_tail() {
+        let model = dsv41();
+        let pre = prefill_ops(model, 8192, 1);
+        let names: Vec<&str> = pre.iter().map(|o| o.name()).collect();
+        // 第 20 层是最后一个 `Compress`
+        let i = names.iter().rposition(|n| *n == "Compress").unwrap();
+        assert_eq!(
+            &names[i - 2..i + 5],
+            &[
+                "QKV down",
+                "Q up",
+                "Compress",
+                "Indexer k",
+                "Indexer q",
+                "Indexer",
+                "Logit"
+            ]
+        );
+        let gemm_n = |ops: &[Op], i: usize| -> (u64, u64, u64) {
+            let Op::Gemm { m, n, k, .. } = ops[i] else {
+                panic!("expected Gemm at {i}");
+            };
+            (m, n, k)
+        };
+        assert_eq!(gemm_n(&pre, i - 2), (1792 + 32, 128, 5120)); // 第 20 层自带 indexer:+32 列头权重
+        assert_eq!(gemm_n(&pre, i - 1), (32_768, 128, 1280));
+        assert_eq!(gemm_n(&pre, i), (512, 8192, 5120));
+        assert_eq!(gemm_n(&pre, i + 1), (128, 8192, 512));
+        assert_eq!(gemm_n(&pre, i + 2), (4096, 128, 1280));
+        let Op::Attn { m, n, d, h, .. } = pre[i + 3] else {
+            panic!("expected Indexer");
+        };
+        assert_eq!((m, n, d, h), (128, 8192, 128, 32));
+        let Op::Attn {
+            m, n, d, h, kv_dim, ..
+        } = pre[i + 4]
+        else {
+            panic!("expected Logit");
+        };
+        // 128 个查询,各读 512 个压缩条目(预算)+ 128 个窗口条目
+        assert_eq!((m, n, d, h, kv_dim), (128, 640, 512, 64, 512));
+        assert_eq!(gemm_n(&pre, i + 14), (5120, 128, 8192)); // OutProj b
+        assert_eq!(gemm_n(&pre, i + 18), (4608, 128, 5120)); // 共享专家 up+gate(FFN 也只处理 128 个)
+                                                             // 编码器层(第 19 层)处理全部 token
+        let j = names.iter().rposition(|n| *n == "QKV down").unwrap();
+        assert_eq!(gemm_n(&pre, j), (1792, 128, 5120));
+        assert_eq!(names.iter().filter(|n| **n == "Compress").count(), 4);
+        // 128 token 的提示:解码器层处理全部,与编码器相同
+        let short = prefill_ops(model, 128, 1);
+        assert!(short.iter().all(|op| match op {
+            Op::Gemm { n, .. } | Op::Attn { n, .. } => *n <= 256,
+            _ => true,
+        }));
+        // 算子数:每层 HC ×2 + QKV down + Q up + Logit + Attend + OutProj a ×8 + OutProj b + FFN ×4 = 19,
+        // Engram 层 +1,KV 源层 +4(Compress / Indexer k / Indexer q / Indexer),Reindex 层 +2
+        assert_eq!(pre.len(), 1 + 40 * 19 + 2 + 4 * 4 + 4 * 2 + 1);
+        assert_eq!(pre.len(), 788);
+        // decode:Logit / Attend 各两个窗口(+4),indexer 层多 Indexer q / Pre / Suf(+3),KV 源层再 +2,Engram +1
+        let dec = decode_ops(model, 2048, 256, 1);
+        assert_eq!(dec.len(), 40 * 21 + 2 + 8 * 3 + 4 * 2 + 1);
+        assert_eq!(dec.len(), 875);
+    }
+
+    /// 注意力窗口:每个查询读 min(上下文, 128) 个窗口条目 + 预算内的压缩条目(编码器 ⌈ctx/2⌉、解码器 ctx);
+    /// indexer 对全部压缩位置打分(解码器的 Reindex 层封顶在 16,384 个候选位置)。
+    #[test]
+    fn dsv41_attention_windows() {
+        let m = dsv41();
+        let n_of = |ops: &[Op], name: &str| -> Vec<u64> {
+            ops.iter()
+                .filter(|o| o.name() == name)
+                .map(|o| match o {
+                    Op::Attn { n, .. } => *n,
+                    _ => panic!("expected Attn {name}"),
+                })
+                .collect()
+        };
+        let pre = prefill_ops(m, 32_768, 1);
+        // 编码器:512 + 128;解码器(重放 128 个):512 + 128;第 0 / 1 层只有 128
+        let logit = n_of(&pre, "Logit");
+        assert_eq!(logit.len(), 40);
+        assert_eq!(&logit[..2], &[128, 128]);
+        assert!(logit[2..].iter().all(|&n| n == 640));
+        assert_eq!(n_of(&pre, "Attend"), logit);
+        // 1K 提示:第 0 层只有 128 个窗口条目;编码器 ⌈1000/2⌉ + 128;解码器重放 128 个查询、压缩条目封顶 512
+        let short = prefill_ops(m, 1000, 1);
+        assert_eq!(n_of(&short, "Logit")[0], 128);
+        assert_eq!(n_of(&short, "Logit")[2], 500 + 128);
+        assert_eq!(n_of(&short, "Logit")[20], 512 + 128);
+        // indexer:Full 层(2 / 8 / 14)对 ⌈32K/2⌉ = 16,384 个位置打分,第 20 层 32,768,Reindex 层封顶 16,384
+        let ix = n_of(&pre, "Indexer");
+        assert_eq!(
+            ix,
+            [16_384, 16_384, 16_384, 32_768, 16_384, 16_384, 16_384, 16_384]
+        );
+        // decode(32K 输入 + 1K 输出):窗口 128 个全在输出段 → Pre = 512, Suf = 512 + 128;第 0 / 1 层 Pre = 0
+        let dec = decode_ops(m, 32_768, 1024, 1);
+        let pre_n = n_of(&dec, "Logit Pre");
+        let suf_n = n_of(&dec, "Logit Suf");
+        assert_eq!((&pre_n[0], &pre_n[1], &pre_n[2]), (&0, &0, &512));
+        assert!(pre_n[2..].iter().all(|&n| n == 512));
+        assert_eq!((&suf_n[0], &suf_n[2]), (&128, &640));
+        assert!(suf_n[2..].iter().all(|&n| n == 640));
+        assert_eq!(n_of(&dec, "Attend Pre"), pre_n);
+        assert_eq!(n_of(&dec, "Attend Suf"), suf_n);
+        // 输出不足 128:窗口由输入段补齐(1000 输入 + 200 输出:Pre 窗口 0,压缩 500;Suf 窗口 128,压缩 100)
+        let mid = decode_ops(m, 1000, 200, 1);
+        assert_eq!(
+            (&n_of(&mid, "Logit Pre")[2], &n_of(&mid, "Logit Suf")[2]),
+            (&500, &228)
+        );
+        let early = decode_ops(m, 1000, 100, 1);
+        assert_eq!(
+            (&n_of(&early, "Logit Pre")[2], &n_of(&early, "Logit Suf")[2]),
+            (&528, &150)
+        );
+        // indexer 的打分位置不受预算限制,Pre / Suf 各按压缩比折算
+        let ix_pre = n_of(&dec, "Indexer Pre");
+        let ix_suf = n_of(&dec, "Indexer Suf");
+        assert_eq!(
+            ix_pre,
+            [16_384, 16_384, 16_384, 32_768, 16_384, 16_384, 16_384, 16_384]
+        );
+        assert_eq!(ix_suf, [512, 512, 512, 1024, 1024, 1024, 1024, 1024]);
+    }
+
+    /// 形状与 TP 分片:`QKV down`(1792,+32 头权重)、`Compress`、`Indexer k`、`Indexer q` 每卡复制;
+    /// `Q up` / `OutProj a` / `OutProj b` 按头(组)分片;没有 `KV up` 与稠密 `OutProj`。
+    #[test]
+    fn dsv41_shapes_shard_by_tp() {
+        let m = dsv41();
+        let gemm = |ops: &[Op], name: &str| -> (u64, u64, OpCategory, usize) {
+            let mut found = None;
+            let mut count = 0;
+            for o in ops.iter().filter(|o| o.name() == name) {
+                let Op::Gemm { m, k, cat, .. } = o else {
+                    panic!("expected Gemm {name}");
+                };
+                found = Some((*m, *k, *cat));
+                count += 1;
+            }
+            let (m, k, cat) = found.unwrap_or_else(|| panic!("missing {name}"));
+            (m, k, cat, count)
+        };
+        let (pre1, pre8) = (prefill_ops(m, 8, 1), prefill_ops(m, 8, 8));
+        assert_eq!(gemm(&pre1, "QKV down").0, 1792);
+        assert_eq!(gemm(&pre1, "QKV down").3, 40);
+        // 第 2 层(Full)的 QKV down 多 32 列头权重
+        let layer2: Vec<&Op> = pre1
+            .iter()
+            .skip_while(|o| o.name() != "Compress")
+            .take(6)
+            .collect();
+        assert_eq!(
+            layer2.iter().map(|o| o.name()).collect::<Vec<_>>(),
+            [
+                "Compress",
+                "Indexer k",
+                "Indexer q",
+                "Indexer",
+                "Logit",
+                "Attend"
+            ]
+        );
+        let down2 = pre1
+            .iter()
+            .take(pre1.iter().position(|o| o.name() == "Compress").unwrap())
+            .rfind(|o| o.name() == "QKV down")
+            .unwrap();
+        let Op::Gemm { m: m2, k: k2, .. } = down2 else {
+            panic!("expected Gemm");
+        };
+        assert_eq!((*m2, *k2), (1792 + 32, 5120));
+        assert_eq!(gemm(&pre1, "Q up"), (32_768, 1280, OpCategory::QKVO, 40));
+        assert_eq!(gemm(&pre8, "Q up"), (4096, 1280, OpCategory::QKVO, 40));
+        // 第 2 / 8 / 14 层 wkv + wgate(1024 列),第 20 层只有 wkv(512 列)
+        let compress: Vec<(u64, u64)> = pre1
+            .iter()
+            .filter(|o| o.name() == "Compress")
+            .map(|o| match o {
+                Op::Gemm { m, k, .. } => (*m, *k),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            compress,
+            [(1024, 5120), (1024, 5120), (1024, 5120), (512, 5120)]
+        );
+        assert_eq!(gemm(&pre8, "Compress"), (512, 5120, OpCategory::QKVO, 4));
+        assert_eq!(gemm(&pre1, "Indexer k"), (128, 512, OpCategory::QKVO, 4));
+        assert_eq!(gemm(&pre1, "Indexer q"), (4096, 1280, OpCategory::QKVO, 8));
+        assert_eq!(gemm(&pre8, "Indexer q"), (4096, 1280, OpCategory::QKVO, 8));
+        // 分组低秩输出:TP 1 每层 8 个 `OutProj a`(各 1024 × 4096)+ `OutProj b`(5120 × 8192);TP 8 每层 1 个,k = 1024
+        assert_eq!(
+            gemm(&pre1, "OutProj a"),
+            (1024, 4096, OpCategory::QKVO, 320)
+        );
+        assert_eq!(gemm(&pre8, "OutProj a"), (1024, 4096, OpCategory::QKVO, 40));
+        assert_eq!(gemm(&pre1, "OutProj b"), (5120, 8192, OpCategory::QKVO, 40));
+        assert_eq!(gemm(&pre8, "OutProj b"), (5120, 1024, OpCategory::QKVO, 40));
+        assert!(pre1
+            .iter()
+            .all(|o| !matches!(o.name(), "KV up" | "OutProj")));
+        let attn = |ops: &[Op], name: &str| {
+            let Op::Attn {
+                h,
+                d,
+                hkv,
+                kv_dim,
+                kind,
+                ..
+            } = ops.iter().find(|o| o.name() == name).unwrap()
+            else {
+                panic!("expected Attn {name}");
+            };
+            (*h, *d, *hkv, *kv_dim, matches!(kind, AttnKind::Logit))
+        };
+        assert_eq!(attn(&pre1, "Logit"), (64, 512, 1, 512, true));
+        assert_eq!(attn(&pre1, "Attend"), (64, 512, 1, 512, false));
+        assert_eq!(attn(&pre8, "Logit"), (8, 512, 1, 512, true));
+        assert_eq!(attn(&pre1, "Indexer"), (32, 128, 1, 128, true));
+        let experts = |ops: &[Op]| {
+            let Op::Experts { dim, n, .. } = ops.iter().find(|o| o.name() == "experts").unwrap()
+            else {
+                panic!("expected Experts");
+            };
+            (*dim, *n)
+        };
+        assert_eq!(experts(&pre1), (2304, 8));
+        assert_eq!(experts(&pre8), (288, 8));
+        assert_eq!(gemm(&pre1, "router"), (384, 5120, OpCategory::FFN, 40));
+        assert_eq!(
+            gemm(&pre1, "HC attn"),
+            (24, 20_480, OpCategory::Residual, 40)
+        );
+        // TP 8 的 AR 按层 token 数(8K 提示:编码器层 8192、第 20 层起 128 个),Engram AR 6144 元素 / token
+        let pre8k = prefill_ops(m, 8192, 8);
+        let ars: Vec<u64> = pre8k
+            .iter()
+            .filter(|o| o.name() == "MHA AR")
+            .map(|o| match o {
+                Op::Sync { elems, .. } => *elems,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ars.len(), 40);
+        assert!(
+            ars[..20].iter().all(|&e| e == 8192 * 5120)
+                && ars[20..].iter().all(|&e| e == 128 * 5120)
+        );
+        assert_eq!(pre8k.iter().filter(|o| o.name() == "Engram AR").count(), 2);
+    }
+
+    /// 混合精度:路由专家钉在 MXFP4(543.58B 元素 → 288.78 GB,不随所选精度变),其余按所选精度;
+    /// 算力折算只有专家按 fp4(0.25×),注意力的 FP4 KV 只影响字节。
+    #[test]
+    fn dsv41_pinned_formats() {
+        let m = dsv41();
+        let f8 = m.formats(Bits::Fp8);
+        assert_eq!(f8.experts, Format::mx(Bits::Fp4));
+        assert_eq!(
+            f8.kv,
+            Format {
+                bits: Bits::Fp4,
+                scale_block: 16
+            }
+        );
+        assert!(!f8.is_uniform());
+        assert!(models::get("zai-org/GLM-5.3")
+            .unwrap()
+            .formats(Bits::Fp8)
+            .is_uniform());
+        let pre = prefill_ops(m, 8, 1);
+        let e = pre.iter().find(|o| o.name() == "experts").unwrap();
+        let per_layer = 384 * 3 * 2304 * 5120u64;
+        assert_eq!(e.weight_elems(), per_layer);
+        // 每卡权重字节:专家 17/32 B/元素,其余 1 B(fp8)
+        let weights8 = {
+            let ops = prefill_ops(m, 8, 8);
+            let dense: u64 = ops
+                .iter()
+                .filter(|o| !matches!(o, Op::Experts { .. }))
+                .map(|o| o.weight_elems())
+                .sum();
+            let experts: u64 = ops
+                .iter()
+                .filter(|o| matches!(o, Op::Experts { .. }))
+                .map(|o| o.weight_elems())
+                .sum();
+            Format::plain(Bits::Fp8).mem_bytes(dense) + Format::mx(Bits::Fp4).mem_bytes(experts)
+        };
+        // 专家 543.58B / 8 = 36.10 GB;每卡合计 37.89 GB = 35.29 GiB(H100 80 GB 放得下)
+        assert_eq!(
+            Format::mx(Bits::Fp4).mem_bytes(40 * per_layer),
+            288_777_830_400
+        );
+        assert_eq!(weights8, 37_888_262_144);
+        // 全部张量的字节数:experts 的 w 按 17/32,a / o 按 fp8
+        let t = e.tensors(1);
+        assert_eq!(
+            e.total_bytes_with(1, &f8),
+            t.a + Format::mx(Bits::Fp4).mem_bytes(t.w) + t.o
+        );
+        // prefill 的 experts:全部张量都在片外(ALL_OFF)
+        assert_eq!(
+            e.offchip_bytes_with(1, &f8),
+            t.a + Format::mx(Bits::Fp4).mem_bytes(t.w) + t.o
+        );
+        // decode 的 experts:a / o 在片上,只有权重出片外
+        let e_dec = decode_ops(m, 8, 8, 1)
+            .into_iter()
+            .find(|o| o.name() == "experts")
+            .unwrap();
+        assert_eq!(
+            e_dec.offchip_bytes_with(1, &f8),
+            Format::mx(Bits::Fp4).mem_bytes(e_dec.tensors(1).w)
+        );
+        // Logit 的 KV 读入按 9/16 B/元素;算力仍按 fp8
+        let logit = prefill_ops(m, 8, 8)
+            .into_iter()
+            .find(|o| o.name() == "Logit")
+            .unwrap();
+        let lt = logit.tensors(1);
+        assert_eq!(
+            logit.offchip_bytes_with(1, &f8),
+            f8.kv.mem_bytes(lt.w) + f8.dense.mem_bytes(lt.a)
+        );
+        let sys = crate::npu::systems::get("H100_GPU").unwrap();
+        let c = crate::roofline::cost_with(&logit, &sys, &f8, 1, 0.0);
+        let c_uniform =
+            crate::roofline::cost_with(&logit, &sys, &Formats::uniform(Bits::Fp8), 1, 0.0);
+        assert!((c.compute_s - c_uniform.compute_s).abs() < c.compute_s * 1e-9);
+        let ec = crate::roofline::cost_with(e, &sys, &f8, 1, 0.0);
+        let ec8 = crate::roofline::cost_with(e, &sys, &Formats::uniform(Bits::Fp8), 1, 0.0);
+        assert!((ec8.compute_s - 2.0 * ec.compute_s).abs() < ec.compute_s * 1e-9);
+    }
+
+    /// Engram:第 1 / 14 层各一个每卡复制的 `Engram wkv`(25,600 × 6144),查表后的行在 TP 下 all-reduce;
+    /// 哈希表在主机(202.76 GB,按 FP8 + 缩放,不随所选精度变);滑动窗口环形缓存是常驻状态(1.41 MiB / 序列)。
+    #[test]
+    fn dsv41_engram_window_state_and_host_table() {
+        let m = dsv41();
+        let pre = prefill_ops(m, 8, 1);
+        let wkv: Vec<_> = pre.iter().filter(|o| o.name() == "Engram wkv").collect();
+        assert_eq!(wkv.len(), 2);
+        for o in wkv {
+            let Op::Gemm { m, n, k, cat, .. } = o else {
+                panic!("expected Gemm");
+            };
+            assert_eq!((*m, *n, *k), (25_600, 8, 6144));
+            assert_eq!(*cat, OpCategory::FFN);
+        }
+        // 层内位置:第 1 层以 Engram wkv 开头(Embedding 之后、HC attn 之前)
+        let names: Vec<&str> = pre.iter().map(|o| o.name()).collect();
+        assert_eq!(names[20], "Engram wkv");
+        assert_eq!(names[21], "HC attn");
+        // TP 1 没有 Engram AR;TP 8 每个 Engram 层一次,6144 元素 / token
+        assert!(pre.iter().all(|o| o.name() != "Engram AR"));
+        let pre8 = prefill_ops(m, 8, 8);
+        let ars: Vec<u64> = pre8
+            .iter()
+            .filter(|o| o.name() == "Engram AR")
+            .map(|o| match o {
+                Op::Sync { elems, .. } => *elems,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ars, [8 * 6144, 8 * 6144]);
+        assert_eq!(
+            decode_ops(m, 8, 8, 8)
+                .iter()
+                .filter(|o| o.name() == "Engram AR")
+                .count(),
+            2
+        );
+        // 主机表:FP8 + 每 32 个元素 1 B 缩放,不随所选精度变;Qwen4 的 n-gram 表仍按所选精度
+        assert_eq!(m.host_weight_bytes(Bits::Fp8), 202_758_032_400);
+        assert_eq!(m.host_weight_bytes(Bits::Bf16), 202_758_032_400);
+        assert_eq!(m.host_weight_elems, 0);
+        let q4 = models::get("Qwen/Qwen4-35B-A3B").unwrap();
+        assert_eq!(q4.host_weight_bytes(Bits::Bf16), 40_960_917_504);
+        // 滑动窗口:40 层 × 128 × 512 元素,按 KV 格式 1.41 MiB(官方 FP8 是 2.5 MiB)
+        assert_eq!(m.window_state_elems(), 40 * 128 * 512);
+        assert_eq!(m.state_bytes_per_seq(Bits::Fp8), 1_474_560);
+        assert_eq!(m.state_bytes_per_seq(Bits::Bf16), 1_474_560);
+        assert_eq!(
+            models::get("zai-org/GLM-5.3").unwrap().window_state_elems(),
+            0
+        );
     }
 }
