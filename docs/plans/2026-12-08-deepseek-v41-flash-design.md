@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash:CED 编码器-解码器 + CSA2 压缩稀疏注意力 + Engram 记忆 + mHC — 设计文档
 
 日期:2026-12-08
-状态:已与用户确认(完整建模;8×H100 TP 8 一对预设;Engram 表放主机内存),实施中
+状态:已与用户确认(完整建模;8×H100 TP 8 一对预设;Engram 表放主机内存),已实施(§7.2 分析结论、§8 实施偏差)
 范围:`analyzer`(`units.rs` 新增 `Format`;`ops.rs` 的流量 / `roofline.rs` 的计时多一个按张量角色取精度的入口;`model.rs` / `analyze.rs`;`ops.rs` 的 `Op` 枚举不变)、`web`(`panels.rs` 概要、`summary.rs`、`presets.rs`、`editors.rs`)、两份 README
 分支:`feat/dsv41-flash`(从 `main` 706a04c 起)
 
@@ -34,7 +34,7 @@
 checkpoint 文本模型(逻辑元素,不含缩放)− 闭式 = **606,320**(归一化 / 路由偏置 / sink / `hc_base` / `q_weight`,< 0.0001%)。
 
 每个 token 读到的权重:**decode 16,129,982,464**(含 lm_head 0.66B、不含词嵌入查表;官方「16B」);
-**prefill 7,579,308,608**(编码器 20 层;第 20 层的全局 KV 投影另 2.69M;官方「8B」)。
+**prefill 7,577,960,448**(编码器 20 层的注意力 + MoE + mHC,另加第 2 / 8 / 14 层的压缩器与 indexer 投影;官方「8B」)。
 
 **混合精度**:路由专家 MXFP4(543.58B 元素 → 271.8 GB + 缩放 E8M0 每 32 个元素 1 B → 17.0 GB = **288.8 GB**);
 Engram 表 FP8 + 每 32 个元素 1 B 缩放 → **202.8 GB**;注意力 / 共享专家 / 路由门 / Engram `wkv` FP8 5.1B;词嵌入 + lm_head 1.32B BF16;
@@ -46,9 +46,9 @@ indexer 键 = 3 × 128 ÷ 2 + 128 = 320 个;合计 **1,600 个元素 / token**�
 每层另有一个 128 token 的滑动窗口环形缓存:40 × 128 × 512 = **2,621,440 个元素 / 序列**(不随上下文增长;
 官方 FP8 → 2.5 MiB,本工具按 KV 格式 → 1.41 MiB)。
 
-**TP 8 · fp8(专家固定 FP4)每卡权重** = 专家 288.8 / 8 = 36.10 GB + 共享专家 0.18 + 注意力 / 路由门 1.05
-(复制部分 0.46 + 分片部分 0.59)+ mHC 0.04 + Engram `wkv` 0.31 + 词嵌入 / lm_head 0.17 = **39.07 GB(36.39 GiB)**
-—— Engram 表在主机;若常驻则 64.42 GB(59.99 GiB)。H100 80 GB 两种都放得下。
+**TP 8 · fp8(专家固定 FP4)每卡权重** = 专家 288.8 / 8 = 36.10 GB + 其余 1.79 GB(每卡复制的 0.86 GB:wq_a / wkv /
+压缩器 / indexer 投影 / 路由门 / mHC / Engram `wkv`;分片的 0.93 GB:wq_b / wo_a / wo_b / 共享专家 / 词嵌入 / lm_head)
+= **37.89 GB(35.29 GiB)** —— Engram 表在主机;若常驻则 64.42 GB(59.99 GiB)。H100 80 GB 两种都放得下。
 
 ## 2. 数据模型
 
@@ -162,35 +162,36 @@ CausalEncoderDecoder { decoder_layers: u64, replay_tokens: u64 }   // V4.1:20、
 
 ## 6. UI
 
-- 模型概要:参数量 `551.88 G`(表在主机;常驻则 `748.49 G`)、`KV / token` `890 B`(fp4 口径;bf16 下 `3.13 KiB`)、
+- 模型概要:参数量 `551.88 G`(表在主机;常驻则 `748.49 G`)、`KV / token` `890 B`(钉死的 fp4 口径;选 bf16 也是 890 B)、
   `注意力` → `MLA 秩 1280/512`(title:64 头 × 512,键与值都是 512 维潜向量,没有 KV 升维;输出投影 8 组 × 1024 的低秩)、
   **新增 `层排布` → `编码 20 / 解码 20`**(CED;title 写明 prefill 只跑编码器、解码器重放最后 128 个 token)、
   `状态 / 序列` → `1.41 MiB`(滑动窗口环形缓存;title 改成按模型描述)、`专家` → `384 × top-6 + 1`(title 注明路由专家固定 MXFP4)、
   `激活权重 / token`(每卡)、`稀疏注意力` → `128 窗 + 512 条`(title:压缩 KV 与 indexer 键只在第 2 / 8 / 14 / 20 层生成、跨层共享,
   Reindex 层只在 16,384 个候选位置里打分)、`残差` → `mHC 4 流`、`indexer 层` → `8 / 40`、`每卡权重`、`主机内存` → `188.8 GiB`(Engram 表)。
   值一律保持短(侧栏 264 px,阈值 1.5 行)。
-- 摘要文本:`状态` 一行的说明按模型改(没有线性层时写「滑动窗口环形缓存」);新增一行 `格式`(有钉死格式时):
-  「格式    路由专家 fp4 · KV fp4(固定;其余按所选精度)」。
+- 摘要文本:`状态` 一行的说明按模型改(没有线性层时写「滑动窗口环形缓存」);`主机` 一行按模型写表的名字
+  (Engram 哈希表 / n-gram 嵌入表);新增一行 `格式`(有钉死格式时):
+  「格式    路由专家 / KV 缓存 钉在 checkpoint 格式(不随所选精度);其余按所选精度」。
 - 自定义模型编辑器的「沿用起点模型」提示:补 CED、CSA2(压缩比 / 层表 / 候选池)、分组低秩输出、Engram 与钉死的格式。
 - 预设(待确认):`DS-V4.1 8卡`(8K 输入 + 1K 输出)与 `DS-V4.1 32K`,8×H100 · fp8 · TP 8 · batch 1;标签短写是因为全称会把 chip 撑成两行。
 
 ## 7. 验证
 
 - `model.rs` 单测(逐值):闭式参数量 = 551,880,228,864(主机表)/ 748,494,078,464(常驻),「checkpoint − 闭式 = 606,320」写进注释;
-  每步激活权重(TP = 1)= 16,129,982,464;prefill 编码器每 token 7,579,308,608;KV = 1,600 元素 / token、fp4 格式 890.0 B、bf16 3,200 B;
+  每步激活权重(TP = 1)= 16,129,982,464;prefill 编码器每 token 7,577,960,448;KV = 1,600 元素 / token、fp4 格式 890.0 B(bf16 也是 890.0 B:钉死);
   `kv_elems_per_seq(8192, 1024)` = 23,040 个条目 × 640 = 14,745,600;窗口状态 = 40 × 128 × 512 元素;层排布(kv 源 = 2 / 8 / 14 / 20,
   indexer 层 = 2 / 8 / 14 / 20 / 24 / 28 / 32 / 36,压缩比 0 / 2 / 1);算子序列与计数(逐层型);各投影在 TP 1 / 8 下的 (m, k);
   CED:8K 时解码器层 n = 128 而第 20 层 `Compress` n = 8192,128 token 的提示两者相等;`Indexer` 的 n(Full:⌈S/2⌉ 与 S;Reindex:封顶 16,384);
   `Logit` 的 n(编码器 640、解码器 640、SWA-only 128);`Format::bytes_ratio`(fp4+32 = 17/32、fp4+16 = 9/16、fp8+32 = 33/32);
   常驻权重(TP=1)= 参数量;TP 8 每卡 = 复制部分 + 其余 ÷ 8;`experts` 的字节数 = 543,581,798,400 × 17/32;
   现有模型不变(`every_builtin_model_closed_forms_match_operator_sums`)。
-- `analyze.rs`:8×H100 · fp8 · TP 8 · 8K/1K 的报告(每卡权重 ≈ 36.39 GiB、KV、状态、激活权重逐值);
+- `analyze.rs`:8×H100 · fp8 · TP 8 · 8K/1K 的报告(每卡权重 37,888,262,144 B = 35.29 GiB、KV、状态、激活权重逐值);
   `Logit Pre` 的片外流量按 `kv_format`、`experts` 的 MACs 按 fp4 折算;32K 上下文 TPOT 几乎不涨;
   非法字段(`csa2` 不配 `mla`、`kv_layers` 越界或不是 `index_layers` 的子集、`tp > out_groups`、`candidates` 在 0 与预算之间、
   `ced.replay_tokens = 0`)被拒绝且文案是中文;parity 与现有模型的报告逐位不变。
 - `web`:`inherited_features` 列出 CED / CSA2 / Engram;摘要含「格式」行;预设测试。
 - fmt / clippy(host + wasm32)零警告、`cargo test`、release 构建(根路径与 `/Analyzer/`)、Playwright 全量(写死的模型数 / 预设数同步),
-  侧栏截图确认不折行。
+  侧栏截图确认不折行。—— 全部通过,见 §8。
 
 ## 7.1 公开实测锚点(2026-12-08 抓取)
 
@@ -205,3 +206,43 @@ CausalEncoderDecoder { decoder_layers: u64, replay_tokens: u64 }   // V4.1:20、
 
 对照口径:SGLang 的 TPOT 含 DSpark(每步 5 个草稿 token、接受长度取决于负载),本工具不含投机;H200 在硬件表里用 GH200 近似
 (同 HBM3e 4.8 TB/s、同 FP8 算力,144 GiB 对 141 GB)。
+
+## 7.2 分析结论(8×H100 · fp8 · TP 8)
+
+- **8K / 1K、batch 1**:TTFT 34.9 ms、TPOT 2.20 ms、455 tok/s;每卡 35.30 GiB(权重 35.29 GiB / 状态 1.41 MiB / KV 7.82 MiB),
+  主机 188.83 GiB(Engram 表),每步读 2.12 GiB。
+- **decode**:通信 69%(80 次 AllReduce 各 761 µs —— 每层注意力块与 MLP 块各一次;每卡复制的 indexer 与 Engram wkv 不引入
+  额外的 score / 表 通信,Engram AR 只有 38 µs × 2)、路由专家 7%(每步 564 MB MXFP4)、`QKV down` 4.6%、`Engram wkv` 3.9%。
+  TP 8 把 288.8 GB 的专家切到每卡 36 GB,代价是每层两次 AR —— 与 GLM-5.3-Flash 同一个格局。
+- **prefill**:路由专家 34.5%(12 ms,读 40.9 GiB:编码器每层 8192 token 命中全部 384 个专家的 1/8 切片)、通信 22%
+  (AR 2 × 3.85 ms + Head AG 1.9 ms)、`Engram wkv` 7.5%、mHC 投影 5.4%、`QKV down` 4.5%;indexer 只有 0.4%。
+- **长上下文**:32K → TTFT 111 ms、TPOT 2.20 ms(KV 28.68 MiB);256K → TTFT 1.18 s 里 indexer 36%、TPOT 2.21 ms(KV 约 0.22 GiB)
+  —— 每 token 890 B 的 KV 加上 512 条的预算封顶,decode 几乎不随上下文变。
+- **batch 256**:13.7 ms/步、18,716 tok/s(decode 里专家 71%:384 个专家全被命中,每卡读 36 GB)。
+- **bf16**:TTFT 58.9 ms、TPOT 2.67 ms、36.96 GiB —— 只有非专家、非 KV 的 1.79 GB 翻倍,专家与 KV 钉死。
+- **放不放得下**:TP 4 69.78 GiB 放得下,TP 2 138.75 GiB 放不下(每卡复制部分 0.86 GB 不随 TP 缩小)。
+- **对照公开实测**:SGLang 8×H200 1P1D(decode TP4 / DP4 / EP4 + DSpark)的 TPOT 2.27–3.17 ms/token 与本工具 2.20 ms(TP 8、
+  无投机)同一量级;它的 TTFT 6,245 ms 是 65K 输入、50% 共享前缀、并发 4、8K 分块的端到端数字,本工具单请求 65K / 512 在
+  8×GH200 上 156 ms(不建分块、PD 分离与排队);它的 prefill profile 里 indexer 占 39%,本工具 8–12%(65K)—— 候选块选择、
+  top-k 排序与内核开销不在模型里。vLLM recipe(H200 TP4,Engram `cpu_offload`)每卡常驻 81.2 GiB,本工具 TP 4 在 GH200 上
+  69.8 GiB:差值是本工具不计的 DSpark 草稿头 / 视觉塔 / 块缩放 / BF16 张量。
+
+## 8. 实施偏差(相对 §1–§6)
+
+1. **prefill 每 token 激活 = 7,577,960,448**(§1 的 7,579,308,608 多算了 1.35M):闭式 = 20 × (126,615,552 + FFN 13,626,900,480
+   + mHC 983,040) + 3 × (压缩器 5,242,880 + indexer `wk` 65,536 + `wq_b` 5,242,880 + 头权重 163,840)。
+2. **TP 8 每卡权重 = 37,888,262,144 B = 35.29 GiB**(§1 估的 39.07 GB 把词嵌入 / lm_head 按 bf16 算了;本工具全部按所选精度)。
+3. **算子数(TP 1)**:prefill 788、decode 875 —— 每层基础 19 / 21 个(HC ×2、QKV down、Q up、Logit[Pre / Suf]、Attend[Pre / Suf]、
+   OutProj a 按组 8 个、OutProj b、FFN ×4;TP > 1 时 OutProj a 每卡 ⌈8/tp⌉ 个,再加 MHA AR / FFN AR),
+   KV 源层 +4 / +5(Compress、Indexer k、Indexer q、Indexer[Pre / Suf]),Reindex 层 +2 / +3,Engram 层 +1(TP > 1 再 +1 个 AR),首尾各 +1。
+4. **`Indexer` 的键读入按 `kv_format`(fp4 + 1/16)而不是 `key_format`(MXFP4,1/32)**:流量口径统一走 `kv_format`,
+   `key_format` 只用于容量闭式(890 B 里的 170 B);两者差 6%,只影响一个占总时间 < 1% 的流。
+5. **`Format::label()`** 统一后缀「+缩放」(`fp4+缩放`),块大小写进 title / README;设计稿里的 `fp4+mx` 对 1/16 的主 KV 不准确。
+6. **摘要的「格式」行**最终是「路由专家 / KV 缓存 钉在 checkpoint 格式(不随所选精度);其余按所选精度」(§6 的草案更短);
+   **「主机」行**按模型写表名(Engram 哈希表 / n-gram 嵌入表),不再写「n-gram 表等」。
+7. **README 目录守卫**:KV/token 不足 1 KiB 的模型按字节写(`890 B`),守卫按同一规则生成期望值。
+8. **预设 chip** 标签「DS-V4.1 8卡」「DS-V4.1 32K」单行(18 个 chip 都是 28 px)。
+9. **体积**:release WASM 518,195 B(上一版 500,180 B,+3.6%),仍在 1 MB 门槛内。
+10. **验证**:fmt / clippy(host + wasm32,`-D warnings`)零警告;workspace 测试 213 项(analyzer 135 + parity 1 + 目录守卫 4 + web 73;
+    parity 28 组不动,现有 15 个模型的数字逐位不变);release 构建根路径与 `/Analyzer/` 各跑一遍浏览器验收:
+    新增 `check_v41.cjs` 47/47,原有 37 + 18 + 32 + 24 + 32 + 46 项不回归。

@@ -1027,3 +1027,38 @@ NoPE;Q 秩 1536、KV 秩 512、nope / v 各 256、64 头)带 DSA(indexer 32 头 
   (indexer 占 prefill 39%);batch 256 → 13,633 tok/s;bf16 TP 8 刚好放下(73.43 GiB);
   对照 SGLang cookbook(8×H100 TP8/EP8 + MTP)每步 13.1 ms,是本工具的 5.5 倍。
 
+## 2026-12-08 DeepSeek-V4.1-Flash:CED 编码器-解码器 + CSA2 压缩稀疏注意力 + 分层 indexer + Engram + mHC + 钉死的格式
+
+用户「继续增加deepseek-4.1-flash 模型」。查到是 `deepseek-ai/DeepSeek-V4.1-Flash`(`model_type deepseek_v41`,官方口径
+552B backbone + 196B Engram memory、8B prefill / 16B decode 激活):40 层因果编码器-解码器(前 20 层编码器、后 20 层解码器,
+prefill 只跑编码器,解码器只重放最后 128 个 token);每层是没有 `kv_b` 的 MLA(Q 秩 1280、KV 秩 512、64 头 × 512,RoPE 在潜向量
+末 64 维)+ 分组低秩输出投影(8 组 × 1024);CSA2:注意力读 128 token 滑动窗口 + 512 条压缩条目,压缩 KV 与 indexer 键只在
+第 2 / 8 / 14 / 20 层生成、40 层共享(编码器压缩比 2、解码器 1),indexer 在 8 层运行、Reindex 层只在 16,384 个候选位置里打分
+→ 全局 KV 每 token 1,600 个元素;全部 40 层 MoE(384 专家 top-6 + 1 共享,中间维 2304)+ mHC 4 流;Engram 在第 1 / 14 层
+(196.6B 条目的 FP8 哈希表,查 6144 条 / token,`wkv [25600, 6144]` 每卡复制)。按 safetensors 形状逐项求和 = 551,880,228,864,
+加两张表 = 748,494,078,464,与 checkpoint 文本模型只差 606,320(归一化 / 路由偏置)。
+**混合精度**:路由专家是 MXFP4(QAT 训练出来的格式)、主 KV 是 FP4 + 每 16 个元素 1 B 缩放、indexer 键 MXFP4 → 890 B/token
+(与论文一致),不随所选精度变。用户选「完整建模」+「8×H100 一对预设」+「Engram 表放主机内存」。设计文档
+`docs/plans/2026-12-08-deepseek-v41-flash-design.md`(§7.1 公开实测锚点、§7.2 分析结论、§8 实施偏差),分支 `feat/dsv41-flash`(基于 `main`)。
+
+- analyzer:`units.rs` 新增 `Format { bits, scale_block }`(有理数字节比:fp4 + 32 → 17/32、fp4 + 16 → 9/16)与
+  `Formats { dense, experts, kv }`;`Op::offchip_bytes_with / total_bytes_with`、`roofline::cost_with`(只有 `Experts` 的算力按
+  专家格式折算,`Attn` 的算力跟所选精度),旧签名是三个角色同一精度的薄封装 → parity 28 组与现有 15 个模型逐位不变。
+  数据模型:`MlaAttn { kv_up, out_rank, out_groups }`、`SparseAttn { window, csa2 }`、`Csa2`、`CausalEncoderDecoder`、
+  `EngramConfig`、`MoeConfig.expert_format`、`Indexer.key_format`、`ModelConfig::formats(bits)` 是格式唯一真源。
+  新算子:`Compress`、`Indexer k`、`Indexer q`、`OutProj a`(每组一个 GEMM)/ `OutProj b`、`Engram AR`、`Engram wkv`;
+  滑动窗口环形缓存按状态计(不随上下文增长);KV 闭式按 KV 源层 × 压缩比。`validate` 查分组输出 / TP、csa2 层表与候选池、
+  ced、engram 字段。
+- 模型表加 `deepseek-ai/DeepSeek-V4.1-Flash`(551,880,228,864 参数、16,129,982,464 激活、890 B KV/token、1.41 MiB 状态 / 序列、
+  主机 202,758,032,400 B)。
+- UI:概要加「层排布 编码 20 / 解码 20」「主机内存 188.83 GiB」「indexer 层 8 / 40」,稀疏注意力「128 窗 + 512 条」,
+  KV / 专家 的 title 注明钉死的 checkpoint 格式;摘要新增「格式」行、「主机」行按模型写表名;预设「DS-V4.1 8卡」
+  「DS-V4.1 32K」(8×H100 · fp8 · TP 8,共 18);自定义编辑器提示 CED / CSA2 / 分组低秩 / Engram / 钉死的格式。
+- README(两份):目录 15 行、脚注 ⁷、预设 18 个、精度一节说明钉死的格式、建模假设加 5 行(CED / 没有 kv_b 的 MLA /
+  CSA2 + 分层 indexer / 钉死的格式 / Engram);目录守卫对 KV 不足 1 KiB 的模型按字节写(890 B)。
+- 验证:workspace 测试 213 项(parity 28 组不动);clippy host + wasm32 零警告;release WASM 518,195 B(+3.6%);
+  浏览器验收新增 V4.1 47/47(根路径与 `/Analyzer/`),Flash 46 / GLM 32 / Qwen4 24 / 混合 32 / 原有 37 + 18 项不回归。
+- 分析结论(8×H100 fp8 TP8):8K/1K、batch 1 → TTFT 34.9 ms、TPOT 2.20 ms、455 tok/s、35.30 GiB(主机 188.83 GiB);
+  decode 里通信 69%(80 次 AR),prefill 里路由专家 34.5%(MXFP4 40.9 GiB)、通信 22%;32K → TPOT 2.20 ms(几乎不涨),
+  256K → TTFT 1.18 s 里 indexer 36%;batch 256 → 18,716 tok/s;bf16 → TPOT 2.67 ms、36.96 GiB(专家与 KV 不翻倍);
+  TP 4 放得下(69.78 GiB)、TP 2 放不下;对照 SGLang 8×H200 1P1D 的 TPOT 2.27–3.17 ms(含 DSpark)同一量级。
