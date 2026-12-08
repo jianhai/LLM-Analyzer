@@ -571,7 +571,10 @@ pub mod models {
         ),
         cfg("Qwen/Qwen2.5-7B", 152064, 3584, 18944, 2, 28, 28, 4, 128),
         cfg("Qwen/Qwen2.5-14B", 152064, 5120, 13824, 2, 48, 40, 8, 128),
-        cfg("Qwen/Qwen2.5-32B", 152064, 5120, 27648, 2, 64, 64, 8, 128),
+        // 官方 config.json:hidden 5120、**40 个头**(head_dim 未写,5120 / 40 = 128)、8 个 KV 头、
+        // 中间维 27648、64 层。曾经误写成 64 个头(参数量多算 2.01B、TTFT 偏高 2–27%),
+        // 2026-12-08 与 GenZ 目录交叉验证时发现 —— GenZ parity 矩阵不含这个模型,没测出来。
+        cfg("Qwen/Qwen2.5-32B", 152064, 5120, 27648, 2, 64, 40, 8, 128),
         // 混合注意力:64 层 = 48 × Gated DeltaNet + 16 × 带输出门的全注意力(每 4 层一个)。
         // 官方 config.json:hidden 5120、Df 17408、H 24 / Hkv 4 / Dq 256、V 248320、
         // full_attention_interval 4、attn_output_gate、linear 16 键头 × 128 / 48 值头 × 128、
@@ -4008,6 +4011,37 @@ mod tests {
                 .sum();
             assert_eq!(kv, m.kv_elems_per_seq(2048, 256), "{}", m.name);
         }
+    }
+
+    /// Qwen2.5-32B 的官方 config.json:40 个头 × 128(head_dim 未显式给出)、8 个 KV 头、隐维 5120、
+    /// 中间维 27648、64 层、词表 152064 —— 曾误写成 64 个头(多算 2.01B 参数),由交叉验证发现。
+    #[test]
+    fn qwen25_32b_matches_official_config() {
+        let m = models::get("Qwen/Qwen2.5-32B").unwrap();
+        assert_eq!(
+            (m.hidden_size, m.num_attention_heads, m.head_dim),
+            (5120, 40, 128)
+        );
+        assert_eq!(
+            m.hidden_size,
+            m.num_attention_heads * m.head_dim,
+            "隐维必须恰为 头数 × head_dim"
+        );
+        assert_eq!(
+            (
+                m.num_key_value_heads,
+                m.intermediate_size,
+                m.num_decoder_layers,
+                m.vocab_size
+            ),
+            (8, 27648, 64, 152_064)
+        );
+        // 注意力投影:q / o 各 5120 × 5120,k / v 各 5120 × 1024;FFN 3 × 5120 × 27648;词嵌入 + lm_head 各 152064 × 5120
+        let layer = 2 * 5120 * 5120 + 2 * 5120 * 1024 + 3 * 5120 * 27648;
+        assert_eq!(m.total_params(), 2 * 152_064 * 5120 + 64 * layer);
+        assert_eq!(m.total_params(), 32_762_757_120);
+        // KV / token 与头数无关:64 层 × 8 个 KV 头 × 128 × 2 × 2 B = 256 KiB
+        assert_eq!(m.kv_bytes_per_token(Bits::Bf16), 262_144.0);
     }
 
     fn dsv41() -> &'static ModelConfig {

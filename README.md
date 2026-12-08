@@ -261,7 +261,7 @@ attention + NoPE MLA/DSA + MoE + mHC residual) **+ 1 CED / CSA2 / Engram model**
 | **Alibaba · Qwen 2.5** | | | | | | |
 | Qwen 2.5 7B | 7.6 B | 28 | 3584 | 28 / 4 | 18944 | 56 KiB |
 | Qwen 2.5 14B | 14.8 B | 48 | 5120 | 40 / 8 | 13824 | 192 KiB |
-| Qwen 2.5 32B | 34.8 B | 64 | 5120 | 64 / 8 | 27648 | 256 KiB |
+| Qwen 2.5 32B | 32.8 B | 64 | 5120 | 40 / 8 | 27648 | 256 KiB |
 | **Alibaba · Qwen 3.8** | | | | | | |
 | Qwen 3.8 27B (hybrid)³ | 26.9 B | 64 (48 GDN + 16 attn) | 5120 | 24 / 4 | 17408 | 64 KiB |
 | **Alibaba · Qwen 4** | | | | | | |
