@@ -51,7 +51,7 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 - **指标卡**:TTFT、TPOT(单 token 生成延迟)、解码吞吐、每卡显存(权重/KV/循环状态
   拆分 + OOM 判定)
 - **Roofline 图**(log-log):算子强度(FLOP / **片外**字节)vs 可达吞吐;算子按耗时定
-  气泡大小、按 Prefill/Decode 相位着色,屋顶线随当前芯片/精度实时重算。强度只计片外
+  气泡大小、按 Prefill/Decode 相位着色。图中按算子计算精度绘制屋顶线，混合精度专家有单独标注。强度只计片外
   流量,不会有气泡浮在片外屋顶的上方
 - **逐算子分解**:双面板独立量程堆叠柱(prefill 与 decode 量级可差数十倍)+
   可折叠明细表(每个算子的 MACs / 字节 / 耗时 / 受限类型)
@@ -115,7 +115,7 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 ### 一个仓库里的两套分析器
 
 上面的 Web 应用只跑在 `crates/analyzer` 上。2026-12-08 起,仓库还合入了另一套独立的引擎
-[LLM-Analyzer](https://github.com/jianhai/LLM-Analyzer):命令行工具 `genz`(根 crate,`src/`,JSON API)、
+[LLM-Analyzer](https://github.com/zhangzhaoju/LLM-Analyzer):命令行工具 `genz`(根 crate,`src/`,JSON API)、
 PyO3 扩展(`bindings/`)、保持 GenZ 导入路径与 pandas 表结构的 Python 包(`python/`)、Streamlit 前端
 (`Website/`)、示例 notebook,以及 ASTRA-sim / SCALE-Sim / AIConfigurator / CUDA 的适配器。它的内核
 (`crates/genz-core`)是整份 GenZ 的 Rust 重写 —— 88 个模型(MHA / GQA / SWA / MoE / Mamba)、
@@ -421,7 +421,7 @@ sub-byte 档位正是内存口径要用**精确有理数**(分子 / 分母)而�
 | 集合通信 | 环形 AllReduce / AllGather,启动开销 5 µs | GenZ `collective_times.py` |
 | 权重 / KV 容量口径 | **TP 分片后每卡** | 与 GenZ 自身的显存检查同口径 |
 | `lm_head` 口径 | Rust 计入未 tie 的 V×D head 权重 | GenZ summary_table 按 tied 口径不含它,parity 测试已补偿差值 |
-| Decode KV 窗口 | `input + output` token | decode 阶段的注意力算子按整个上下文读 KV;两侧与 GenZ 一致 |
+| Decode KV 窗口 | `input + output` token | 稠密注意力读取完整上下文。稀疏注意力的前后缀共享一次 top-k 预算，按两段候选数分摊。CSA2 另计最近的滑动窗口。 |
 | 混合注意力 | Qwen3.8-27B:KV 只算 16 个全注意力层;GDN 状态 fp32、每序列 146.8 MiB、不随上下文变;TP 按 value 头分片 | 官方 `config.json`(`layer_types`、`full_attention_interval`、`attn_output_gate`、`mamba_ssm_dtype: float32`)与 safetensors 里的 `in_proj_qkv / in_proj_z / in_proj_a / in_proj_b` |
 | GDN prefill 分块 | C = 64;状态每块读 + 写一次;块内中间矩阵视为片上,不计片外流量 | FLA / vLLM 内核的常用分块 |
 | GDN 计算量 | decode 每头每 token `3·Dk + 2·Dv + 3·Dk·Dv`;prefill 每 token `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6`,`c = min(S, C)`;按**模型精度的峰值算力**计 —— 实际内核的状态运算是 fp32,这一项的耗时是下界(约占 prefill 的 5%) | 分块 gated delta 规则(WY 表示)的矩阵乘计数 |

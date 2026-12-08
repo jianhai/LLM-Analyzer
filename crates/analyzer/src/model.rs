@@ -1680,6 +1680,16 @@ struct Shards {
     engram: Option<(&'static [u64], u64, u64)>,
 }
 
+/// 缺少逐位置分数时，按两段候选数分摊预算。前缀份额四舍五入，后缀取剩余名额。
+fn split_budget(prefix: u64, suffix: u64, budget: u64) -> (u64, u64) {
+    let total = u128::from(prefix) + u128::from(suffix);
+    if total <= u128::from(budget) {
+        return (prefix, suffix);
+    }
+    let selected_prefix = ((u128::from(budget) * u128::from(prefix) + total / 2) / total) as u64;
+    (selected_prefix, budget - selected_prefix)
+}
+
 impl Shards {
     fn new(m: &ModelConfig, tp: u32) -> Self {
         assert!(tp >= 1, "tp must be >= 1, got {tp}");
@@ -1822,13 +1832,23 @@ impl Shards {
         }
     }
 
-    /// 每个查询读到的 KV 条目数(CSA2):滑动窗口部分 `win` + 压缩部分(按本层压缩比折成条目,封顶在预算;
-    /// 压缩比为 0 的层只有窗口)。`win` 由调用方按相位给出(prefill = min(层 token 数, 窗口);decode 按两个窗口拆)。
-    fn csa2_keys(&self, g: &MlaShape, ctx_tokens: u64, win: u64) -> u64 {
-        if g.ratio == 0 {
-            return win;
+    fn selected_keys(&self, prefix: u64, suffix: u64) -> (u64, u64) {
+        match self.sparse {
+            Some(sp) => split_budget(prefix, suffix, sp.budget_tokens),
+            None => (prefix, suffix),
         }
-        win.saturating_add(self.cap(ctx_tokens.div_ceil(g.ratio)))
+    }
+
+    /// CSA2 先分配压缩条目的共享预算，再加上各段的本地滑窗。比率为零的层只有滑窗。
+    fn csa2_keys(&self, ratio: u64, (input, output): (u64, u64), window: (u64, u64)) -> (u64, u64) {
+        if ratio == 0 {
+            return window;
+        }
+        let (prefix, suffix) = self.selected_keys(input.div_ceil(ratio), output.div_ceil(ratio));
+        (
+            window.0.saturating_add(prefix),
+            window.1.saturating_add(suffix),
+        )
     }
 
     /// 滑动窗口在 decode 的输入 / 输出两个窗口里的条目数:窗口是最近 `window` 个 token,
@@ -2018,7 +2038,7 @@ fn push_block_head(ops: &mut Vec<Op>, sh: &Shards, layer: usize, n: u64, res: Re
 /// 查询投影只有 MLA 模型单列成 `Indexer q` —— 它吃的是 Q 的低秩 latent(与 indexer 注意力一样每卡复制,
 /// 不能并进按头分片的 `Q up`);非 MLA 模型的 indexer 投影已并入 QKV。
 /// 复用 top-k 的层(`LayerShape::Mla { indexer: false }`)、线性层与没有 indexer 的模型什么都不加。
-/// `windows` 是 (算子名, token 数);`gemm_res` 给投影,`attn_res` 给打分算子。
+/// 输入长度与可选的解码后缀共同决定打分位置;`gemm_res` 给投影,`attn_res` 给打分算子。
 fn push_indexer(
     ops: &mut Vec<Op>,
     sh: &Shards,
@@ -2026,7 +2046,7 @@ fn push_indexer(
     m: u64,
     gemm_res: Residency,
     attn_res: Residency,
-    windows: &[(&'static str, u64)],
+    (input, output): (u64, Option<u64>),
 ) {
     let Some(ix) = sh.sparse.as_ref().and_then(|sp| sp.indexer.as_ref()) else {
         return;
@@ -2049,20 +2069,26 @@ fn push_indexer(
             cat: OpCategory::QKVO,
         });
     }
-    for &(name, tokens) in windows {
-        // 打分的压缩位置数:键压缩比 ÷(CSA2 按本层压缩比);Reindex 层封顶在候选池
-        let (ratio, candidates) = match layer {
-            LayerShape::Mla(g) if sh.csa2 => (g.ratio, g.candidates),
-            _ => (ix.compress, false),
-        };
-        let mut n = if ratio == 0 {
-            0
-        } else {
-            tokens.div_ceil(ratio)
-        };
-        if candidates {
-            n = n.min(sh.candidates);
-        }
+    let (ratio, candidates) = match layer {
+        LayerShape::Mla(g) if sh.csa2 => (g.ratio, g.candidates),
+        _ => (ix.compress, false),
+    };
+    if ratio == 0 {
+        return;
+    }
+    let prefix = input.div_ceil(ratio);
+    let suffix = output.unwrap_or(0).div_ceil(ratio);
+    let (prefix, suffix) = if candidates {
+        split_budget(prefix, suffix, sh.candidates)
+    } else {
+        (prefix, suffix)
+    };
+    let first = if output.is_some() {
+        "Indexer Pre"
+    } else {
+        "Indexer"
+    };
+    for (name, n) in [(first, prefix), ("Indexer Suf", suffix)] {
         if n == 0 {
             continue;
         }
@@ -2267,7 +2293,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                 n_layer,
                 Residency::ALL_OFF,
                 Residency::PREFILL_LOGIT,
-                &[("Indexer", s)],
+                (s, None),
             );
             match layer {
                 LayerShape::Attn { h, hkv, dq, .. } => {
@@ -2275,7 +2301,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                         name: "Logit",
                         kind: AttnKind::Logit,
                         h: *h,
-                        m: s,
+                        m: n_layer,
                         n: attn_n,
                         d: *dq,
                         hkv: *hkv,
@@ -2286,7 +2312,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                         name: "Attend",
                         kind: AttnKind::Attend,
                         h: *h,
-                        m: s,
+                        m: n_layer,
                         n: attn_n,
                         d: *dq,
                         hkv: *hkv,
@@ -2299,7 +2325,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                 // CSA2:每个查询读 min(层 token 数, 窗口) 个窗口条目 + 预算内的压缩条目
                 LayerShape::Mla(g) => {
                     let n_keys = if sh.csa2 {
-                        sh.csa2_keys(g, s, n_layer.min(sh.window))
+                        sh.csa2_keys(g.ratio, (s, 0), (n_layer.min(sh.window), 0)).0
                     } else {
                         attn_n
                     };
@@ -2333,7 +2359,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
                         hv: g.hv,
                         dk: g.dk,
                         dv: g.dv,
-                        m: s,
+                        m: n_layer,
                         chunk: GDN_CHUNK,
                         conv_channels: g.conv_channels,
                         conv_kernel: g.conv_kernel,
@@ -2346,13 +2372,21 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         push_attention(&mut ops, &sh, layer, n_layer, Residency::ALL_OFF, &mut core);
         push_block_tail(&mut ops, &sh, fi, n_layer, Residency::ALL_OFF, i);
     }
+    let final_tokens = m.prefill_layer_tokens(m.num_decoder_layers.saturating_sub(1), s);
     if let Some((rank, width)) = sh.residual {
-        push_hc(&mut ops, "HC top mix", rank, width, s, Residency::ALL_OFF);
+        push_hc(
+            &mut ops,
+            "HC top mix",
+            rank,
+            width,
+            final_tokens,
+            Residency::ALL_OFF,
+        );
     }
     ops.push(Op::Gemm {
         name: "Head",
         m: v,
-        n: s,
+        n: final_tokens,
         k: d,
         res: Residency::ALL_OFF,
         cat: OpCategory::Embedding,
@@ -2361,7 +2395,7 @@ pub fn prefill_ops(m: &ModelConfig, seq_len: u64, tp: u32) -> Vec<Op> {
         ops.push(Op::Sync {
             name: "Head AG",
             coll: Collective::AllGather,
-            elems: s.saturating_mul(m.vocab_size),
+            elems: final_tokens.saturating_mul(m.vocab_size),
             nodes: tp as u32,
         });
     }
@@ -2390,6 +2424,7 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
     let mut ops = Vec::new();
     // 滑动窗口在输入 / 输出两个窗口里的条目数(CSA2;没有窗口时都是 0)
     let (win_pre, win_suf) = sh.window_split(input_len, output_len);
+    let selected = sh.selected_keys(input_len, output_len);
     for (i, layer) in sh.layers.iter().enumerate() {
         push_block_head(&mut ops, &sh, i, 1, res);
         let mut core = |layer: &LayerShape, ops: &mut Vec<Op>| {
@@ -2397,22 +2432,14 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
             if let LayerShape::Mla(g) = layer {
                 push_compress(ops, &sh, g, 1, res);
             }
-            push_indexer(
-                ops,
-                &sh,
-                layer,
-                1,
-                res,
-                res,
-                &[("Indexer Pre", input_len), ("Indexer Suf", output_len)],
-            );
+            push_indexer(ops, &sh, layer, 1, res, res, (input_len, Some(output_len)));
             match layer {
                 LayerShape::Attn { h, hkv, dq, .. } => {
                     for (name, kind, n) in [
-                        ("Logit Pre", AttnKind::Logit, sh.cap(input_len)),
-                        ("Logit Suf", AttnKind::Logit, sh.cap(output_len)),
-                        ("Attend Pre", AttnKind::Attend, sh.cap(input_len)),
-                        ("Attend Suf", AttnKind::Attend, sh.cap(output_len)),
+                        ("Logit Pre", AttnKind::Logit, selected.0),
+                        ("Logit Suf", AttnKind::Logit, selected.1),
+                        ("Attend Pre", AttnKind::Attend, selected.0),
+                        ("Attend Suf", AttnKind::Attend, selected.1),
                     ] {
                         ops.push(Op::Attn {
                             name,
@@ -2431,12 +2458,9 @@ pub fn decode_ops(m: &ModelConfig, input_len: u64, output_len: u64, tp: u32) -> 
                 // CSA2:每个窗口读 窗口条目 + 预算内的压缩条目
                 LayerShape::Mla(g) => {
                     let (n_pre, n_suf) = if sh.csa2 {
-                        (
-                            sh.csa2_keys(g, input_len, win_pre),
-                            sh.csa2_keys(g, output_len, win_suf),
-                        )
+                        sh.csa2_keys(g.ratio, (input_len, output_len), (win_pre, win_suf))
                     } else {
-                        (sh.cap(input_len), sh.cap(output_len))
+                        selected
                     };
                     for (name, kind, n, d, r) in [
                         ("Logit Pre", AttnKind::Logit, n_pre, g.logit_dim, res),
@@ -3004,7 +3028,8 @@ mod tests {
             m.kv_elems_per_card(input, output, 2),
             10 * (512 * 2304 + 128 * 576)
         );
-        // 与逐算子求和相等(稀疏注意力下算子只读预算内的 token,但 2K 上下文在预算内)
+        // 输入和输出合计 2048 时，读取的 KV 与容量相等。
+        let (input, output) = (1792, 256);
         let dec = decode_ops(m, input, output, 1);
         let kv: u64 = dec.iter().map(|op| op.kv_elems(1)).sum();
         assert_eq!(kv, m.kv_elems_per_seq(input, output));
@@ -3113,8 +3138,8 @@ mod tests {
         assert_eq!(n_of(&prefill_ops(m, 1000, 1), "Logit"), 1000);
         assert_eq!(n_of(&prefill_ops(m, 1001, 1), "Indexer"), 251);
         let dec = decode_ops(m, 131_072, 4096, 1);
-        assert_eq!(n_of(&dec, "Logit Pre"), 2048);
-        assert_eq!(n_of(&dec, "Attend Suf"), 2048);
+        assert_eq!(n_of(&dec, "Logit Pre"), 1986);
+        assert_eq!(n_of(&dec, "Attend Suf"), 62);
         assert_eq!(n_of(&dec, "Indexer Pre"), 131_072 / 4);
         assert_eq!(n_of(&dec, "Indexer Suf"), 4096 / 4);
         // 对照:Qwen3.8(无稀疏注意力)窗口仍是整个上下文
@@ -3303,6 +3328,7 @@ mod tests {
             );
         }
         // 预算内的窗口:闭式 = 逐算子求和,任意 tp 都成立(Attend 复用 Logit 读入的潜在向量,不重复计)
+        let (input, output) = (1792, 256);
         for tp in [1u32, 8] {
             let kv: u64 = decode_ops(m, input, output, tp)
                 .iter()
@@ -3323,7 +3349,7 @@ mod tests {
             .iter()
             .map(|op| op.kv_elems(1))
             .sum();
-        assert_eq!(read, 78 * 576 * (2048 + 1024) + 21 * 128 * (8192 + 1024));
+        assert_eq!(read, 78 * 576 * 2048 + 21 * 128 * (8192 + 1024));
     }
 
     /// 层排布:indexer 在第 0、1、2、6、10、…、74 层(21 层),其余 57 层复用最近一次的 top-k;
@@ -3547,10 +3573,27 @@ mod tests {
         assert_eq!(n_of(&pre, "Attend"), 2048);
         assert_eq!(n_of(&pre, "Indexer"), 32_768);
         let dec = decode_ops(m, 32_768, 1024, 1);
-        assert_eq!(n_of(&dec, "Logit Pre"), 2048);
-        assert_eq!(n_of(&dec, "Attend Suf"), 1024);
+        assert_eq!(n_of(&dec, "Logit Pre"), 1986);
+        assert_eq!(n_of(&dec, "Attend Suf"), 62);
         assert_eq!(n_of(&dec, "Indexer Pre"), 32_768);
         assert_eq!(n_of(&dec, "Indexer Suf"), 1024);
+    }
+
+    #[test]
+    fn sparse_decode_uses_one_budget_for_each_query() {
+        for model in [qwen4(), glm53(), glm53flash()] {
+            for (input, output) in [(1, 0), (127, 33), (2047, 1), (8192, 2048), (2048, 8192)] {
+                let ops = decode_ops(model, input, output, 1);
+                for (pre, suf) in [("Logit Pre", "Logit Suf"), ("Attend Pre", "Attend Suf")] {
+                    let keys = |name: &str| match ops.iter().find(|op| op.name() == name).unwrap() {
+                        Op::Attn { n, .. } => *n,
+                        _ => unreachable!(),
+                    };
+                    assert!(keys(pre) <= input && keys(suf) <= output);
+                    assert_eq!(keys(pre) + keys(suf), (input + output).min(2048));
+                }
+            }
+        }
     }
 
     /// MLA 的 Attend 复用 Logit 刚读入的潜在向量:decode 下片外流量为 0,prefill 下只有输出出片外;
@@ -3565,14 +3608,14 @@ mod tests {
         }
         let logit_pre = dec.iter().find(|o| o.name() == "Logit Pre").unwrap();
         // 每步每个被选 token 读一份 576 维潜在向量(与 TP 分掉的头数无关)
-        assert_eq!(logit_pre.offchip_bytes(4, Bits::Bf16), 4 * 2048 * 576 * 2);
+        assert_eq!(logit_pre.offchip_bytes(4, Bits::Bf16), 4 * 1820 * 576 * 2);
         assert_eq!(
             decode_ops(m, 8192, 1024, 8)
                 .iter()
                 .find(|o| o.name() == "Logit Pre")
                 .unwrap()
                 .offchip_bytes(4, Bits::Bf16),
-            4 * 2048 * 576 * 2
+            4 * 1820 * 576 * 2
         );
         let pre = prefill_ops(m, 2048, 1);
         let attend = pre.iter().find(|o| o.name() == "Attend").unwrap();
@@ -3710,8 +3753,8 @@ mod tests {
         assert_eq!(m.kv_elems_per_seq(input, output), 8448 * 9216);
         // 预算内的窗口:池数按 ⌈tokens/4⌉ 计、尾池按整池读;整除时逐算子求和 = 每 token 元素数 × token 数
         // (8K 输入超出 2048 的预算,算子只读预算内的 token,所以用 2K 窗口对照)
-        let (short_in, short_out) = (2048u64, 256u64);
-        assert_eq!(m.kv_elems_per_seq(short_in, short_out), 8448 * 2304);
+        let (short_in, short_out) = (1792u64, 256u64);
+        assert_eq!(m.kv_elems_per_seq(short_in, short_out), 8448 * 2048);
         for tp in [1u32, 2, 8] {
             let kv: u64 = decode_ops(m, short_in, short_out, tp)
                 .iter()
@@ -3739,7 +3782,7 @@ mod tests {
             .iter()
             .map(|op| op.kv_elems(1))
             .sum();
-        assert_eq!(read, 11 * 512 * (2048 + 1024) + 11 * 256 * 33_792);
+        assert_eq!(read, 11 * 512 * 2048 + 11 * 256 * 33_792);
         // 状态:34 个 KDA 层 × (64 头 × 128 × 128 × 4 B + 卷积窗口 3 × 24,576 × 2 B)
         assert_eq!(
             m.state_bytes_per_seq(Bits::Bf16),
@@ -3967,8 +4010,8 @@ mod tests {
         assert_eq!(n_of(&prefill_ops(m, 1000, 1), "Indexer"), 250);
         assert_eq!(n_of(&prefill_ops(m, 1001, 1), "Indexer"), 251);
         let dec = decode_ops(m, 32_768, 1023, 1);
-        assert_eq!(n_of(&dec, "Logit Pre"), 2048);
-        assert_eq!(n_of(&dec, "Attend Suf"), 1023);
+        assert_eq!(n_of(&dec, "Logit Pre"), 1986);
+        assert_eq!(n_of(&dec, "Attend Suf"), 62);
         assert_eq!(n_of(&dec, "Indexer Pre"), 32_768 / 4);
         assert_eq!(n_of(&dec, "Indexer Suf"), 256);
         // Indexer 的 MACs 按压缩键计(32 头 × 128 维 × 池数),片外流量按逐 token 的键 + 池化门计
@@ -4005,11 +4048,11 @@ mod tests {
             if m.csa2().is_some() {
                 continue;
             }
-            let kv: u64 = decode_ops(m, 2048, 256, 1)
+            let kv: u64 = decode_ops(m, 1792, 256, 1)
                 .iter()
                 .map(|op| op.kv_elems(1))
                 .sum();
-            assert_eq!(kv, m.kv_elems_per_seq(2048, 256), "{}", m.name);
+            assert_eq!(kv, m.kv_elems_per_seq(1792, 256), "{}", m.name);
         }
     }
 
@@ -4153,8 +4196,7 @@ mod tests {
                 "tp {tp}"
             );
         }
-        // 逐算子读量:38 个带压缩 KV 的层 `Logit Pre` 各读 512 个压缩条目 × 512 元素(窗口全在输出段),
-        // `Logit Suf` 512 + 128 个;第 0 / 1 层只有窗口。indexer:Full 层对全部压缩位置打分、Reindex 层封顶 16,384
+        // 38 层的 512 个压缩条目按 8:1 分为 455 和 57。128 个滑窗条目全部在输出段。indexer:Full 层对全部压缩位置打分、Reindex 层封顶 16,384
         let dec = decode_ops(m, input, output, 1);
         let sum_named = |name: &str| -> u64 {
             dec.iter()
@@ -4162,13 +4204,13 @@ mod tests {
                 .map(|o| o.kv_elems(1))
                 .sum()
         };
-        assert_eq!(sum_named("Logit Pre"), 38 * 512 * 512);
-        assert_eq!(sum_named("Logit Suf"), 38 * 640 * 512 + 2 * 128 * 512);
+        assert_eq!(sum_named("Logit Pre"), 38 * 455 * 512);
+        assert_eq!(sum_named("Logit Suf"), (38 * 57 + 40 * 128) * 512);
         assert_eq!(sum_named("Indexer Pre"), (3 * 4096 + 5 * 8192) * 128);
         assert_eq!(sum_named("Indexer Suf"), (3 * 512 + 5 * 1024) * 128);
-        // 读量比缓存大得多(每个 Reuse 层都读同一份缓存)—— 所以 KV 闭式是唯一真源
+        // 共享的缓存可在多层重复读取。
         let read: u64 = dec.iter().map(|o| o.kv_elems(1)).sum();
-        assert!(read > m.kv_elems_per_seq(input, output) * 2);
+        assert!(read > m.kv_elems_per_seq(input, output));
     }
 
     /// 层排布:KV 源 = 第 2 / 8 / 14 / 20 层,indexer 层 = 2 / 8 / 14 / 20 / 24 / 28 / 32 / 36,
@@ -4198,6 +4240,25 @@ mod tests {
         assert_eq!(m.compress_cols(2), 1024);
         assert_eq!(m.compress_cols(20), 512);
         assert_eq!(m.compress_cols(3), 0);
+    }
+
+    #[test]
+    fn prefill_head_and_gather_use_the_last_layers_output() {
+        for (model, input, output) in [
+            (dsv41(), 32768, 128),
+            (dsv41(), 65, 65),
+            (glm53(), 256, 256),
+        ] {
+            let ops = prefill_ops(model, input, 8);
+            let final_ffn = ops.iter().rfind(|op| op.name() == "down").unwrap();
+            let head = ops.iter().find(|op| op.name() == "Head").unwrap();
+            let gather = ops.last().unwrap();
+            assert!(matches!(final_ffn, Op::Gemm { n, .. } if *n == output));
+            assert!(matches!(head, Op::Gemm { n, .. } if *n == output));
+            assert!(
+                matches!(gather, Op::Sync { name: "Head AG", elems, .. } if *elems == output * model.vocab_size)
+            );
+        }
     }
 
     /// CED:8K 提示时第 20 层(解码器)的投影 / 注意力 / FFN 只处理 128 个 token,
@@ -4298,35 +4359,35 @@ mod tests {
             ix,
             [16_384, 16_384, 16_384, 32_768, 16_384, 16_384, 16_384, 16_384]
         );
-        // decode(32K 输入 + 1K 输出):窗口 128 个全在输出段 → Pre = 512, Suf = 512 + 128;第 0 / 1 层 Pre = 0
+        // decode(32K 输入 + 1K 输出):窗口 128 个全在输出段 → Pre = 496, Suf = 16 + 128;第 0 / 1 层 Pre = 0
         let dec = decode_ops(m, 32_768, 1024, 1);
         let pre_n = n_of(&dec, "Logit Pre");
         let suf_n = n_of(&dec, "Logit Suf");
-        assert_eq!((&pre_n[0], &pre_n[1], &pre_n[2]), (&0, &0, &512));
-        assert!(pre_n[2..].iter().all(|&n| n == 512));
-        assert_eq!((&suf_n[0], &suf_n[2]), (&128, &640));
-        assert!(suf_n[2..].iter().all(|&n| n == 640));
+        assert_eq!((&pre_n[0], &pre_n[1], &pre_n[2]), (&0, &0, &496));
+        assert!(pre_n[2..].iter().all(|&n| n == 496));
+        assert_eq!((&suf_n[0], &suf_n[2]), (&128, &144));
+        assert!(suf_n[2..].iter().all(|&n| n == 144));
         assert_eq!(n_of(&dec, "Attend Pre"), pre_n);
         assert_eq!(n_of(&dec, "Attend Suf"), suf_n);
-        // 输出不足 128:窗口由输入段补齐(1000 输入 + 200 输出:Pre 窗口 0,压缩 500;Suf 窗口 128,压缩 100)
+        // 压缩位置共享 512 个名额。输出不足 128 时，滑动窗口还会读入部分前缀。
         let mid = decode_ops(m, 1000, 200, 1);
         assert_eq!(
             (&n_of(&mid, "Logit Pre")[2], &n_of(&mid, "Logit Suf")[2]),
-            (&500, &228)
+            (&427, &213)
         );
         let early = decode_ops(m, 1000, 100, 1);
         assert_eq!(
             (&n_of(&early, "Logit Pre")[2], &n_of(&early, "Logit Suf")[2]),
-            (&528, &150)
+            (&493, &147)
         );
         // indexer 的打分位置不受预算限制,Pre / Suf 各按压缩比折算
         let ix_pre = n_of(&dec, "Indexer Pre");
         let ix_suf = n_of(&dec, "Indexer Suf");
         assert_eq!(
             ix_pre,
-            [16_384, 16_384, 16_384, 32_768, 16_384, 16_384, 16_384, 16_384]
+            [16_384, 16_384, 16_384, 32_768, 15_888, 15_888, 15_888, 15_888]
         );
-        assert_eq!(ix_suf, [512, 512, 512, 1024, 1024, 1024, 1024, 1024]);
+        assert_eq!(ix_suf, [512, 512, 512, 1024, 496, 496, 496, 496]);
     }
 
     /// 形状与 TP 分片:`QKV down`(1792,+32 头权重)、`Compress`、`Indexer k`、`Indexer q` 每卡复制;

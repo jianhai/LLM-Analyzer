@@ -66,10 +66,7 @@ pub fn cost_with(op: &Op, sys: &NpuSpec, f: &Formats, batch: u64, comm_s: f64) -
     // compute = MACs × compute_multiplier / (峰值 MAC/s) / eff_compute。
     // 只有路由专家按自己的格式折算算力(FP4 矩阵乘);注意力的 KV 哪怕存成 FP4,核心仍是反量化后在
     // 激活精度上算(论文 §2.4.4),所以 `Attn` 的算力跟 `dense`、只有字节跟 `kv`。
-    let mult = match op {
-        Op::Experts { .. } => f.experts.compute_multiplier(),
-        _ => f.dense.compute_multiplier(),
-    };
+    let mult = op.compute_format(f).compute_multiplier();
     let compute_s =
         op.macs(batch) as f64 * mult / tflops_to_ops_per_sec(sys.flops_tflops) / sys.eff_compute;
 

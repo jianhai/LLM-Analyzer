@@ -49,12 +49,31 @@ fn skips_any(report: &Report) -> bool {
         .any(|o| o.intensity <= 0.0 || o.attained_flops <= 0.0)
 }
 
+fn compute_precisions(report: &Report, dense: Bits) -> Vec<Bits> {
+    let mut precisions = vec![dense];
+    for op in &report.per_op {
+        if op.macs > 0 && !precisions.contains(&op.compute_bits) {
+            precisions.push(op.compute_bits);
+        }
+    }
+    precisions
+}
+
 /// 面板头副标题:精度、峰值算力与片外带宽;有通信算子(TP>1)时注明其不参与 roofline。
 pub fn subtitle(report: &Report, sys: &NpuSpec, bits: Bits) -> String {
+    let peaks = compute_precisions(report, bits)
+        .into_iter()
+        .map(|precision| {
+            format!(
+                "{} · peak {:.0} TFLOP/s",
+                precision.label(),
+                peak_flops(sys, precision) / TERA
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
     format!(
-        "{} · peak {:.0} TFLOP/s · BW {:.1} TB/s{}",
-        bits.label(),
-        peak_flops(sys, bits) / TERA,
+        "{peaks} · BW {:.1} TB/s{}",
         bw_eff(sys) / 1e12,
         if skips_any(report) {
             " · 通信算子不参与 roofline"
@@ -66,7 +85,7 @@ pub fn subtitle(report: &Report, sys: &NpuSpec, bits: Bits) -> String {
 
 /// 构造 roofline option。sys 为当前生效系统(Report 的算子也按同一系统/精度算出)。
 pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
-    let peak = peak_flops(sys, bits);
+    let precisions = compute_precisions(report, bits);
     let bw = bw_eff(sys);
 
     // 可画算子:强度与吞吐均 > 0(排除纯通信算子;是否有被排除的见 subtitle 的注脚)
@@ -92,9 +111,13 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
     hi = nice_log_max(hi * AXIS_HEADROOM);
 
     // y 范围:散点与屋顶线 min(peak, x·bw) 的下界/上界各留余量
-    let roof_min_at = |x: f64| peak.min(x * bw);
-    let mut y_lo = roof_min_at(lo);
-    let mut y_hi = peak;
+    let mut y_lo = lo * bw;
+    let mut y_hi: f64 = 0.0;
+    for precision in &precisions {
+        let peak = peak_flops(sys, *precision);
+        y_lo = y_lo.min(peak);
+        y_hi = y_hi.max(peak);
+    }
     for o in &plottable {
         y_lo = y_lo.min(o.attained_flops);
         y_hi = y_hi.max(o.attained_flops);
@@ -105,14 +128,38 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
     y_lo = 10f64.powf((y_lo.log10() - AXIS_PAD).floor()).max(1e6);
     y_hi = nice_log_max(y_hi * AXIS_HEADROOM);
 
-    // 屋顶线:200 点
-    let roof: Vec<(f64, f64)> = (0..ROOF_POINTS)
-        .map(|i| {
-            let x = lo * (hi / lo).powf(i as f64 / (ROOF_POINTS - 1) as f64);
-            (x, roof_min_at(x))
-        })
-        .collect();
-    let roof_data: Vec<Value> = roof.iter().map(|(x, y)| json!([x, y])).collect();
+    let mut series = Vec::new();
+    let mut legend = vec!["Prefill".to_owned(), "Decode".to_owned()];
+    for precision in &precisions {
+        let peak = peak_flops(sys, *precision);
+        let roof_data: Vec<_> = (0..ROOF_POINTS)
+            .map(|i| {
+                let x = lo * (hi / lo).powf(i as f64 / (ROOF_POINTS - 1) as f64);
+                (x, peak.min(x * bw))
+            })
+            .collect();
+        let name = if precisions.len() == 1 {
+            "Roofline".to_owned()
+        } else {
+            format!("Roofline · {}", precision.label())
+        };
+        legend.push(name.clone());
+        series.push(json!({
+            "name": name,
+            "type": "line",
+            "data": roof_data,
+            "symbol": "none",
+            "smooth": false,
+            "lineStyle": {
+                "color": "theme:roof",
+                "width": 2,
+                "type": if *precision == bits { "solid" } else { "dashed" }
+            },
+            "itemStyle": { "color": "theme:roof" },
+            "tooltip": { "formatter": "fn:roofTip" },
+            "z": 1
+        }));
+    }
 
     // 散点:气泡 ∝ sqrt(ms),tooltip 内容编码进 name(ECharts 字符串 formatter)
     let max_ms = plottable
@@ -131,9 +178,10 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
                 // 字符串模板 "{b}" 会把 <br/> 转义成字面文本;ECharts 的 tooltip 容器又是
                 // white-space:nowrap,裸 \n 只会被折叠成空格。单位由 fmt 自带,格式串里不要再写。
                 let name = format!(
-                    "{} · {}<br/>{} · MACs {} · 片外 {} / 总 {}<br/>强度 {:.1} FLOP/B(片外)· {}",
+                    "{} · {} · {}<br/>{} · MACs {} · 片外 {} / 总 {}<br/>强度 {:.1} FLOP/B(片外)· {}",
                     o.name,
                     phase_label(phase),
+                    o.compute_bits.label(),
                     crate::fmt::ms(o.ms),
                     crate::fmt::count(o.macs as f64),
                     crate::fmt::bytes_short(o.offchip_bytes as f64),
@@ -163,6 +211,8 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
         })
     };
 
+    series.push(scatter(Phase::Prefill, "#4f8ef7"));
+    series.push(scatter(Phase::Decode, "#f0954f"));
     // 标题/副标题由 HTML 面板头渲染(见 subtitle()),canvas 顶部只留图例
     json!({
         "tooltip": {
@@ -172,7 +222,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             "confine": true,
         },
         "legend": {
-            "data": ["Prefill", "Decode", "Roofline"],
+            "data": legend,
             "top": 4,
         },
         "grid": { "left": 74, "right": 30, "top": 40, "bottom": 50 },
@@ -202,25 +252,7 @@ pub fn option(report: &Report, sys: &NpuSpec, bits: Bits) -> Value {
             "splitLine": { "show": true, "lineStyle": { "type": "dashed", "opacity": 0.3 } },
             "axisLabel": { "formatter": "fn:logAxisTick" },
         },
-        "series": [
-            {
-                "name": "Roofline",
-                "type": "line",
-                "data": roof_data,
-                "symbol": "none",
-                "smooth": false,
-                // 屋顶线用标签灰(theme:roof 令牌:深色画布上与 C_MUTE 同值,打印时换更深的一档,
-                // 否则白纸上这条线太淡):比系列色暗一档,不与两相散点抢眼,
-                // 但在透明画布(蓝图网格透出)上仍要读得清
-                "lineStyle": { "color": "theme:roof", "width": 2 },
-                "itemStyle": { "color": "theme:roof" },
-                // 字符串模板 "{c}" 对二维数据输出的是原始数值对(「63.09,1.2e+12」),没有单位
-                "tooltip": { "formatter": "fn:roofTip" },
-                "z": 1,
-            },
-            scatter(Phase::Prefill, "#4f8ef7"),
-            scatter(Phase::Decode, "#f0954f"),
-        ],
+        "series": series,
     })
 }
 
@@ -506,6 +538,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mixed_precision_experts_have_their_own_roof() {
+        let sys = systems::get("H100_GPU").unwrap();
+        let report = analyze(
+            models::get("deepseek-ai/DeepSeek-V4.1-Flash").unwrap(),
+            &sys,
+            &Analysis {
+                batch_size: 8,
+                input_tokens: 8192,
+                output_tokens: 1024,
+                tp: 8,
+                bits: Bits::Fp8,
+            },
+        )
+        .unwrap();
+        let chart = option(&report, &sys, Bits::Fp8);
+        let series = chart["series"].as_array().unwrap();
+        for precision in [Bits::Fp8, Bits::Fp4] {
+            let label = format!("Roofline · {}", precision.label());
+            let line = series.iter().find(|s| s["name"] == label).unwrap();
+            let peak = peak_flops(&sys, precision);
+            for point in line["data"].as_array().unwrap() {
+                let expected = peak.min(point[0].as_f64().unwrap() * bw_eff(&sys));
+                assert!((point[1].as_f64().unwrap() - expected).abs() <= expected * 1e-12);
+            }
+            assert!(chart["yAxis"]["max"].as_f64().unwrap() > peak);
+        }
+        let expert = report
+            .per_op
+            .iter()
+            .find(|op| op.name == "experts" && op.phase == Phase::Prefill)
+            .unwrap();
+        assert_eq!(expert.compute_bits, Bits::Fp4);
+        assert!(expert.attained_flops > peak_flops(&sys, Bits::Fp8));
+        assert!(
+            expert.attained_flops
+                <= peak_flops(&sys, Bits::Fp4).min(expert.intensity * bw_eff(&sys)) * (1.0 + 1e-9)
+        );
+        let scatter = series.iter().find(|s| s["name"] == "Prefill").unwrap();
+        assert!(scatter["data"].as_array().unwrap().iter().any(|point| {
+            point["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("experts · Prefill · fp4")
+        }));
     }
 
     /// 屋顶平台与 Prefill 点簇不能贴着画布顶边。

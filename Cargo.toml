@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 include = ["src/**", "tests/*.rs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "VALIDATION.md", "data/*.json", "python/genz_adapters/*.py"]
 license = "MIT"
-repository = "https://github.com/jianhai/LLM-Analyzer"
+repository = "https://github.com/zhangzhaoju/LLM-Analyzer"
 description = "ECHELON / GenZ analytical model of distributed LLM inference"
 
 [[bin]]

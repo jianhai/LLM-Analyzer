@@ -15,11 +15,11 @@ LLM-Analyzer 通过理论分析，评估模型在给定部署方式和负载下�
 
 ## 2. 项目来源和参考说明
 
-上游以 GenZ 发布，论文使用 ECHELON 名称。本项目的差分基准固定到提交 `bc2df484b9cf2d1cd9ea6c881afab3ac980a2a07`。模型与系统预设、CSV 图、单步 Prefill／Decode／Chunked、投机解码、能耗和并行搜索按该提交的可执行行为对照，保留 Python 的 `GenZ`、`Systems` 导入路径和 pandas 返回结构。源码使用 MIT 许可。[上游参考提交](https://github.com/astra-sim/GenZ-LLM-Analyzer/tree/bc2df484b9cf2d1cd9ea6c881afab3ac980a2a07) · [许可证](LICENSE)
+上游以 GenZ 发布，论文使用 ECHELON 名称。本项目的差分基准固定到提交 `bc2df484b9cf2d1cd9ea6c881afab3ac980a2a07`。模型与系统预设、CSV 图、单步 Prefill／Decode／Chunked、投机解码、能耗和并行搜索按该提交的可执行行为对照，保留 Python 的 `GenZ`、`Systems` 导入路径和 pandas 返回结构。源码使用 MIT 许可。[上游参考提交](https://github.com/astra-sim/GenZ-LLM-Analyzer/tree/bc2df484b9cf2d1cd9ea6c881afab3ac980a2a07) · [许可证](../LICENSE)
 
 GenZ 论文讨论模型结构、服务优化和平台需求。ECHELON 论文进一步研究分布式推理中的计算、内存与互连技术。上游论文中的硬件验证针对其测试系统和负载。[GenZ 论文（arXiv:2406.01698）](https://arxiv.org/abs/2406.01698) · [ECHELON 论文（ICCAD 2026）](https://doi.org/10.1145/3831252.3834151)
 
-本项目扩展了部署级分析，包括持久化模型和设备、Attention 与 MoE 独立分组、PD 两池与 KV 交接、MTP 预计轮数、混合精度及逐并发／流水段的单卡 Roofline。这些扩展按张量维度、容量、通信字节和端到端时间单独验算。[验证方法与基准](VALIDATION.md)
+本项目扩展了部署级分析，包括持久化模型和设备、Attention 与 MoE 独立分组、PD 两池与 KV 交接、MTP 预计轮数、混合精度及逐并发／流水段的单卡 Roofline。这些扩展按张量维度、容量、通信字节和端到端时间单独验算。[验证方法与基准](../VALIDATION.md)
 
 ## 3. 项目的理论支撑
 
@@ -34,7 +34,7 @@ GenZ 论文讨论模型结构、服务优化和平台需求。ECHELON 论文进�
 
 **KV 与并行分组。** 常规注意力的逻辑 KV 字节约为 `2 × 层数 × KV 头数 × head_dim × 上下文长度 × 批量 × KV 元素字节`，2 对应 K 与 V。每卡容量按实际层、头、上下文和副本切分，在各流水段中取权重加 KV 最大的一段。每段的 Attention 组大小为 TP × CP，专家组为 MoE TP × EP。自动布局取两者最小公倍数作为每段卡数，乘 PP 得到每池卡数。手工指定 Attention DP 时，每段卡数必须组成完整的专家组。
 
-**GLM-5.3 示例。** 示例用 78 层、256 个路由专家和 64 个 KV 头描述目标结构。Attention TP4、CP1、MoE TP1、EP16、PP1 共用 16 张 910B3，每池有 4 个 Attention 副本和 1 个专家组。W4A8C8 按权重 0.5 B、激活和 KV 各 1 B 计量。每卡权重约 24.480 GiB，输入 1024、并发 16 时每个 Attention 副本处理 4 条请求，Prefill 每卡 KV 为 1.828125 GiB。该配置显式选择 FP16 计算口径，峰值使用示例的 **313 TFLOP/s**。两池采用相同布局的 PD 分离共需 32 张卡。以上是结构配置下的估算值。[可导入的 GLM 与 910B3 配置](data/glm-5.3-w4a8c8-ascend-910b3.json)
+**GLM-5.3 示例。** 示例用 78 层、256 个路由专家和 64 个 KV 头描述目标结构。Attention TP4、CP1、MoE TP1、EP16、PP1 共用 16 张 910B3，每池有 4 个 Attention 副本和 1 个专家组。W4A8C8 按权重 0.5 B、激活和 KV 各 1 B 计量。每卡权重约 24.480 GiB，输入 1024、并发 16 时每个 Attention 副本处理 4 条请求，Prefill 每卡 KV 为 1.828125 GiB。该配置显式选择 FP16 计算口径，峰值使用示例的 **313 TFLOP/s**。两池采用相同布局的 PD 分离共需 32 张卡。以上是结构配置下的估算值。[可导入的 GLM 与 910B3 配置](../data/glm-5.3-w4a8c8-ascend-910b3.json)
 
 **PD 与输出速度。** Prefill 完成时返回首 token。PD 分离将整批提示词的逻辑 KV 字节除以跨池有效总带宽，得到一次性交接时间。若输出 O 个 token，后续 O−1 个 token 分摊解码与交接时间。令 N 为并发数，整批首 token 后输出速度为 **N × 1000 / TPOT（ms/token）**，单位 tok/s，对应 `post_first_token_tok_s`。`throughput_tok_s` 按 N × O 除以整批端到端秒数计算。O = 1 时，TPOT 和首 token 后速度均为 JSON `null`，交接时间为 0。
 
@@ -184,7 +184,7 @@ python scripts/verify_python.py --reference "$GENZ_REFERENCE"
 python scripts/verify_components.py --reference "$GENZ_REFERENCE"
 ```
 
-**外部模拟器、硬件与 Notebook。** SCALE-Sim 用同一周期表比对算子维度和换算。AIConfigurator 用参考子模块和数据库比对 SOL。ASTRA 需配置真实模拟器与 Chakra，比较各 rank 周期。CUDA 实测需有 NVIDIA GPU 与对应 PyTorch，CPU 协议重放可单独检查调用和张量。Notebook 需安装 `.[notebook]` 并让 Jupyter 的 `python3` 内核加载当前包，含 ASTRA 的示例还需该后端。各项通过标准、命令、实测环境和历史基准见[测试与验证](VALIDATION.md)。
+**外部模拟器、硬件与 Notebook。** SCALE-Sim 用同一周期表比对算子维度和换算。AIConfigurator 用参考子模块和数据库比对 SOL。ASTRA 需配置真实模拟器与 Chakra，比较各 rank 周期。CUDA 实测需有 NVIDIA GPU 与对应 PyTorch，CPU 协议重放可单独检查调用和张量。Notebook 需安装 `.[notebook]` 并让 Jupyter 的 `python3` 内核加载当前包，含 ASTRA 的示例还需该后端。各项通过标准、命令、实测环境和历史基准见[测试与验证](../VALIDATION.md)。
 
 ## 8. 项目部署指导
 

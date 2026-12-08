@@ -55,8 +55,8 @@ Two crates, no framework between them and the math:
   memory per card (weights / KV / recurrent-state split, OOM detection against capacity).
 - **Roofline chart** (log-log) — operator intensity (FLOP per **off-chip** byte) vs.
   attained throughput; every operator plotted as a bubble sized by its latency, colored
-  by prefill/decode phase, against a roof computed live from the selected chip and
-  precision. On-chip traffic is excluded from the intensity, so no bubble floats above
+  by prefill/decode phase, against the roof for its compute precision on the selected chip.
+  Mixed-precision experts have a separately labeled roof. On-chip traffic is excluded from the intensity, so no bubble floats above
   the off-chip roof.
 - **Per-operator breakdown** — dual-panel stacked bars with independent scales
   (prefill and decode differ by orders of magnitude), plus a collapsible table of
@@ -136,7 +136,7 @@ Two crates, no framework between them and the math:
 
 The web app above runs on `crates/analyzer` only. Since 2026-12-08 the repository also
 carries a second, independent engine merged in from
-[LLM-Analyzer](https://github.com/jianhai/LLM-Analyzer): a command-line tool (`genz`,
+[LLM-Analyzer](https://github.com/zhangzhaoju/LLM-Analyzer): a command-line tool (`genz`,
 root crate, `src/`) with a JSON API, a PyO3 extension (`bindings/`), a Python package
 that keeps GenZ's import paths and pandas tables (`python/`), a Streamlit front end
 (`Website/`), notebooks, and adapters for ASTRA-sim / SCALE-Sim / AIConfigurator /
@@ -487,7 +487,7 @@ from GenZ so that the outputs stay comparable, but they are worth stating plainl
 | Collective | Ring AllReduce / AllGather, 5 µs startup | GenZ `collective_times.py` |
 | Weights / KV capacity | **per card, after TP sharding** | Same convention GenZ uses for its own memory check |
 | `lm_head` accounting | Rust counts the untied V×D head weights | GenZ's summary table uses tied-embedding accounting and excludes it; the parity test compensates for the difference |
-| Decode KV window | `input + output` tokens | The decode attention ops read KV across the whole context; matches GenZ on both sides |
+| Decode KV window | `input + output` tokens | Dense attention reads the full context. Sparse attention shares one top-k budget across both segments, apportioned by their candidate counts. CSA2 adds the recent sliding window separately. |
 | Hybrid attention | Qwen3.8-27B: KV only for the 16 full-attention layers; GDN state fp32, 146.8 MiB per sequence, constant in context; TP shards it by value heads | Official `config.json` (`layer_types`, `full_attention_interval`, `attn_output_gate`, `mamba_ssm_dtype: float32`) and the safetensors names `in_proj_qkv / in_proj_z / in_proj_a / in_proj_b` |
 | GDN prefill chunk | C = 64; the state is read and written once per chunk; intra-chunk matrices stay on-chip (not counted as off-chip traffic) | Common chunk size of the FLA / vLLM kernels |
 | GDN compute | decode: `3·Dk + 2·Dv + 3·Dk·Dv` MACs per head per token; prefill: `c·(3·Dk + 2·Dv) + 3·Dk·Dv + c²/6` per token, `c = min(S, C)`; counted at the **model precision's** peak — the kernels do the state math in fp32, so this op's time is a lower bound (≈5 % of prefill) | Chunked gated delta rule (WY representation) matrix count |

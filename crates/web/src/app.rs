@@ -653,6 +653,7 @@ mod tests {
             name,
             phase,
             category: OpCategory::FFN,
+            compute_bits: analyzer::Bits::Bf16,
             count: 1,
             macs,
             bytes: macs,

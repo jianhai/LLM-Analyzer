@@ -495,6 +495,14 @@ impl Op {
         .fold(t.s, u64::saturating_add)
     }
 
+    /// 路由专家可以使用独立的矩阵乘精度。注意力按激活精度计算。
+    pub(crate) fn compute_format(&self, f: &Formats) -> Format {
+        match self {
+            Op::Experts { .. } => f.experts,
+            _ => f.dense,
+        }
+    }
+
     /// 本算子的 w 张量所用的格式:`Experts` 看 `experts`、`Attn` 看 `kv`,其余(`Gemm` 的权重、`Gdn` 的 w 为 0)看 `dense`。
     pub(crate) fn weight_format(&self, f: &Formats) -> Format {
         match self {

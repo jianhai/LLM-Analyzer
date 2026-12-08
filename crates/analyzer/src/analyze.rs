@@ -78,6 +78,8 @@ pub struct OpStat {
     pub name: &'static str,
     pub phase: Phase,
     pub category: OpCategory,
+    /// 该算子计时采用的矩阵乘精度。
+    pub compute_bits: Bits,
     pub count: u64,
     pub macs: u64,
     /// 总流量(字节):a + w + o 全部计入,不论驻留在片上还是片外;GDN 核心另含状态读 + 写
@@ -458,6 +460,7 @@ struct Acc {
     name: &'static str,
     phase: Phase,
     category: OpCategory,
+    compute_bits: Bits,
     count: u64,
     macs: u64,
     bytes: u64,
@@ -500,6 +503,7 @@ fn accumulate(
             name: op.name(),
             phase,
             category: op.category(),
+            compute_bits: op.compute_format(fmt).bits,
             count: 0,
             macs: 0,
             bytes: 0,
@@ -673,6 +677,7 @@ pub fn analyze(m: &ModelConfig, s: &NpuSpec, a: &Analysis) -> Result<Report, Ana
                 name: e.name,
                 phase: e.phase,
                 category: e.category,
+                compute_bits: e.compute_bits,
                 count: e.count,
                 macs: e.macs,
                 bytes: e.bytes,
@@ -1855,9 +1860,9 @@ mod tests {
                 .find(|o| o.name == name && o.phase == Phase::Decode)
                 .unwrap()
         }
-        // Attend Pre:10 层 × 2 头 × 2048 token × 256 × 2 B
+        // Attend 两段合计:10 层 × 2 头 × 2048 token × 256 × 2 B
         assert_eq!(
-            find(&long, "Attend Pre").offchip_bytes,
+            find(&long, "Attend Pre").offchip_bytes + find(&long, "Attend Suf").offchip_bytes,
             10 * 2 * 2048 * 256 * 2
         );
         // Indexer Pre:10 层 × ⌈261120/4⌉ 块 × 128 × 2 B(全上下文的压缩键)
@@ -1865,9 +1870,9 @@ mod tests {
             find(&long, "Indexer Pre").offchip_bytes,
             10 * 65_280 * 128 * 2
         );
-        // 短上下文(预算内)两者相同
+        // 较短的上下文也用满同一预算
         assert_eq!(
-            find(&short, "Attend Pre").offchip_bytes,
+            find(&short, "Attend Pre").offchip_bytes + find(&short, "Attend Suf").offchip_bytes,
             10 * 2 * 2048 * 256 * 2
         );
     }
@@ -2065,15 +2070,15 @@ mod tests {
                 .find(|o| o.name == name && o.phase == Phase::Decode)
                 .unwrap()
         }
-        // Logit Pre:78 层 × 2048 个被选 token × 576 × 1 B(fp8);与 TP 分掉的头数无关
+        // Logit Pre:78 层 × 1820 个被选 token × 576 × 1 B(fp8);与 TP 分掉的头数无关
         let logit = find(&short, "Logit Pre");
         assert_eq!(logit.count, 78);
-        assert_eq!(logit.offchip_bytes, 78 * 2048 * 576);
+        assert_eq!(logit.offchip_bytes, 78 * 1820 * 576);
         // Attend Pre:78 层、全在片上;每卡 8 个头的 MACs 仍在
         let attend = find(&short, "Attend Pre");
         assert_eq!((attend.count, attend.offchip_bytes), (78, 0));
         assert_eq!(attend.intensity, 0.0);
-        assert_eq!(attend.macs, 78 * 8 * 2048 * 512);
+        assert_eq!(attend.macs, 78 * 8 * 1820 * 512);
         // Indexer Pre:21 层对全部 8192 个键打分(不压缩);Indexer q 是 QKVO 投影
         let indexer = find(&short, "Indexer Pre");
         assert_eq!(indexer.offchip_bytes, 21 * 8192 * 128);
@@ -2315,15 +2320,15 @@ mod tests {
                 .find(|o| o.name == name && o.phase == Phase::Decode)
                 .unwrap_or_else(|| panic!("缺少 decode 算子 {name}"))
         }
-        // Logit Pre:11 层 × 2048 个被选 token × 512 × 1 B(fp8);与 TP 分掉的头数无关
+        // Logit Pre:11 层 × 1820 个被选 token × 512 × 1 B(fp8);与 TP 分掉的头数无关
         let logit = find(&short, "Logit Pre");
         assert_eq!(logit.count, 11);
-        assert_eq!(logit.offchip_bytes, 11 * 2048 * 512);
+        assert_eq!(logit.offchip_bytes, 11 * 1820 * 512);
         // Attend Pre:11 层、全在片上;每卡 8 个头的 MACs 仍在
         let attend = find(&short, "Attend Pre");
         assert_eq!((attend.count, attend.offchip_bytes), (11, 0));
         assert_eq!(attend.intensity, 0.0);
-        assert_eq!(attend.macs, 11 * 8 * 2048 * 512);
+        assert_eq!(attend.macs, 11 * 8 * 1820 * 512);
         // Indexer Pre:11 层对全部 8192 个 token 的键池打分(每池 1024 个缓存元素 = 4 × (键 + 池化门))
         let indexer = find(&short, "Indexer Pre");
         assert_eq!(
@@ -2404,10 +2409,10 @@ mod tests {
         assert_eq!(r.active_weight_bytes, 2_272_313_344);
         assert_eq!(r.host_weight_bytes, 202_758_032_400);
         assert_eq!(r.total_bytes, r.weight_bytes + r.kv_bytes + r.state_bytes);
-        // 时延(8×H100 · fp8 · TP 8 · 8K / 1K):TTFT 34.9 ms、TPOT 2.20 ms、455 tok/s
-        assert!((r.ttft_ms - 34.864).abs() < 0.02, "{}", r.ttft_ms);
-        assert!((r.tpot_ms - 2.200).abs() < 0.002, "{}", r.tpot_ms);
-        assert!((r.decode_throughput_tps - 454.6).abs() < 0.5);
+        // 时延(8×H100 · fp8 · TP 8 · 8K / 1K):TTFT 32.31 ms、TPOT 2.198 ms、455 tok/s
+        assert!((r.ttft_ms - 32.314).abs() < 0.001, "{}", r.ttft_ms);
+        assert!((r.tpot_ms - 2.19814).abs() < 0.00001, "{}", r.tpot_ms);
+        assert!((r.decode_throughput_tps - 454.93).abs() < 0.01);
         // batch 4:KV 与窗口状态 × 4,权重不变
         let r4 = v41_case(8, Bits::Fp8, 4, 8192, 1024);
         assert_eq!(
@@ -2470,10 +2475,10 @@ mod tests {
         assert_eq!(experts.offchip_bytes, 564_019_200);
         // 每步读到的专家元素数 = MACs(n = 1 的 GEMM:元素数 = MACs),字节 = 元素 × 17/32
         assert_eq!(experts.offchip_bytes * 32, experts.macs * 17);
-        // Logit Pre:40 层里 38 层读 512 个压缩条目 × 512 元素 × 9/16 B(第 0 / 1 层的窗口全在输出段,n = 0);Attend 复用
+        // Logit Pre:40 层里 38 层读 455 个压缩条目 × 512 元素 × 9/16 B(第 0 / 1 层的窗口全在输出段,n = 0);Attend 复用
         let logit = find(&short, Phase::Decode, "Logit Pre");
         assert_eq!(logit.count, 40);
-        assert_eq!(logit.offchip_bytes, 38 * 512 * 512 * 9 / 16);
+        assert_eq!(logit.offchip_bytes, 38 * 455 * 512 * 9 / 16);
         assert_eq!(find(&short, Phase::Decode, "Attend Pre").offchip_bytes, 0);
         // Indexer Pre:3 个编码器 Full 层对 ⌈8192/2⌉ 个位置、第 20 层 8192、4 个 Reindex 层 8192(候选池封顶 16,384 之内)
         let indexer = find(&short, Phase::Decode, "Indexer Pre");
@@ -2484,7 +2489,7 @@ mod tests {
         let indexer_long = find(&long, Phase::Decode, "Indexer Pre");
         assert_eq!(
             indexer_long.macs,
-            (3 * 16_384 + 32_768 + 4 * 16_384) * 32 * 128
+            (3 * 16_384 + 32_768 + 4 * 15_888) * 32 * 128
         );
         assert!(indexer_long.macs < 3 * indexer.macs && indexer_long.macs > 2 * indexer.macs);
         // KV 32K + 1K:28.68 MiB;TPOT 几乎不涨(权重读量不变,注意力被预算封顶)

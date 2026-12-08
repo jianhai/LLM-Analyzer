@@ -45,6 +45,16 @@ jobs:
           ./target/release/genz --json '{"model":"gpt-2","stage":"prefill","input_tokens":128}' \
             | python3 -c 'import json,sys; v=json.load(sys.stdin)["Latency"]; print("Latency", v); assert abs(v-0.231904209) < 1e-6, v'
 
+      - name: Check copyright notices in Rust packages
+        run: |
+          cargo package --locked --no-verify --target-dir "$RUNNER_TEMP/pkgcheck" -p genz-core -p llm-analyzer
+          grep -Fx 'Copyright (c) 2024 Multifidelity Roofline Analysis' LICENSE
+          grep -Fx 'Copyright (c) 2026 luan' LICENSE
+          for archive in "$RUNNER_TEMP"/pkgcheck/package/*.crate; do
+            package=$(basename "$archive" .crate)
+            tar -xOzf "$archive" "$package/LICENSE" | cmp - LICENSE
+          done
+
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
 
