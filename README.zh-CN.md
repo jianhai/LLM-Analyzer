@@ -110,6 +110,27 @@ ICCAD'26)证明了**解析式**屋顶线模型——不模拟、不跑 kernel—
 │   crates/web/dist/ — index.html + wasm(≈500 KB)+ js + css + 字体       │
 │   纯静态文件:随处部署;浏览器内计算,数据不出本机。                     │
 └──────────────────────────────────────────────────────────────────────┘
+
+
+### 一个仓库里的两套分析器
+
+上面的 Web 应用只跑在 `crates/analyzer` 上。2026-12-08 起,仓库还合入了另一套独立的引擎
+[LLM-Analyzer](https://github.com/jianhai/LLM-Analyzer):命令行工具 `genz`(根 crate,`src/`,JSON API)、
+PyO3 扩展(`bindings/`)、保持 GenZ 导入路径与 pandas 表结构的 Python 包(`python/`)、Streamlit 前端
+(`Website/`)、示例 notebook,以及 ASTRA-sim / SCALE-Sim / AIConfigurator / CUDA 的适配器。它的内核
+(`crates/genz-core`)是整份 GenZ 的 Rust 重写 —— 88 个模型(MHA / GQA / SWA / MoE / Mamba)、
+DP / CP / EP / PP 分组、PD 分离、MTP、并行搜索 —— 与 `crates/analyzer` **没有共享代码**。两者在共有的
+模型上数值一致(TTFT 到 1e-7、TPOT 差 ≤ 0.06%、权重与 KV 逐值相同;见
+`docs/plans/2026-12-08-upstream-crosscheck.md`)。
+
+```bash
+cargo build --release -p llm-analyzer          # → target/release/genz
+./target/release/genz --json '{"model":"meta-llama/Llama-3.1-8B","stage":"prefill","system_name":"H100_GPU","input_tokens":2048,"Bb":1,"tensor_parallel":1}'
+```
+
+它自己的 README 原样保留在 [`docs/llm-analyzer.md`](docs/llm-analyzer.md),验证方法在
+[`VALIDATION.md`](VALIDATION.md)。Web 应用仍是主要界面;Web 不建模的功能(PD 分离、投机解码、
+专家 / 流水 / 数据并行)走命令行版。
 ```
 
 端到端数据流:
@@ -447,7 +468,8 @@ cd crates/web && trunk build --release --public-url /Analyzer/
 `Content-Type: application/wasm` 下发(多数托管与 `trunk serve` 都已如此,否则浏览器会
 退回较慢的 `instantiate` 路径并在控制台警告)。
 
-release 构建的 WASM 是 **≈500 KB**,JS 约 35 KB;整个 `dist/`(含字体与 vendored 的
+`Trunk.toml` 指定用根 `Cargo.toml` 里的 `web-release` profile(`opt-level = "z"` + LTO、不开 overflow checks)构建;
+默认的 `release` profile 归 `genz` 命令行版。release 构建的 WASM 是 **≈500 KB**,JS 约 35 KB;整个 `dist/`(含字体与 vendored 的
 ECharts)约 1.5 MB。debug 构建大约是它的 25 倍 —— 部署时务必带 `--release`。
 
 CI 在每次推送到 `main` 与每个 PR 上跑 `cargo fmt --check`、
@@ -460,8 +482,9 @@ CI 在每次推送到 `main` 与每个 PR 上跑 `cargo fmt --check`、
 真实 attention kernel 的非线性等效应。目标误差 ±5–10%——适合架构探索与量级判断,
 不适合精确性能承诺。
 
-具体来说,目前不建模:专家 / 流水线并行、DP attention、chunked prefill、投机解码
-(含 MTP)、continuous batching,以及 KV cache 的分级卸载。
+具体来说,Web 应用目前不建模:专家 / 流水线并行、DP attention、chunked prefill、投机解码
+(含 MTP)、continuous batching,以及 KV cache 的分级卸载 —— 前五项仓库里的 `genz` 命令行版都能算
+(见[一个仓库里的两套分析器](#一个仓库里的两套分析器))。
 
 ## FAQ
 

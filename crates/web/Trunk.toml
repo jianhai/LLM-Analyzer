@@ -12,3 +12,7 @@
 # wasm32-unknown-unknown,需要时用 --target 覆盖。
 [build]
 public_url = "/"
+# 用根 Cargo.toml 里的 [profile.web-release](opt-level = "z" + lto,体积优先)而不是默认的 release
+# —— 合并 upstream 后根 profile.release 带着 overflow-checks、且不再做体积优化,直接用会把 wasm 从 518 KB 撑到 696 KB。
+# 加这个键等价于命令行 `trunk build --release --cargo-profile web-release`,这样 README / CI 里的命令不用改。
+cargo_profile = "web-release"

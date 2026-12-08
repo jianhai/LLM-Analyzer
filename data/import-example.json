@@ -1,0 +1,25 @@
+{
+  "models": [
+    {
+      "model": "lab/Demo-Decoder",
+      "vocab_size": 32000,
+      "max_model_len": 8192,
+      "hidden_size": 1024,
+      "intermediate_size": 2816,
+      "num_decoder_layers": 16,
+      "num_attention_heads": 16,
+      "num_key_value_heads": 4,
+      "num_ffi": 2
+    }
+  ],
+  "systems": [
+    {
+      "name": "Lab-Accelerator",
+      "Flops": 300,
+      "Memory_size": 48,
+      "Memory_BW": 1200,
+      "ICN": 100,
+      "ICN_LL": 1.5
+    }
+  ]
+}

@@ -37,6 +37,14 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # 命令行版(upstream LLM-Analyzer,根 crate)冒烟:GPT-2 prefill 128 token 在默认 A100 40GB 上
+      # 应返回 0.231904209 ms(upstream README / VALIDATION.md 的金标准)
+      - name: genz CLI smoke
+        run: |
+          cargo build --release -p llm-analyzer
+          ./target/release/genz --json '{"model":"gpt-2","stage":"prefill","input_tokens":128}' \
+            | python3 -c 'import json,sys; v=json.load(sys.stdin)["Latency"]; print("Latency", v); assert abs(v-0.231904209) < 1e-6, v'
+
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
 

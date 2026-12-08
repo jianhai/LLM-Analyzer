@@ -130,6 +130,32 @@ Two crates, no framework between them and the math:
 │   crates/web/dist/ — index.html + wasm (≈500 KB) + js + css + fonts   │
 │   Pure static files: deploy anywhere, compute in the browser.        │
 └──────────────────────────────────────────────────────────────────────┘
+
+
+### Two analyzers in one repository
+
+The web app above runs on `crates/analyzer` only. Since 2026-12-08 the repository also
+carries a second, independent engine merged in from
+[LLM-Analyzer](https://github.com/jianhai/LLM-Analyzer): a command-line tool (`genz`,
+root crate, `src/`) with a JSON API, a PyO3 extension (`bindings/`), a Python package
+that keeps GenZ's import paths and pandas tables (`python/`), a Streamlit front end
+(`Website/`), notebooks, and adapters for ASTRA-sim / SCALE-Sim / AIConfigurator /
+CUDA. Its core (`crates/genz-core`) is a Rust reimplementation of the whole GenZ
+ analyzer — 88 models (MHA / GQA / SWA / MoE / Mamba), DP / CP / EP / PP grouping,
+prefill–decode disaggregation, MTP, parallelism search — and it does **not** share
+code with `crates/analyzer`. The two agree on the models they have in common (TTFT to
+1e-7, TPOT within 0.06%, identical weights and KV; see
+`docs/plans/2026-12-08-upstream-crosscheck.md`).
+
+```bash
+cargo build --release -p llm-analyzer          # → target/release/genz
+./target/release/genz --json '{"model":"meta-llama/Llama-3.1-8B","stage":"prefill","system_name":"H100_GPU","input_tokens":2048,"Bb":1,"tensor_parallel":1}'
+```
+
+Its own README is kept verbatim at [`docs/llm-analyzer.md`](docs/llm-analyzer.md) and its
+validation method at [`VALIDATION.md`](VALIDATION.md). The web app stays the primary
+interface; the CLI is the route to the features the web app does not model (PD
+disaggregation, speculative decoding, expert / pipeline / data parallelism).
 ```
 
 Data flow, end to end:
@@ -511,7 +537,9 @@ any static host works, and the WASM must be served with `Content-Type: applicati
 (most hosts and `trunk serve` already do; otherwise the browser falls back to a slower
 `instantiate` path).
 
-A release build is **≈500 KB** of WASM plus ~35 KB of JS; the whole `dist/` (fonts and
+`Trunk.toml` builds with the `web-release` Cargo profile (`opt-level = "z"` + LTO, no
+overflow checks) defined in the root `Cargo.toml`; the plain `release` profile belongs to
+the `genz` CLI. A release build is **≈500 KB** of WASM plus ~35 KB of JS; the whole `dist/` (fonts and
 the vendored ECharts included) is about 1.5 MB. A debug build is roughly 25× larger —
 always pass `--release` when you deploy.
 
@@ -527,9 +555,10 @@ fusion, no CUDA-graph effects, no non-linear attention kernels. Target error is
 ±5–10% versus real serving — right for architecture exploration and order-of-magnitude
 decisions, not for performance contracts.
 
-Concretely, it does not model: expert / pipeline parallelism, DP attention,
+Concretely, the web app does not model: expert / pipeline parallelism, DP attention,
 chunked prefill, speculative decoding (including MTP), continuous batching, or the
-KV-cache offload hierarchy.
+KV-cache offload hierarchy — the `genz` CLI in this repository covers the first five
+(see [Two analyzers](#two-analyzers-in-one-repository)).
 
 ## FAQ
 
