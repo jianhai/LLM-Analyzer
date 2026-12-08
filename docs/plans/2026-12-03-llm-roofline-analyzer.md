@@ -1062,3 +1062,20 @@ prefill 只跑编码器,解码器只重放最后 128 个 token);每层是没有 
   decode 里通信 69%(80 次 AR),prefill 里路由专家 34.5%(MXFP4 40.9 GiB)、通信 22%;32K → TPOT 2.20 ms(几乎不涨),
   256K → TTFT 1.18 s 里 indexer 36%;batch 256 → 18,716 tok/s;bf16 → TPOT 2.67 ms、36.96 GiB(专家与 KV 不翻倍);
   TP 4 放得下(69.78 GiB)、TP 2 放不下;对照 SGLang 8×H200 1P1D 的 TPOT 2.27–3.17 ms(含 DSpark)同一量级。
+
+## 2026-12-08 upstream(rust_genz / LLM-Analyzer)分析与两套核心交叉验证
+
+用户把 `https://github.com/zhangzhaoju/rust_genz.git` 设为 `upstream` 并要求「分析一下 upstream 的代码,看一下如何进行合并」。
+查到它是一条**独立历史**(5 个提交,与本仓库没有共同祖先):整份 GenZ 的 Rust 替代 —— `crates/genz-core` 内核 + `genz` CLI
+(JSON API)+ PyO3 + 与原包同路径的 Python 兼容层 + Streamlit + 15 个 notebook + ASTRA / SCALE-Sim / AIConfigurator / CUDA 适配器,
+88 个模型 / 13 款硬件(GenZ 原生的 MHA / GQA / SWA / MoE / Mamba),长处是 PD 分离 / MTP / DP·CP·EP·PP 分组 / 并行搜索;
+没有本仓库的 MLA / GDN / 稀疏注意力 / CED 等新架构。试合并(`--allow-unrelated-histories`,临时 worktree)只有 5 个根文件冲突,
+合并后 241 项测试全过、clippy 零警告、web 用 `web-release` profile 保持 524 KB。用户选「先做两核交叉验证」。
+
+- 交叉验证:upstream 的 `genz` CLI 对 GenZ parity 的 28 组 → TTFT 一致到 1e-7、TPOT 最大差 0.0098%(全部来自 GenZ 把 decode 的
+  lm_head 当 ALL_OFF 的约定)、权重(untied)与 KV 逐值相同;随机 240 组(修正后)TTFT 一致、TPOT ≤ 0.059%、权重 / KV 相同
+  (除 `output = 0` 的 +1 token 边角);upstream 对超容量的 46 组按 GenZ 行为报错而本仓库标 OOM 继续算。
+- **修掉一个错**:`Qwen/Qwen2.5-32B` 头数 64 → 官方的 40(参数量 34.8B → 32.8B,TTFT 偏高 1.4–27.5%、TPOT 2.2–6.3%);
+  新增单测钉住官方配置;README 目录行改 32.8 B / 40 / 8。GenZ parity 矩阵不含这个模型,所以之前没测出来。
+- 报告与合并方案(A 单仓共存 / B 统一核心 / C 保持两仓 + 交叉验证工具)在 `docs/plans/2026-12-08-upstream-crosscheck.md`;
+  合并方式待用户决定,仓库结构没动。
