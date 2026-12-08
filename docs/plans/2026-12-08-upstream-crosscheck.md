@@ -73,11 +73,11 @@ TPOT 的残差全部来自一个约定:**GenZ / upstream 把 decode 的 `classif
   钉住官方配置与 32,762,757,120 的参数量;两份 README 的目录行改为 32.8 B / 40 / 8。
 - 其余 9 个共有模型的表项(hidden / 头 / KV 头 / head_dim / 中间维 / 层数 / 词表)与 GenZ 目录逐项相同;Qwen2.5-7B / 14B 另与官方 config 核对过。
 
-## 4. 合并方案
+## 4. 合并方案(2026-12-08 已按 A 执行:分支 `feat/merge-upstream`,055be8f)
 
 | 方案 | 做法 | 代价 / 风险 | 结论 |
 |---|---|---|---|
-| A 单仓共存 | `git merge --allow-unrelated-histories upstream/main`,两套核心并列(`crates/analyzer` + `crates/web` 与 `crates/genz-core` + CLI + Python + Streamlit);只合 5 个根文件,web 用 `web-release` profile | 低:试合并已验证能编译、测试全过;要在 README 里讲清两套核心的分工与命名(LLM Roofline Analyzer / LLM-Analyzer),CI 加 PyO3 | **想合成一个仓库时选它** |
+| A 单仓共存(已采用) | `git merge --allow-unrelated-histories upstream/main`,两套核心并列(`crates/analyzer` + `crates/web` 与 `crates/genz-core` + CLI + Python + Streamlit);只合 5 个根文件,web 用 `web-release` profile;upstream 的目录原样保留,README / LICENSE 以本仓库为主 | 低:试合并与正式合并都验证能编译、测试全过;README 加了「两套分析器」一节,CI 加了 PyO3(`--workspace` 自然覆盖)与 CLI 冒烟 | **用户选择:以 Web 应用为主,合入 upstream** |
 | B 统一核心 | 把本仓库 16 个模型的算子建模(MLA / GDN / MoE / 稀疏注意力 / CED …,`model.rs` 约 9k 行)移植进 `genz-core` 的图模型,或让 Web 改用 `genz-core` | 高:两边数据模型完全不同,相当于重写 + UI 数据层改造;而且两边在共有模型上已逐值一致,统一的核心收益只是「一套代码」 | 不建议现在做;先共存,再看哪一边长期承载新架构 |
 | C 保持两仓 | 不合并代码,把本次的交叉验证脚本固定成工具(需要 upstream 的 `genz` 二进制),每次加共有模型时跑一遍 | 最低;代价是两处维护模型表 | **默认选它**,与 A 不冲突(以后随时可合)|
 

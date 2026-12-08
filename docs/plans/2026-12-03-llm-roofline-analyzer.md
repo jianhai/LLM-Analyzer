@@ -1079,3 +1079,18 @@ prefill 只跑编码器,解码器只重放最后 128 个 token);每层是没有 
   新增单测钉住官方配置;README 目录行改 32.8 B / 40 / 8。GenZ parity 矩阵不含这个模型,所以之前没测出来。
 - 报告与合并方案(A 单仓共存 / B 统一核心 / C 保持两仓 + 交叉验证工具)在 `docs/plans/2026-12-08-upstream-crosscheck.md`;
   合并方式待用户决定,仓库结构没动。
+
+## 2026-12-08 合入 upstream(LLM-Analyzer),以 Web 应用为主
+
+用户「以我们这个界面为主,合入 upstream 的代码」,并选了「保留 upstream 的目录」+「先合 fix 再合并」:
+`main` 先快进到 `fix/qwen25-32b-heads`(38c97a3),再在分支 `feat/merge-upstream` 上
+`git merge --allow-unrelated-histories upstream/main`(055be8f,父 = 38c97a3 + 043cfa0)。**未合并到 main、未推送。**
+
+- 冲突只有 5 个根文件:`Cargo.toml` 成了「`llm-analyzer` 包 + workspace(members 加 `crates/analyzer`、`crates/web`)」,
+  保留 `[workspace.package]`;`[profile.release]` 归命令行版(overflow-checks),新增 `[profile.web-release]`
+  (z + lto)给浏览器版;`Cargo.lock` 以 upstream 的为底只追加我们的依赖(211 个包);`LICENSE` / `README.md` 以我们为主,
+  upstream 的 README 另存 `docs/llm-analyzer.md`;`.gitignore` 合并。
+- `Trunk.toml` 指定 `cargo_profile = "web-release"`,命令不变、wasm 仍 518,195 B(默认 release 会到 696 KB)。
+- CI 加 `genz` CLI 冒烟(GPT-2 prefill 128 @A100 = 0.231904209 ms);两份 README 加「一个仓库里的两套分析器」。
+- 验证:fmt / clippy(host + wasm32)零警告,`cargo test --workspace` 242 项,release wasm 根路径与 `/Analyzer/` 各 518,195 B,
+  Playwright 47 ×2 + 46 / 32 / 24 / 32 / 37 / 18 不回归,CLI 冒烟通过;Python 兼容层 / Streamlit / wheel 本机没有 pandas,未实测。
